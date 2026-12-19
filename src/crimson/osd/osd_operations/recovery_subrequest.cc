@@ -1,5 +1,5 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #include <fmt/format.h>
 #include <fmt/ostream.h>
@@ -27,23 +27,60 @@ SET_SUBSYS(osd);
 
 namespace crimson::osd {
 
+RecoverySubRequest::interruptible_future<>
+RecoverySubRequest::with_pg_interruptible(
+  ShardServices &shard_services, Ref<PG> pgref)
+{
+  LOG_PREFIX(RecoverySubRequest::with_pg_interruptible);
+  DEBUGI("{}: {}", "RecoverySubRequest::with_pg", *this);
+
+  // skip throttle for backfill control messages to avoid deadlock:
+  // OP_BACKFILL_FINISH/PROGRESS/ACK must not be throttled since
+  // primary waits for finish_ack which can never arrive if stuck
+  // in throttle queue when crimson_osd_scheduler_concurrency is set.
+  // Only throttle actual data ops (push, pull, delete).
+  const bool needs_throttle =
+    m->get_type() != MSG_OSD_PG_BACKFILL &&
+    m->get_type() != MSG_OSD_PG_BACKFILL_REMOVE &&
+    m->get_type() != MSG_OSD_PG_SCAN &&
+    m->get_type() != MSG_OSD_PG_PUSH_REPLY &&
+    m->get_type() != MSG_OSD_PG_RECOVERY_DELETE_REPLY;
+
+  std::optional<OperationThrottler::ThrottleReleaser> throttle;
+  if (needs_throttle) {
+    // use message priority matching classic OSD's PGRecoveryMsg::get_scheduler_class()
+    // which calls priority_to_scheduler_class(op->get_req()->get_priority())
+    auto recovery_prio = static_cast<int>(m->get_priority());
+    auto kclass = (recovery_prio >= PeeringState::recovery_msg_priority_t::DEGRADED)
+      ? SchedulerClass::background_recovery
+      : SchedulerClass::background_best_effort;
+    auto releaser = co_await interruptor::make_interruptible(
+      shard_services.get_throttle(
+        scheduler::params_t{
+          std::max<int>(pgref->get_average_object_size(), 1),
+          static_cast<unsigned>(recovery_prio),
+          0,
+          kclass},
+        scheduler::throttle_level_t::leaf));
+    throttle.emplace(std::move(releaser));
+  }
+  co_await pgref->get_recovery_backend()->handle_recovery_op(
+    m, get_remote_connection());
+  DEBUGI("{}: complete", *this);
+  co_await interruptor::make_interruptible(handle.complete());
+  // throttle destructs here -> release_throttle()
+}
+
 seastar::future<> RecoverySubRequest::with_pg(
   ShardServices &shard_services, Ref<PG> pgref)
 {
   track_event<StartEvent>();
   IRef opref = this;
-  return interruptor::with_interruption([this, pgref] {
-    LOG_PREFIX(RecoverySubRequest::with_pg);
-    DEBUGI("{}: {}", "RecoverySubRequest::with_pg", *this);
-    return pgref->get_recovery_backend()->handle_recovery_op(m, r_conn
-    ).then_interruptible([this] {
-      LOG_PREFIX(RecoverySubRequest::with_pg);
-      DEBUGI("{}: complete", *this);
-      return handle.complete();
-    });
+  return interruptor::with_interruption([this, pgref, &shard_services] {
+    return with_pg_interruptible(shard_services, pgref);
   }, [](std::exception_ptr) {
     return seastar::now();
-  }, pgref).finally([this, opref=std::move(opref), pgref] {
+  }, pgref, pgref->get_osdmap_epoch()).finally([this, opref=std::move(opref), pgref] {
     logger().debug("{}: exit", *this);
     track_event<CompletionEvent>();
     handle.exit();
@@ -53,7 +90,7 @@ seastar::future<> RecoverySubRequest::with_pg(
 ConnectionPipeline &RecoverySubRequest::get_connection_pipeline()
 {
   return get_osd_priv(&get_local_connection()
-         ).client_request_conn_pipeline;
+         ).peering_request_conn_pipeline;
 }
 
 PerShardPipeline &RecoverySubRequest::get_pershard_pipeline(

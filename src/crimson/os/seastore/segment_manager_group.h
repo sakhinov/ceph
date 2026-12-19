@@ -1,5 +1,5 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
-// vim: ts=8 sw=2 smarttab expandtab
+// vim: ts=8 sw=2 sts=2 expandtab expandtab
 
 #pragma once
 
@@ -59,6 +59,12 @@ public:
   extent_len_t get_block_size() const {
     assert(device_ids.size());
     return segment_managers[*device_ids.begin()]->get_block_size();
+  }
+
+  ceph::unique_leakable_ptr<ceph::buffer::raw> alloc_io_buffer(
+    size_t len) const {
+    assert(device_ids.size());
+    return segment_managers[*device_ids.begin()]->alloc_io_buffer(len);
   }
 
   segment_off_t get_segment_size() const {

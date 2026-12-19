@@ -1,5 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
 /*
  * Ceph - scalable distributed file system
  *
@@ -16,13 +17,9 @@
 #define COMMON_CEPH_TIME_H
 
 #include <chrono>
-#include <iostream>
+#include <iosfwd>
 #include <string>
 #include <optional>
-#include <fmt/chrono.h>
-#if FMT_VERSION >= 90000
-#include <fmt/ostream.h>
-#endif
 #include <sys/time.h>
 
 #if defined(__APPLE__)
@@ -342,6 +339,23 @@ public:
   }
 };
 
+// Please note time_guard is not thread safety -- multiple threads
+// updating same diff_accumulator can corrupt it.
+template <class ClockT = mono_clock>
+class time_guard {
+  const typename ClockT::time_point start;
+  timespan& diff_accumulator;
+
+public:
+  time_guard(timespan& diff_accumulator)
+    : start(ClockT::now()),
+      diff_accumulator(diff_accumulator) {
+  }
+  ~time_guard() {
+    diff_accumulator += ClockT::now() - start;
+  }
+};
+
 namespace time_detail {
 // So that our subtractions produce negative spans rather than
 // arithmetic underflow.
@@ -455,12 +469,12 @@ inline std::optional<signedspan> maybe_timespan(const double d) {
   return d ? std::make_optional(make_timespan(d)) : std::nullopt;
 }
 
-template<typename Clock,
-	 typename std::enable_if<!Clock::is_steady>::type* = nullptr>
+template<typename Clock>
+requires(!Clock::is_steady)
 std::ostream& operator<<(std::ostream& m,
 			 const std::chrono::time_point<Clock>& t);
-template<typename Clock,
-	 typename std::enable_if<Clock::is_steady>::type* = nullptr>
+template<typename Clock>
+requires(Clock::is_steady)
 std::ostream& operator<<(std::ostream& m,
 			 const std::chrono::time_point<Clock>& t);
 
@@ -516,6 +530,23 @@ std::string timespan_str(timespan t);
 std::string exact_timespan_str(timespan t);
 std::chrono::seconds parse_timespan(const std::string& s);
 
+/**
+ * Convert a duration to a human-readable string representation.
+ *
+ * Formats the duration using the largest appropriate time unit:
+ *  - seconds (s) for durations < 2 minutes
+ *  - minutes (m) for durations < 2 hours
+ *  - hours (h) for durations < 2 days
+ *  - days (d) for durations < 2 weeks
+ *  - weeks (w) for durations < ~3 months
+ *  - months (M) for durations < 2 years
+ *  - years (y) for durations >= 2 years
+ *
+ *  @param duration The time duration to format
+ *  @return A formatted string (e.g., "90m", "3h", "5d", "2y")
+*/
+std::string to_pretty_timedelta(timespan duration);
+
 // detects presence of Clock::to_timespec() and from_timespec()
 template <typename Clock, typename = std::void_t<>>
 struct converts_to_timespec : std::false_type {};
@@ -552,50 +583,5 @@ namespace std {
 template<typename Rep, typename Period>
 ostream& operator<<(ostream& m, const chrono::duration<Rep, Period>& t);
 }
-
-// concept helpers for the formatters:
-
-template <typename TimeP>
-concept SteadyTimepoint = TimeP::clock::is_steady;
-
-template <typename TimeP>
-concept UnsteadyTimepoint = ! TimeP::clock::is_steady;
-
-namespace fmt {
-template <UnsteadyTimepoint T>
-struct formatter<T> {
-  constexpr auto parse(fmt::format_parse_context& ctx) { return ctx.begin(); }
-  template <typename FormatContext>
-  auto format(const T& t, FormatContext& ctx) const
-  {
-    struct tm bdt;
-    time_t tt = T::clock::to_time_t(t);
-    localtime_r(&tt, &bdt);
-    char tz[32] = {0};
-    strftime(tz, sizeof(tz), "%z", &bdt);
-
-    return fmt::format_to(
-	ctx.out(), "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}:{:06}{}",
-	(bdt.tm_year + 1900), (bdt.tm_mon + 1), bdt.tm_mday, bdt.tm_hour,
-	bdt.tm_min, bdt.tm_sec,
-	duration_cast<std::chrono::microseconds>(
-	    t.time_since_epoch() % std::chrono::seconds(1))
-	    .count(),
-	tz);
-  }
-};
-
-template <SteadyTimepoint T>
-struct formatter<T> {
-  constexpr auto parse(fmt::format_parse_context& ctx) { return ctx.begin(); }
-  template <typename FormatContext>
-  auto format(const T& t, FormatContext& ctx) const
-  {
-    return fmt::format_to(
-	ctx.out(), "{}s",
-	std::chrono::duration<double>(t.time_since_epoch()).count());
-  }
-};
-}  // namespace fmt
 
 #endif // COMMON_CEPH_TIME_H

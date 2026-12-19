@@ -1,5 +1,5 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab ft=cpp
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
 #pragma once
 
@@ -49,6 +49,24 @@ enum {
   l_rgw_lua_script_ok,
   l_rgw_lua_script_fail,
 
+  l_rgw_d4n_cache_hits,
+  l_rgw_d4n_cache_misses,
+  l_rgw_d4n_cache_evictions,
+
+  l_rgw_kms_fetch_lat,
+  l_rgw_kms_error_transient,
+  l_rgw_kms_error_permanent,
+  l_rgw_kms_error_secret_store,
+
+  l_rgw_bucket_reshard_active,
+  l_rgw_bucket_reshard_active_shard_count,
+  l_rgw_bucket_reshard_ok,
+  l_rgw_bucket_reshard_failed,
+  l_rgw_bucket_reshard_start_time,
+  l_rgw_bucket_reshard_ok_end_time,
+  l_rgw_bucket_reshard_failed_end_time,
+  l_rgw_bucket_reshard_ok_time_avg,
+
   l_rgw_last,
 };
 
@@ -79,7 +97,10 @@ enum {
 
   l_rgw_op_list_buckets,
   l_rgw_op_list_buckets_lat,
-
+  
+  l_rgw_op_head_obj,
+  l_rgw_op_head_obj_lat,
+  
   l_rgw_op_last
 };
 
@@ -90,6 +111,36 @@ enum {
   l_rgw_persistent_topic_size,
 
   l_rgw_topic_last
+};
+
+enum {
+  l_rgw_lc_per_bucket_first = 18000,
+
+  l_rgw_lc_per_bucket_start_time,
+  l_rgw_lc_per_bucket_end_time,
+  l_rgw_lc_per_bucket_obj_scanned,
+  l_rgw_lc_per_bucket_obj_pending,
+  l_rgw_lc_per_bucket_obj_expired,
+  l_rgw_lc_per_bucket_obj_noncur_expired,
+  l_rgw_lc_per_bucket_obj_dm_expired,
+  l_rgw_lc_per_bucket_obj_transitioned,
+  l_rgw_lc_per_bucket_obj_mpu_aborted,
+
+  l_rgw_lc_per_bucket_last
+};
+
+enum {
+  l_rgw_bucket_reshard_first = 19000,
+
+  l_rgw_bucket_reshard_per_bucket_active_shard_count,
+  l_rgw_bucket_reshard_per_bucket_ok,
+  l_rgw_bucket_reshard_per_bucket_failed,
+  l_rgw_bucket_reshard_per_bucket_start_time,
+  l_rgw_bucket_reshard_per_bucket_ok_end_time,
+  l_rgw_bucket_reshard_per_bucket_failed_end_time,
+  l_rgw_bucket_reshard_per_bucket_ok_time_avg,
+
+  l_rgw_bucket_reshard_last,
 };
 
 namespace rgw::op_counters {
@@ -125,3 +176,18 @@ public:
 };
 
 } // namespace rgw::persistent_topic_counters
+
+namespace rgw::lc_counters {
+
+std::shared_ptr<PerfCounters> get(const std::string& bucket_name,
+                                  const std::string& tenant);
+
+} // namespace rgw::lc_counters
+
+
+namespace rgw::bucket_reshard_counters {
+
+std::shared_ptr<PerfCounters> get(const std::string& bucket_name,
+                                  const std::string& tenant);
+
+} // namespace rgw::bucket_reshard_counters

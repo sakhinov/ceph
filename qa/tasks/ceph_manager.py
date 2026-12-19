@@ -113,6 +113,7 @@ def get_valgrind_args(testdir, name, preamble, v, exit_on_first_error=True, cd=T
             '--soname-synonyms=somalloc=*tcmalloc*',
             '--num-callers=50',
             '--suppressions={tdir}/valgrind.supp'.format(tdir=testdir),
+            '--gen-suppressions=all',
             '--xml=yes',
             '--xml-file={vdir}/{n}.log'.format(vdir=val_path, n=name),
             '--time-stamp=yes',
@@ -125,6 +126,7 @@ def get_valgrind_args(testdir, name, preamble, v, exit_on_first_error=True, cd=T
             '--child-silent-after-fork=yes',
             '--soname-synonyms=somalloc=*tcmalloc*',
             '--suppressions={tdir}/valgrind.supp'.format(tdir=testdir),
+            '--gen-suppressions=all',
             '--log-file={vdir}/{n}.log'.format(vdir=val_path, n=name),
             '--time-stamp=yes',
             '--vgdb=yes',
@@ -208,7 +210,7 @@ class OSDThrasher(Thrasher):
 
         self.ceph_manager = manager
         self.cluster = manager.cluster
-        self.ceph_manager.wait_for_clean()
+        self.ceph_manager.wait_for_clean(wait_for_migration=False)
         osd_status = self.ceph_manager.get_osd_status()
         self.in_osds = osd_status['in']
         self.live_osds = osd_status['live']
@@ -569,23 +571,45 @@ class OSDThrasher(Thrasher):
 
     def out_host(self, host=None):
         """
-        Make all osds on a host out
+        Make all OSDs on a host out if the host has more than min_in OSDs.
         :param host: Host to be marked.
         """
-        # check that all osd remotes have a valid console
+        # Check that all OSD remotes have a valid console
         osds = self.ceph_manager.ctx.cluster.only(teuthology.is_type('osd', self.ceph_manager.cluster))
-        if host is None:
-            host = random.choice(list(osds.remotes.keys()))
-        self.log("Removing all osds in host %s" % (host,))
+        all_hosts = list(osds.remotes.keys())
+        min_in = self.minin
+        
+        if host is not None:
+            all_hosts = [host] if host in all_hosts else []
 
-        for role in osds.remotes[host]:
-            if not role.startswith("osd."):
-                continue
-            osdid = int(role.split('.')[1])
-            if self.in_osds.count(osdid) == 0:
-                continue
-            self.out_osd(osdid)
+        random.shuffle(all_hosts)  # Shuffle the list to pick hosts randomly
+        
+        for host in all_hosts:
+            self.log("Checking the number of in OSDs in host %s" % (host,))
 
+            # Count the number of in OSDs in the host
+            in_host_osd_count = 0
+            for role in osds.remotes[host]:
+                if role.startswith("osd."):
+                    osdid = int(role.split('.')[1])
+                    if osdid in self.in_osds:
+                        in_host_osd_count += 1
+
+            # Check taking out that host will cause the number 
+            # of in OSDs to be less than min_in
+            if len(self.in_osds) - in_host_osd_count >= min_in:
+                self.log("Removing all OSDs in host %s" % (host,))
+                # Proceed to take out OSDs
+                for role in osds.remotes[host]:
+                    if role.startswith("osd."):
+                        osdid = int(role.split('.')[1])
+                        if osdid in self.in_osds:
+                            self.out_osd(osdid)
+                return
+            else:
+                self.log("Host %s can't be trashed as it will left %d OSDs in" % (host, len(self.in_osds) - in_host_osd_count))
+
+        self.log("No suitable host found to thrash")
 
     def out_osd(self, osd=None):
         """
@@ -668,6 +692,45 @@ class OSDThrasher(Thrasher):
         self.log('Setting full ratio back to .95')
         self.ceph_manager.raw_cluster_cmd('osd', 'set-full-ratio', '.95')
 
+    def _zones_of_blocks(self, pool, up):
+        """
+        For a pool over zones, the OSDs of each zone the PG uses, each
+        holding size / num_zones of its OSDs. For an erasure coded pool
+        they are in block order: the monitors cancel an upmap that puts a
+        zone block in more than one zone, or two blocks in one zone. They
+        keep an upmap that leaves a replicated PG in fewer zones, and the
+        PG then cannot peer. None when up does not show every zone: a
+        zone is that of any of its OSDs in up.
+        """
+        out = self.ceph_manager.raw_cluster_cmd('osd', 'tree', '-f', 'json')
+        nodes = {n['id']: n for n in json.loads(out)['nodes']}
+        osd_zone = {}
+        zone_osds = {}
+        for zone in nodes.values():
+            if zone['id'] >= 0 or \
+               zone['type_id'] != pool['peering_crush_bucket_barrier']:
+                continue
+            todo = [zone['id']]
+            while todo:
+                node = nodes[todo.pop()]
+                if node['id'] >= 0:
+                    osd_zone[node['id']] = zone['id']
+                    zone_osds.setdefault(zone['id'], []).append(node['id'])
+                todo += node.get('children', [])
+        block = pool['size'] // pool['num_zones']
+        if pool['type'] == 3:
+            zones = []
+            for i in range(0, len(up), block):
+                found = {osd_zone[o] for o in up[i:i + block] if o in osd_zone}
+                zones.append(found.pop() if len(found) == 1 else None)
+        else:
+            zones = list(dict.fromkeys(osd_zone[o] for o in up if o in osd_zone))
+        if len(zones) != pool['num_zones'] or None in zones or \
+           len(set(zones)) != len(zones) or \
+           any(len(zone_osds[z]) < block for z in zones):
+            return None
+        return [zone_osds[z] for z in zones]
+
     def thrash_pg_upmap(self):
         """
         Install or remove random pg_upmap entries in OSDMap
@@ -691,9 +754,21 @@ class OSDThrasher(Thrasher):
                     self.log('No pools; doing nothing')
                     return
                 n = sizes[0]
-                osds = self.in_osds + self.out_osds
-                shuffle(osds)
-                osds = osds[0:n]
+                pool = [x for x in j['pools'] if x['pool'] == poolid][0]
+                if pool.get('num_zones', 1) > 1:
+                    zones = self._zones_of_blocks(pool, pg['up'])
+                    if zones is None:
+                        self.log('No zones for %s; doing nothing' % pgid)
+                        return
+                    # the same share of OSDs in each zone, perhaps swapping zones
+                    shuffle(zones)
+                    osds = []
+                    for zone in zones:
+                        osds += random.sample(zone, n // len(zones))
+                else:
+                    osds = self.in_osds + self.out_osds
+                    shuffle(osds)
+                    osds = osds[0:n]
                 self.log('Setting %s to %s' % (pgid, osds))
                 cmd = ['osd', 'pg-upmap', pgid] + [str(x) for x in osds]
                 self.log('cmd %s' % cmd)
@@ -736,9 +811,27 @@ class OSDThrasher(Thrasher):
                     self.log('No pools; doing nothing')
                     return
                 n = sizes[0]
-                osds = self.in_osds + self.out_osds
-                shuffle(osds)
-                osds = osds[0:n*2]
+                pool = [x for x in j['pools'] if x['pool'] == poolid][0]
+                if pool.get('num_zones', 1) > 1:
+                    zones = self._zones_of_blocks(pool, pg['up'])
+                    if zones is None:
+                        self.log('No zones for %s; doing nothing' % pgid)
+                        return
+                    # each moved OSD stays in its zone
+                    osds = []
+                    for src in pg['up']:
+                        zone = next((z for z in zones if src in z), [])
+                        dsts = [o for o in zone
+                                if o not in pg['up'] and o not in osds]
+                        if dsts and random.random() < .5:
+                            osds += [src, random.choice(dsts)]
+                    if not osds:
+                        self.log('No OSD to move %s to; doing nothing' % pgid)
+                        return
+                else:
+                    osds = self.in_osds + self.out_osds
+                    shuffle(osds)
+                    osds = osds[0:n*2]
                 self.log('Setting %s to %s' % (pgid, osds))
                 cmd = ['osd', 'pg-upmap-items', pgid] + [str(x) for x in osds]
                 self.log('cmd %s' % cmd)
@@ -846,11 +939,16 @@ class OSDThrasher(Thrasher):
             self.ceph_manager.raw_cluster_cmd('osd', 'primary-affinity',
                                               str(osd), str(1))
 
-    def do_join(self):
+    def stop(self):
+        """
+        Stop the thrasher
+        """
+        self.stopping = True
+
+    def join(self):
         """
         Break out of this Ceph loop
         """
-        self.stopping = True
         self.thread.get()
         if self.sighup_delay:
             self.log("joining the do_sighup greenlet")
@@ -864,6 +962,13 @@ class OSDThrasher(Thrasher):
         if self.noscrub_toggle_delay:
             self.log("joining the do_noscrub_toggle greenlet")
             self.noscrub_toggle_thread.join()
+
+    def stop_and_join(self):
+        """
+        Stop and join the thrasher
+        """
+        self.stop()
+        return self.join()
 
     def grow_pool(self):
         """
@@ -914,7 +1019,13 @@ class OSDThrasher(Thrasher):
         have the option to specify which pool you
         want the PG from.
         """
-        pgs = self.ceph_manager.get_pg_stats()
+        with safe_while(sleep=5, tries=3, action="get_pg_stats") as proceed:
+            while proceed():
+                pgs = self.ceph_manager.get_pg_stats()
+                if pgs:
+                    break
+                # If pool has just been created it might not have PGs yet
+                self.log('No pgs; trying again')
         if not pgs:
             self.log('No pgs; doing nothing')
             return
@@ -971,9 +1082,7 @@ class OSDThrasher(Thrasher):
             timeout=self.config.get('timeout')
             )
         self.log("doing min_size thrashing")
-        self.ceph_manager.wait_for_clean(timeout=180)
-        assert self.ceph_manager.is_clean(), \
-            'not clean before minsize thrashing starts'
+        self.ceph_manager.wait_for_clean(timeout=180, wait_for_migration=False)
         start = time.time()
         while time.time() - start < self.config.get("test_min_size_duration", 1800):
             # look up k and m from all the pools on each loop, in case it
@@ -1004,8 +1113,19 @@ class OSDThrasher(Thrasher):
                 self.log("chose to kill {n} OSDs".format(n=most_killable))
                 acting_set = self.get_rand_pg_acting_set(pool_id)
                 assert most_killable < len(acting_set)
+                # kill the selected osds first, then mark them out. This makes
+                # the error inject a single 'atomic' failure. It simulates what
+                # happens if multiple OSDs fail over a couple of minutes and
+                # then the mon marks them out mon_osd_down_out_interval (10 mins)
+                # later. In contrast if each osd is killed and marked out in turn
+                # then this simulates a rolling failure, here rebalancing and
+                # async recovery can start after the first osd is marked out
+                # further reducing redundancy. With this number of injects in
+                # quick succession this risks a PG in the pool becoming dead
                 for i in range(0, most_killable):
-                    self.kill_osd(osd=acting_set[i], mark_out=True)
+                    self.kill_osd(osd=acting_set[i])
+                for i in range(0, most_killable):
+                    self.out_osd(osd=acting_set[i])
                 self.log("dead_osds={d}, live_osds={ld}".format(d=self.dead_osds, ld=self.live_osds))
                 with safe_while(
                     sleep=25, tries=5,
@@ -1024,7 +1144,7 @@ class OSDThrasher(Thrasher):
         self.all_up_in() # revive all OSDs
 
         # Wait until all PGs are active+clean after we have revived all the OSDs
-        self.ceph_manager.wait_for_clean(timeout=self.config.get('timeout'))
+        self.ceph_manager.wait_for_clean(timeout=self.config.get('timeout'), wait_for_migration=False)
 
     def inject_pause(self, conf_key, duration, check_after, should_be_down):
         """
@@ -1217,7 +1337,8 @@ class OSDThrasher(Thrasher):
         # the test *should* fail!
         time.sleep(20)
         self.ceph_manager.wait_for_clean(
-            timeout=self.config.get('timeout')
+            timeout=self.config.get('timeout'),
+            wait_for_migration=False
             )
 
         # now we wait 20s for the backfill replicas to hear about the clean
@@ -1226,7 +1347,8 @@ class OSDThrasher(Thrasher):
         self.kill_osd(mark_down=True, mark_out=True)
         self.log("Waiting for clean again")
         self.ceph_manager.wait_for_clean(
-            timeout=self.config.get('timeout')
+            timeout=self.config.get('timeout'),
+            wait_for_migration=False
             )
         self.log("Waiting for trim")
         time.sleep(int(self.config.get("map_discontinuity_sleep_time", 40)))
@@ -1254,7 +1376,6 @@ class OSDThrasher(Thrasher):
                  (minin, minout, minlive, mindead, chance_down))
         actions = []
         if thrash_hosts:
-            self.log("check thrash_hosts")
             if len(self.in_osds) > minin:
                 self.log("check thrash_hosts: in_osds > minin")
                 actions.append((self.out_host, 1.0,))
@@ -1599,6 +1720,11 @@ class CephManager:
         timeout = kwargs.pop('timeout', 120)
         return ['sudo'] + self.pre + ['timeout', f'{timeout}', 'ceph',
                                       '--cluster', self.cluster]
+    def save_conf_epoch(self):
+        p = self.ceph("config log 1 --format=json")
+        J = json.loads(p.stdout.getvalue())
+        self.ctx.conf_epoch = J[0]["version"]
+        log.info("config epoch is %d", self.ctx.conf_epoch)
 
     def ceph(self, cmd, **kwargs):
         """
@@ -2129,15 +2255,29 @@ class CephManager:
         when creating an erasure coded pool.
         """
         with self.lock:
+            # msr rules require at least squid
+            if 'crush-osds-per-failure-domain' in profile:
+                self.raw_cluster_cmd(
+                    'osd', 'set-require-min-compat-client', 'squid')
             args = cmd_erasure_code_profile(profile_name, profile)
             self.raw_cluster_cmd(*args)
 
-    def create_erasure_code_crush_rule(self, rule_name, profile):
+    def create_erasure_code_crush_rule(self, rule_name, profile,
+                                       num_zones=None,
+                                       erasure_code_profile_name=None):
         """
         Create an erasure code crush rule that can be used as a parameter
         when creating an erasure coded pool.
+        :param num_zones: if > 1, build a stretch rule that places the k+m
+                          shards of erasure_code_profile_name in each zone,
+                          as a multi-zone pool needs
         """
         with self.lock:
+            if num_zones is not None and int(num_zones) > 1:
+                self.raw_cluster_cmd(
+                    'osd', 'crush', 'rule', 'create-erasure', rule_name,
+                    erasure_code_profile_name, '--num_zones', str(num_zones))
+                return
             args = cmd_ec_crush_profile(rule_name, profile)
             self.raw_cluster_cmd(*args)
 
@@ -2145,7 +2285,9 @@ class CephManager:
                                      erasure_code_profile_name=None,
                                      erasure_code_crush_rule_name=None,
                                      min_size=None,
-                                     erasure_code_use_overwrites=False):
+                                     erasure_code_use_overwrites=False,
+                                     num_zones=None,
+                                     osd_failure_domain=None):
         """
         Create a pool named unique_pool_X where X is unique.
         """
@@ -2159,12 +2301,15 @@ class CephManager:
                 erasure_code_profile_name=erasure_code_profile_name,
                 erasure_code_crush_rule_name=erasure_code_crush_rule_name,
                 min_size=min_size,
-                erasure_code_use_overwrites=erasure_code_use_overwrites)
+                erasure_code_use_overwrites=erasure_code_use_overwrites,
+                num_zones=num_zones,
+                osd_failure_domain=osd_failure_domain)
         return name
 
     @contextlib.contextmanager
-    def pool(self, pool_name, pg_num=16, erasure_code_profile_name=None):
-        self.create_pool(pool_name, pg_num, erasure_code_profile_name)
+    def pool(self, pool_name, pg_num=16, erasure_code_profile_name=None, num_zones=None):
+        self.create_pool(pool_name, pg_num, erasure_code_profile_name,
+                         num_zones=num_zones)
         yield
         self.remove_pool(pool_name)
 
@@ -2172,7 +2317,10 @@ class CephManager:
                     erasure_code_profile_name=None,
                     erasure_code_crush_rule_name=None,
                     min_size=None,
-                    erasure_code_use_overwrites=False):
+                    erasure_code_use_overwrites=False,
+                    num_zones=None,
+                    osd_failure_domain=None,
+                    pool_type='replicated'):
         """
         Create a pool named from the pool_name parameter.
         :param pool_name: name of the pool being created.
@@ -2182,6 +2330,10 @@ class CephManager:
         :param erasure_code_crush_rule_name: if set and !None create an
                                              erasure coded pool using the crush rule
         :param erasure_code_use_overwrites: if true, allow overwrites
+        :param num_zones: if set, configure the number of zones for pool
+        :param osd_failure_domain: if set, pass --osd_failure_domain to pool create;
+                                   required when num_zones > 1 and the CRUSH topology
+                                   uses a non-default failure domain (e.g. 'osd')
         """
         with self.lock:
             assert isinstance(pool_name, str)
@@ -2189,17 +2341,33 @@ class CephManager:
             assert pool_name not in self.pools
             self.log("creating pool_name %s" % (pool_name,))
             if erasure_code_profile_name:
-                cmd_args = ['osd', 'pool', 'create', 
-                            pool_name, str(pg_num), 
-                            str(pg_num), 'erasure', 
+                cmd_args = ['osd', 'pool', 'create',
+                            pool_name, str(pg_num),
+                            str(pg_num), 'erasure',
                             erasure_code_profile_name]
-
                 if erasure_code_crush_rule_name:
                     cmd_args.extend([erasure_code_crush_rule_name])
+
+                if num_zones is not None:
+                    cmd_args.extend(['--num_zones', str(num_zones)])
+                self.raw_cluster_cmd(*cmd_args)
+            elif pool_type == 'erasure':
+                cmd_args = ['osd', 'pool', 'create',
+                            pool_name, str(pg_num),
+                            str(pg_num), 'erasure']
+                if num_zones is not None:
+                    cmd_args.extend(['--num_zones', str(num_zones)])
+                    if osd_failure_domain is not None:
+                        cmd_args.extend(['--osd_failure_domain', osd_failure_domain])
                 self.raw_cluster_cmd(*cmd_args)
             else:
-                self.raw_cluster_cmd('osd', 'pool', 'create',
-                                     pool_name, str(pg_num))
+                cmd_args = ['osd', 'pool', 'create',
+                            pool_name, str(pg_num)]
+                if num_zones is not None:
+                    cmd_args.extend(['--num_zones', str(num_zones)])
+                    if osd_failure_domain is not None:
+                        cmd_args.extend(['--osd_failure_domain', osd_failure_domain])
+                self.raw_cluster_cmd(*cmd_args)
             if min_size is not None:
                 self.raw_cluster_cmd(
                     'osd', 'pool', 'set', pool_name,
@@ -2254,7 +2422,7 @@ class CephManager:
         """
         with self.lock:
             if self.pools:
-                return random.sample(self.pools.keys(), 1)[0]
+                return random.sample(list(self.pools.keys()), 1)[0]
 
     def get_pool_pg_num(self, pool_name):
         """
@@ -2441,6 +2609,14 @@ class CephManager:
         j = json.loads('\n'.join(out.split('\n')[1:]))
         return next((p['stats'] for p in j['pools'] if p['name'] == name),
                     None)
+
+    def get_cluster_df_stats(self):
+        """
+        Get the cluster df stats
+        """
+        out = self.raw_cluster_cmd('df', '--format=json')
+        j = json.loads('\n'.join(out.split('\n')[1:]))
+        return j['stats']
 
     def get_pgids_to_force(self, backfill):
         """
@@ -2680,6 +2856,29 @@ class CephManager:
                 num += 1
         return num
 
+    def get_num_active_clean_or_migrating(self):
+        """
+        Get number of active+clean PGs plus any non-clean
+        PGs that are in a migration state.
+        """
+        pgs = self.get_pg_stats()
+        return self._get_num_active_clean_or_migrating(pgs)
+
+    def _get_num_active_clean_or_migrating(self, pgs):
+        num = 0
+        for pg in pgs:
+            if (pg['state'].count('active') and
+                pg['state'].count('clean') and
+                not pg['state'].count('stale')):
+                num += 1
+            elif (pg['state'].count('active') and
+                  not pg['state'].count('stale') and
+                  (pg['state'].count('migrating') or
+                   pg['state'].count('migration_wait') or
+                   pg['state'].count('migration_toofull'))):
+                num += 1
+        return num
+
     def get_is_making_recovery_progress(self):
         """
         Return whether there is recovery progress discernable in the
@@ -2690,6 +2889,28 @@ class CephManager:
         bps = status['pgmap'].get('recovering_bytes_per_sec', 0)
         ops = status['pgmap'].get('recovering_objects_per_sec', 0)
         return kps > 0 or bps > 0 or ops > 0
+
+    def get_is_making_migration_progress(self):
+        """
+        Return whether there is migration progress discernable in the
+        raw cluster status
+        """
+        status = self.raw_cluster_status()
+        bps = status['pgmap'].get('migrating_bytes_per_sec', 0)
+        ops = status['pgmap'].get('migrating_objects_per_sec', 0)
+        return bps > 0 or ops > 0
+
+    def get_is_migration_paused(self):
+        """
+        Return whether there are migration PGs in migration_wait
+        or migration_toofull states
+        """
+        pgs = self.get_pg_stats()
+        for pg in pgs:
+            if (pg['state'].count('migration_wait') or
+                pg['state'].count('migration_toofull')):
+                return True
+        return False
 
     def get_num_active(self):
         """
@@ -2752,6 +2973,59 @@ class CephManager:
                  num += 1
         return num
 
+    def _print_not_active_clean_pg(self, pgs):
+        """
+        Print the PGs that are not active+clean.
+        """
+        for pg in pgs:
+            if not (pg['state'].count('active') and
+                    pg['state'].count('clean') and
+                    not pg['state'].count('stale')):
+                log.debug(
+                    "PG %s is not active+clean, but %s",
+                    pg['pgid'], pg['state']
+                )
+
+    def pg_all_active_clean(self):
+        """
+        Check if all pgs are active+clean
+        return: True if all pgs are active+clean else False
+        """
+        pgs = self.get_pg_stats()
+        result = self._get_num_active_clean(pgs) == len(pgs)
+        if result:
+            log.debug("All PGs are active+clean")
+        else:
+            log.debug("Not all PGs are active+clean")
+            self._print_not_active_clean_pg(pgs)
+        return result
+
+    def _print_not_active_pg(self, pgs):
+        """
+        Print the PGs that are not active.
+        """
+        for pg in pgs:
+            if not (pg['state'].count('active')
+                    and not pg['state'].count('stale')):
+                log.debug(
+                    "PG %s is not active, but %s",
+                    pg['pgid'], pg['state']
+                )
+
+    def pg_all_active(self):
+        """
+        Check if all pgs are active
+        return: True if all pgs are active else False
+        """
+        pgs = self.get_pg_stats()
+        result = self._get_num_active(pgs) == len(pgs)
+        if result:
+            log.debug("All PGs are active")
+        else:
+            log.debug("Not all PGs are active")
+            self._print_not_active_pg(pgs)
+        return result
+
     def is_clean(self):
         """
         True if all pgs are clean
@@ -2783,9 +3057,11 @@ class CephManager:
         """
         pgs = self.get_pg_stats()
         for pg in pgs:
-           if pg['state'] != 'active+clean':
-             self.log('PG %s is not active+clean' % pg['pgid'])
-             self.log(pg)
+            if not (pg['state'].count('active') and
+                    pg['state'].count('clean') and
+                    not pg['state'].count('stale')):
+                self.log('PG %s is not active+clean' % pg['pgid'])
+                self.log(pg)
 
     def dump_pgs_not_active_down(self):
         """
@@ -2793,9 +3069,9 @@ class CephManager:
         """
         pgs = self.get_pg_stats()
         for pg in pgs:
-           if 'active' not in pg['state'] and 'down' not in pg['state']:
-             self.log('PG %s is not active or down' % pg['pgid'])
-             self.log(pg)
+            if 'active' not in pg['state'] and 'down' not in pg['state']:
+                self.log('PG %s is not active or down' % pg['pgid'])
+                self.log(pg)
 
     def dump_pgs_not_active(self):
         """
@@ -2803,9 +3079,9 @@ class CephManager:
         """
         pgs = self.get_pg_stats()
         for pg in pgs:
-           if 'active' not in pg['state']:
-             self.log('PG %s is not active' % pg['pgid'])
-             self.log(pg)
+            if 'active' not in pg['state']:
+                self.log('PG %s is not active' % pg['pgid'])
+                self.log(pg)
 
     def dump_pgs_not_active_peered(self, pgs):
         for pg in pgs:
@@ -2813,17 +3089,28 @@ class CephManager:
                 self.log('PG %s is not active or peered' % pg['pgid'])
                 self.log(pg)
 
-    def wait_for_clean(self, timeout=1200):
+    def wait_for_clean(self, timeout=1200, wait_for_migration=True):
         """
         Returns true when all pgs are clean.
         """
         self.log("waiting for clean")
         start = time.time()
-        num_active_clean = self.get_num_active_clean()
-        while not self.is_clean():
+        if wait_for_migration:
+            count_func = self._get_num_active_clean
+        else:
+            count_func = self._get_num_active_clean_or_migrating
+        pgs = self.get_pg_stats()
+        last_count = count_func(pgs)
+        while count_func(pgs) != len(pgs):
             if timeout is not None:
                 if self.get_is_making_recovery_progress():
-                    self.log("making progress, resetting timeout")
+                    self.log("making recovery progress, resetting timeout")
+                    start = time.time()
+                elif wait_for_migration and self.get_is_making_migration_progress():
+                    self.log("making migration progress, resetting timeout")
+                    start = time.time()
+                elif wait_for_migration and self.get_is_migration_paused():
+                    self.log("migration paused (waiting or toofull) resetting timeout")
                     start = time.time()
                 else:
                     self.log("no progress seen, keeping timeout for now")
@@ -2832,10 +3119,11 @@ class CephManager:
                         self.dump_pgs_not_active_clean()
                         assert time.time() - start < timeout, \
                             'wait_for_clean: failed before timeout expired'
-            cur_active_clean = self.get_num_active_clean()
-            if cur_active_clean != num_active_clean:
+            pgs = self.get_pg_stats()
+            current_count = count_func(pgs)
+            if current_count != last_count:
                 start = time.time()
-                num_active_clean = cur_active_clean
+                last_count = current_count
             time.sleep(3)
         self.log("clean!")
 
@@ -3099,8 +3387,9 @@ class CephManager:
         Revive osds by either power cycling (if indicated by the config)
         or by restarting.
         """
-        if self.config.get('powercycle'):
+        if self.config.get('powercycle') or self.cephadm:
             remote = self.find_remote('osd', osd)
+        if self.config.get('powercycle'):
             self.log('kill_osd on osd.{o} doing powercycle of {s}'.
                      format(o=osd, s=remote.name))
             self._assert_ipmi(remote)
@@ -3112,6 +3401,14 @@ class CephManager:
             mount_osd_data(self.ctx, remote, self.cluster, str(osd))
             self.make_admin_daemon_dir(remote)
             self.ctx.daemons.get_daemon('osd', osd, self.cluster).reset()
+        if self.cephadm:
+            # If the OSD was killed hard by the OSD thrasher or a powercycle,
+            # the unit may be left in 'failed' state, which prevents restart.
+            # reset-failed clears that state
+            fsid = self.ctx.ceph[self.cluster].fsid
+            service = 'ceph-{fsid}@osd.{osd}'.format(fsid=fsid, osd=osd)
+            self.log('resetting systemd failed state for %s' % service)
+            remote.run(args=['sudo', 'systemctl', 'reset-failed', service])
         self.ctx.daemons.get_daemon('osd', osd, self.cluster).restart()
 
         if not skip_admin_check:
@@ -3177,7 +3474,22 @@ class CephManager:
             self._assert_ipmi(remote)
             remote.console.power_on()
             self.make_admin_daemon_dir(remote)
-        self.ctx.daemons.get_daemon('mon', mon, self.cluster).restart()
+        daemon = self.ctx.daemons.get_daemon('mon', mon, self.cluster)
+        try:
+            daemon.restart()
+        except CommandFailedError:
+            if not self.cephadm:
+                raise
+            # https://tracker.ceph.com/issues/80583
+            # Reset failed systemd state if mon restart failed during thrashing
+            # before retrying to prevent mon quorum timeout
+            fsid = self.ctx.ceph[self.cluster].fsid
+            service = 'ceph-{fsid}@mon.{mon}'.format(fsid=fsid, mon=mon)
+            self.log('restarting mon.{m} failed, resetting systemd state for '
+                     '{s} and retrying'.format(m=mon, s=service))
+            self.find_remote('mon', mon).run(
+                args=['sudo', 'systemctl', 'reset-failed', service])
+            daemon.restart()
 
     def revive_mgr(self, mgr):
         """
@@ -3193,6 +3505,26 @@ class CephManager:
             self.make_admin_daemon_dir(remote)
         self.ctx.daemons.get_daemon('mgr', mgr, self.cluster).restart()
 
+    def get_crush_rule_id(self, crush_rule_name):
+        """
+        Get crush rule id by name
+        :returns: int -- crush rule id
+        """
+        out = self.raw_cluster_cmd('osd', 'crush', 'rule', 'dump', '--format=json')
+        j = json.loads('\n'.join(out.split('\n')[1:]))
+        for rule in j:
+            if rule['rule_name'] == crush_rule_name:
+                return rule['rule_id']
+        assert False, 'rule %s not found' % crush_rule_name
+
+    def get_mon_dump_json(self):
+        """
+        mon dump --format=json converted to a python object
+        :returns: the python object
+        """
+        out = self.raw_cluster_cmd('mon', 'dump', '--format=json')
+        return json.loads('\n'.join(out.split('\n')[1:]))
+
     def get_mon_status(self, mon):
         """
         Extract all the monitor status information from the cluster
@@ -3207,6 +3539,14 @@ class CephManager:
         out = self.raw_cluster_cmd('quorum_status')
         j = json.loads(out)
         return j['quorum']
+
+    def get_mon_quorum_names(self):
+        """
+        Extract monitor quorum names from the cluster
+        """
+        out = self.raw_cluster_cmd('quorum_status')
+        j = json.loads(out)
+        return j['quorum_names']
 
     def wait_for_mon_quorum_size(self, size, timeout=300):
         """
@@ -3243,14 +3583,39 @@ class CephManager:
             self.log('health:\n{h}'.format(h=out))
         return json.loads(out)
 
-    def wait_until_healthy(self, timeout=None):
+    def wait_until_healthy(self, timeout=None, expected_checks=[]):
         self.log("wait_until_healthy")
         start = time.time()
-        while self.get_mon_health()['status'] != 'HEALTH_OK':
+        found = set()
+        while True:
+            health = self.get_mon_health()
+            if health['status'] == 'HEALTH_OK':
+                break
+            found = set()
+            okay = True
+            unhealthy = []
+            for name, check in health['checks'].items():
+                if check['muted']:
+                    log.debug("{} is muted", name)
+                elif name in expected_checks:
+                    log.info("{} in expected_checks", name)
+                    found.add(name)
+                else:
+                    unhealthy.append(name)
+                    okay = False
+            if okay:
+                break
             if timeout is not None:
-                assert time.time() - start < timeout, \
-                    'timeout expired in wait_until_healthy'
+                if timeout < (time.time() - start):
+                    what = ", ".join(unhealthy)
+                    err = f"timeout {timeout}s expired waiting for healthy cluster with these unhealthy checks: {what}"
+                    raise RuntimeError(err)
             time.sleep(3)
+        if found != set(expected_checks):
+            exp = ", ".join(expected_checks)
+            fnd = ", ".join(found)
+            err = f"healthy cluster but expected_checks ({exp}) not equal to {fnd}"
+            raise RuntimeError(err)
         self.log("wait_until_healthy done")
 
     def get_filepath(self):
@@ -3287,6 +3652,73 @@ class CephManager:
             return {}
         self.log(task_status)
         return task_status
+
+    # Stretch mode related functions
+    def is_degraded_stretch_mode(self):
+        """
+        Return whether the cluster is in degraded stretch mode
+        """
+        try:
+            osdmap = self.get_osd_dump_json()
+            stretch_mode = osdmap.get('stretch_mode', {})
+            degraded_stretch_mode = stretch_mode.get('degraded_stretch_mode', 0)
+            self.log("is_degraded_stretch_mode: {0}".format(degraded_stretch_mode))
+            return degraded_stretch_mode == 1
+        except (TypeError, AttributeError) as e:
+            self.log("Error accessing degraded_stretch_mode: {0}".format(e))
+            return False
+
+    def is_recovering_stretch_mode(self):
+        """
+        Return whether the cluster is in the transient recovering stretch mode
+        (degraded_stretch_mode cleared but PGs still recovering).
+        """
+        try:
+            osdmap = self.get_osd_dump_json()
+            stretch_mode = osdmap.get('stretch_mode', {})
+            recovering = stretch_mode.get('recovering_stretch_mode', 0)
+            self.log("is_recovering_stretch_mode: {0}".format(recovering))
+            return recovering == 1
+        except (TypeError, AttributeError) as e:
+            self.log("Error accessing recovering_stretch_mode: {0}".format(e))
+            return False
+
+    def wait_for_degraded_stretch_mode(self, timeout=300):
+        """
+        Block until the cluster reports degraded stretch mode.
+        Raises AssertionError if the timeout expires first.
+        """
+        self.log("waiting for degraded stretch mode")
+        start = time.time()
+        while not self.is_degraded_stretch_mode():
+            if timeout is not None:
+                assert time.time() - start < timeout, \
+                    'timeout expired waiting for degraded stretch mode'
+            time.sleep(5)
+        self.log("cluster is in degraded stretch mode")
+
+    def wait_for_healthy_stretch_mode(self, timeout=600):
+        """
+        Block until degraded_stretch_mode == 0 AND recovering_stretch_mode == 0.
+
+        The monitor sets degraded_stretch_mode=0 / recovering_stretch_mode=1 as
+        soon as the second site rejoins, then waits for PGs to finish recovering
+        before clearing recovering_stretch_mode.  Checking only
+        is_degraded_stretch_mode() would exit too early, leaving PGs inactive.
+        Raises AssertionError if the timeout expires first.
+        """
+        self.log("waiting for healthy stretch mode")
+        start = time.time()
+        while True:
+            if not self.is_degraded_stretch_mode() and \
+                    not self.is_recovering_stretch_mode():
+                break
+            if timeout is not None:
+                assert time.time() - start < timeout, \
+                    'timeout expired waiting for healthy stretch mode'
+            time.sleep(10)
+        self.log("cluster has returned to healthy stretch mode")
+
 
 def utility_task(name):
     """

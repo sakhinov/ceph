@@ -15,7 +15,8 @@ Synopsis
 **ceph-volume** **inventory**
 
 **ceph-volume** **lvm** [ *trigger* | *create* | *activate* | *prepare*
-| *zap* | *list* | *batch* | *new-wal* | *new-db* | *migrate* ]
+| *zap* | *list* | *batch* | *new-wal* | *new-db* | *migrate*
+| *set-lockbox-secret* ]
 
 **ceph-volume** **simple** [ *trigger* | *scan* | *activate* ]
 
@@ -23,14 +24,20 @@ Synopsis
 Description
 ===========
 
-:program:`ceph-volume` is a single purpose command line tool to deploy logical
-volumes as OSDs, trying to maintain a similar API to ``ceph-disk`` when
-preparing, activating, and creating OSDs.
+:program:`ceph-volume` is a single-purpose command line tool to deploy logical
+volumes as OSDs. It maintains an API similar to that of the older ``ceph-disk``
+tool when preparing, activating, and creating OSDs.
 
-It deviates from ``ceph-disk`` by not interacting or relying on the udev rules
-that come installed for Ceph. These rules allow automatic detection of
-previously setup devices that are in turn fed into ``ceph-disk`` to activate
-them.
+Unlike legacy ``ceph-disk``, it does not interact with or rely on udev
+rules. Those rules allowed automatic detection of previously set up
+devices, which were in turn fed into ``ceph-disk`` to activate them.
+
+To identify block devices (for example in ``inventory`` or ``raw list``),
+``ceph-volume`` reads device metadata from ``/run/udev/data/``, a cache
+maintained by ``systemd-udevd`` on the host. This avoids spawning
+``udevadm`` subprocesses for each device. ``/run/udev`` must be visible to
+``ceph-volume`` (for example when run inside a container), and block devices
+must already have been processed by udev before these commands are invoked.
 
 
 Commands
@@ -70,7 +77,7 @@ lvm
 .. program:: ceph-volume lvm
 
 By making use of LVM tags, the ``lvm`` sub-command is able to store and later
-re-discover and query devices associated with OSDs so that they can later
+re-discover and query devices associated with OSDs so that they can later be
 activated.
 
 Subcommands:
@@ -251,7 +258,7 @@ For encrypting an OSD, the ``--dmcrypt`` flag must be added when preparing
 create
 ^^^^^^
 
-Wraps the two-step process to provision a new osd (calling ``prepare`` first
+Wraps the two-step process to provision a new OSD (calling ``prepare`` first
 and then ``activate``) into a single one. The reason to prefer ``prepare`` and
 then ``activate`` is to gradually introduce new OSDs into a cluster, and
 avoiding large amounts of data being rebalanced.
@@ -419,7 +426,7 @@ case it is attached to the OSD replacing one of the source devices. Following
 replacement rules apply (in the order of precedence, stop on the first match):
 
     - if source list has DB volume - target device replaces it.
-    - if source list has WAL volume - target device replace it.
+    - if source list has WAL volume - target device replaces it.
     - if source list has slow volume only - operation is not permitted,
       requires explicit allocation via new-db/new-wal command.
 
@@ -446,6 +453,31 @@ Required arguments:
 .. option:: --target
 
    logical volume to move data to
+
+set-lockbox-secret
+^^^^^^^^^^^^^^^^^^
+
+.. program:: ceph-volume lvm set-lockbox-secret
+
+Replace the lockbox cephx secret stored in the ``ceph.cephx_lockbox_secret``
+tag of every logical volume for one encrypted OSD. When ``lockbox.keyring``
+already exists in the OSD directory, it is rewritten too. A missing keyring is
+left absent. The new secret is read from stdin. This command does not contact
+the Monitors.
+
+Usage::
+
+    ceph-volume lvm set-lockbox-secret --osd-id OSD_ID --osd-fsid OSD_FSID
+
+Required arguments:
+
+.. option:: --osd-id
+
+   the OSD id
+
+.. option:: --osd-fsid
+
+   the OSD fsid
 
 simple
 ------
@@ -560,10 +592,10 @@ Availability
 ============
 
 :program:`ceph-volume` is part of Ceph, a massively scalable, open-source, distributed storage system. Please refer to
-the documentation at http://docs.ceph.com/ for more information.
+the documentation at https://docs.ceph.com/ for more information.
 
 
 See also
 ========
 
-:doc:`ceph-osd <ceph-osd>`\(8),
+:doc:`ceph-osd <ceph-osd>`\(8)

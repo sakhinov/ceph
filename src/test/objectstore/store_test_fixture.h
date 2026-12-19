@@ -8,17 +8,21 @@ class ObjectStore;
 
 class StoreTestFixture : virtual public ::testing::Test {
   const std::string type;
-  const std::string data_dir;
 
   std::stack<std::pair<std::string, std::string>> saved_settings;
   ConfigProxy* conf = nullptr;
+
+protected:
+  // Unique per-instance temp directory, set in SetUp() via mkdtemp.
+  // Using a unique directory makes it safe to run tests in parallel.
+  std::string data_dir;
 
 public:
   std::unique_ptr<ObjectStore> store;
   ObjectStore::CollectionHandle ch;
 
   explicit StoreTestFixture(const std::string& type)
-    : type(type), data_dir(type + ".test_temp_dir")
+    : type(type)
   {}
 
   void SetUp() override;
@@ -41,6 +45,7 @@ public:
   }
   void PopSettings(size_t);
   void CloseAndReopen();
+  void RemoveTestObjectStore();
   const std::string get_type() const {
     return type;
   }

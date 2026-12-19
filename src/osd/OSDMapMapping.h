@@ -1,5 +1,5 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
 
 #ifndef CEPH_OSDMAPMAPPING_H
@@ -10,7 +10,7 @@
 
 #include "osd/osd_types.h"
 #include "common/WorkQueue.h"
-#include "common/Cond.h"
+#include "common/Clock.h" // for ceph_clock_now()
 
 class OSDMap;
 
@@ -144,6 +144,7 @@ protected:
     }
 
     void _process(Item *i, ThreadPool::TPHandle &h) override;
+    void _process_finish(Item *i) override { delete i;}
 
     void _clear() override {
       ceph_assert(_empty());

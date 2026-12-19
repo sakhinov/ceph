@@ -1,5 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
 /*
  * Ceph - scalable distributed file system
  *
@@ -71,4 +72,14 @@ asio::awaitable<void> NeoRadosECTest::clean_pool() {
   co_await rados().mon_command(std::move(rule_rm), {}, nullptr, nullptr,
 			       asio::use_awaitable);
   co_return;
+}
+
+asio::awaitable<uint64_t> NeoRadosFastECTest::create_pool() {
+  co_return co_await ::create_fast_ec_pool(rados(), pool_name(),
+					    asio::use_awaitable);
+}
+
+asio::awaitable<void> NeoRadosFastECTest::clean_pool() {
+  co_return co_await ::delete_fast_ec_pool(rados(), pool().get_pool(),
+					    pool_name(), asio::use_awaitable);
 }

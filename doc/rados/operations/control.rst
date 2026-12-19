@@ -83,7 +83,7 @@ command:
 
    ceph pg dump [--format {format}]
 
-Here the valid formats are ``plain`` (default), ``json`` ``json-pretty``,
+Here the valid formats are ``plain`` (default), ``json``, ``json-pretty``,
 ``xml``, and ``xml-pretty``.  When implementing monitoring tools and other
 tools, it is best to use the ``json`` format.  JSON parsing is more
 deterministic than the ``plain`` format (which is more human readable), and the
@@ -143,6 +143,40 @@ To query OSD subsystem status, run the following command:
 .. prompt:: bash $
 
    ceph osd stat
+
+To show the ID, device class, weights, size, and usage of all OSDs in the
+cluster, run the following command:
+
+.. prompt:: bash $
+
+   ceph osd df
+
+The ``ceph osd df`` command appends a summary that includes OSD fullness
+statistics. When a cluster comprises multiple sizes and types of OSD
+media, this summary may be more useful by limiting the scope to a specific
+CRUSH device class by running a command of the following form:
+
+.. prompt:: bash $
+
+   ceph osd df hdd
+   ceph osd df ssd
+   ceph osd df qlc
+
+To limit the display and summary to the OSDs present on a specific host,
+run a command of the following form. Note that this command may be used
+on other CRUSH topology bucket types, for example `rack`:
+
+.. prompt:: bash $
+
+   ceph osd df NAME
+
+To display information for only a specific OSD, in this example osd.1701,
+run a command of the following form:
+
+.. prompt:: bash $
+
+   ceph osd df 1701
+
 
 To write a copy of the most recent OSD map to a file (see :ref:`osdmaptool
 <osdmaptool>`), run the following command:
@@ -318,13 +352,61 @@ command:
 
    ceph osd reweight {osd-num} {weight}
 
+To assign override weights to several OSDs at once, use the ``ceph osd
+reweightn`` command. All of the new weights are applied in a single OSD map
+epoch, which means that the cluster peers and remaps data once instead of once
+per OSD. The command takes a JSON object that maps OSD IDs to weights:
+
+.. prompt:: bash $
+
+   ceph osd reweightn '{"{osd-num}": "{weight}", ...}'
+
+.. note:: ``ceph osd reweightn`` is intended mainly for internal use by Ceph.
+   Most administrators should use ``ceph osd reweight-by-utilization``, ``ceph
+   osd reweight-by-pg``, or ``ceph osd reweight`` instead of running ``ceph osd
+   reweightn`` directly.
+
+.. important:: Unlike ``ceph osd reweight``, ``ceph osd reweightn`` does not
+   accept floating-point weights. Each weight must be an integer in 16.16
+   fixed-point form, where ``65536`` (``0x10000``) represents ``1.0``. To
+   convert a weight, multiply it by 65536 and round the result to an integer.
+   For example, ``0.5`` is ``32768`` and ``0.85`` is ``55706``. Fractional
+   values are not rejected. Instead, they are truncated at the decimal point:
+   ``"0.5"`` is read as ``0`` (which marks the OSD ``out``), and ``"1.0"`` is
+   read as ``1`` (a weight of approximately 0.00002). Both mistakes trigger
+   large-scale data movement. Values greater than ``65536`` are also accepted
+   and should not be used.
+
+For example, to set the override weight of ``osd.3`` to ``0.5`` and the
+override weight of ``osd.7`` to ``0.85``, run the following command:
+
+.. prompt:: bash $
+
+   ceph osd reweightn '{"3": "32768", "7": "55706"}'
+
+Both the OSD IDs and the weights must be JSON strings. A weight given as a
+JSON number (for example, ``{"3": 32768}``) is rejected. Single quotes inside
+the JSON object are treated as double quotes, so ``"{'3': '32768'}"`` is
+equivalent to the example above.
+
+All entries are validated before any weight is changed. If any entry is
+malformed or names an OSD that does not exist, the command fails and none of
+the weights are applied. In each of these cases the error message reports
+``unable to parse 'weights' value``, even when the actual problem is a
+nonexistent OSD.
+
+To confirm the new values, check the ``REWEIGHT`` column of ``ceph osd tree``
+or ``ceph osd df``.
+
 .. note:: Any assigned override reweight value will conflict with the balancer.
-   This means that if the balancer is in use, all override reweight values
-   should be ``1.0000`` in order to avoid suboptimal cluster behavior.
+   This means that when the balancer is in use, all override reweight values
+   must be reset to ``1.0000`` in order to avoid unbalanced usage and
+   full OSDs. Most clusters with no clients older than the Luminous release
+   should use the pg-upmap balancer instead of legacy reweighting.
 
 A cluster's OSDs can be reweighted in order to maintain balance if some OSDs
 are being disproportionately utilized. Note that override or ``reweight``
-weights have values relative to one another that default to 1.00000; their
+weights have values relative to one another that default to 1.00000. These
 values are not absolute, and these weights must be distinguished from CRUSH
 weights (which reflect the absolute capacity of a bucket, as measured in TiB).
 To reweight OSDs by utilization, run the following command:
@@ -335,7 +417,8 @@ To reweight OSDs by utilization, run the following command:
 
 By default, this command adjusts the override weight of OSDs that have ±20% of
 the average utilization, but you can specify a different percentage in the
-``threshold`` argument. 
+``threshold`` argument. As noted above, most clusters without pre-Luminous
+clients should run the balancer in pg-upmap mode instead.
 
 To limit the increment by which any OSD's reweight is to be changed, use the
 ``max_change`` argument (default: 0.05). To limit the number of OSDs that are
@@ -360,7 +443,7 @@ OSDs being evacuated or slowly brought into service.
 
 Operators of deployments that utilize Nautilus or newer (or later revisions of
 Luminous and Mimic) and that have no pre-Luminous clients might likely instead
-want to enable the `balancer`` module for ``ceph-mgr``.
+want to enable the ``balancer`` module for ``ceph-mgr``.
 
 The blocklist can be modified by adding or removing an IP address or a CIDR
 range. If an address is blocklisted, it will be unable to connect to any OSD.
@@ -492,8 +575,6 @@ standby if a standby is present), run the following command:
 .. prompt:: bash $
 
    ceph mds fail 0
-
-.. todo:: ``ceph mds`` subcommands missing docs: set, dump, getmap, stop, setmap
 
 
 Mon Subsystem

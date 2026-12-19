@@ -1,5 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
 /*
  * Ceph - scalable distributed file system
  *
@@ -226,6 +227,32 @@ void MonCapGrant::expand_profile(const EntityName& name) const
     // allow the Telemetry module to gather heap and mempool metrics
     profile_grants.push_back(MonCapGrant("heap"));
     profile_grants.push_back(MonCapGrant("dump_mempools"));
+    // alow getpoolstats for mgr modules
+    profile_grants.push_back(MonCapGrant("pg", MON_CAP_R));
+  }
+  if (profile == "rgw") {
+    // maps
+    profile_grants.push_back(MonCapGrant("mon", MON_CAP_R));
+    profile_grants.push_back(MonCapGrant("osd", MON_CAP_R));
+    // cluster log warnings, sent as the 'log' command
+    profile_grants.push_back(MonCapGrant("log"));
+    // statfs and pool stats
+    profile_grants.push_back(MonCapGrant("pg", MON_CAP_R));
+    // pool creation on first write; this command grant is checked
+    // explicitly in enforce_pool_op_caps, since MPoolOp carries no
+    // command name
+    profile_grants.push_back(MonCapGrant("osd pool create"));
+    // pool tuning on creation
+    profile_grants.push_back(MonCapGrant("osd pool application enable"));
+    profile_grants.back().command_args["app"] = StringConstraint(
+      StringConstraint::MATCH_TYPE_EQUAL, "rgw");
+    StringConstraint constraint(StringConstraint::MATCH_TYPE_REGEX,
+        string("pg_autoscale_bias|recovery_priority|bulk"));
+    profile_grants.push_back(MonCapGrant("osd pool set", "var", constraint));
+    // ssl certs under the rgw config-key prefix
+    constraint = StringConstraint(StringConstraint::MATCH_TYPE_PREFIX,
+                                  string("rgw/"));
+    profile_grants.push_back(MonCapGrant("config-key get", "key", constraint));
   }
   if (profile == "osd" || profile == "mds" || profile == "mon" ||
       profile == "mgr") {
@@ -278,9 +305,9 @@ void MonCapGrant::expand_profile(const EntityName& name) const
     profile_grants.back().command_args["entity"] = StringConstraint(
       StringConstraint::MATCH_TYPE_PREFIX, "client.rgw.");
     profile_grants.back().command_args["caps_mon"] = StringConstraint(
-      StringConstraint::MATCH_TYPE_EQUAL, "allow rw");
+      StringConstraint::MATCH_TYPE_EQUAL, "profile rgw");
     profile_grants.back().command_args["caps_osd"] = StringConstraint(
-      StringConstraint::MATCH_TYPE_EQUAL, "allow rwx");
+      StringConstraint::MATCH_TYPE_EQUAL, "profile rgw");
   }
   if (profile == "bootstrap-rbd" || profile == "bootstrap-rbd-mirror") {
     profile_grants.push_back(MonCapGrant("mon", MON_CAP_R));  // read monmap
@@ -529,23 +556,25 @@ void MonCap::dump(Formatter *f) const
   f->dump_string("text", text);
 }
 
-void MonCap::generate_test_instances(list<MonCap*>& ls)
+list<MonCap> MonCap::generate_test_instances()
 {
-  ls.push_back(new MonCap);
-  ls.push_back(new MonCap);
-  ls.back()->parse("allow *");
-  ls.push_back(new MonCap);
-  ls.back()->parse("allow rwx");
-  ls.push_back(new MonCap);
-  ls.back()->parse("allow service foo x");
-  ls.push_back(new MonCap);
-  ls.back()->parse("allow command bar x");
-  ls.push_back(new MonCap);
-  ls.back()->parse("allow service foo r, allow command bar x");
-  ls.push_back(new MonCap);
-  ls.back()->parse("allow command bar with k1=v1 x");
-  ls.push_back(new MonCap);
-  ls.back()->parse("allow command bar with k1=v1 k2=v2 x");
+  list<MonCap> ls;
+  ls.emplace_back();
+  ls.emplace_back();
+  ls.back().parse("allow *");
+  ls.emplace_back();
+  ls.back().parse("allow rwx");
+  ls.emplace_back();
+  ls.back().parse("allow service foo x");
+  ls.emplace_back();
+  ls.back().parse("allow command bar x");
+  ls.emplace_back();
+  ls.back().parse("allow service foo r, allow command bar x");
+  ls.emplace_back();
+  ls.back().parse("allow command bar with k1=v1 x");
+  ls.emplace_back();
+  ls.back().parse("allow command bar with k1=v1 k2=v2 x");
+  return ls;
 }
 
 // grammar

@@ -1,5 +1,5 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
 /*
  * Ceph - scalable distributed file system
@@ -30,6 +30,7 @@
 
 #include <limits.h>
 #include <string.h>
+#include <utility>
 
 #include <sqlite3ext.h>
 SQLITE_EXTENSION_INIT1
@@ -38,7 +39,7 @@ SQLITE_EXTENSION_INIT1
 #include "include/rados/librados.hpp"
 
 #include "common/Clock.h"
-#include "common/Formatter.h"
+#include "common/JSONFormatter.h"
 #include "common/ceph_argparse.h"
 #include "common/ceph_mutex.h"
 #include "common/common_init.h"
@@ -46,10 +47,17 @@ SQLITE_EXTENSION_INIT1
 #include "common/debug.h"
 #include "common/errno.h"
 #include "common/perf_counters.h"
+#include "common/strtol.h" // for strict_strtoll()
 #include "common/version.h"
 
 #include "include/libcephsqlite.h"
 #include "SimpleRADOSStriper.h"
+
+#ifdef WITH_CRIMSON
+#include "crimson/common/perf_counters_collection.h"
+#else
+#include "common/perf_counters_collection.h"
+#endif
 
 #define dout_subsys ceph_subsys_cephsqlite
 #undef dout_prefix
@@ -65,6 +73,7 @@ enum {
   P_OP_ACCESS,
   P_OP_FULLPATHNAME,
   P_OP_CURRENTTIME,
+  P_OP_SLEEP,
   P_OPF_CLOSE,
   P_OPF_READ,
   P_OPF_WRITE,
@@ -82,6 +91,8 @@ enum {
 
 using cctptr = boost::intrusive_ptr<CephContext>;
 using rsptr = std::shared_ptr<librados::Rados>;
+
+static void cephsqlite_atexit();
 
 struct cephsqlite_appdata {
   ~cephsqlite_appdata() {
@@ -104,6 +115,7 @@ struct cephsqlite_appdata {
     plb.add_time_avg(P_OP_ACCESS, "op_access", "Time average of Access operations");
     plb.add_time_avg(P_OP_FULLPATHNAME, "op_fullpathname", "Time average of FullPathname operations");
     plb.add_time_avg(P_OP_CURRENTTIME, "op_currenttime", "Time average of Currenttime operations");
+    plb.add_time_avg(P_OP_SLEEP, "op_sleep", "Time average of Sleep operations");
     plb.add_time_avg(P_OPF_CLOSE, "opf_close", "Time average of Close file operations");
     plb.add_time_avg(P_OPF_READ, "opf_read", "Time average of Read file operations");
     plb.add_time_avg(P_OPF_WRITE, "opf_write", "Time average of Write file operations");
@@ -205,12 +217,18 @@ private:
       lderr(cct) << "cannot connect: " << cpp_strerror(rc) << dendl;
       return rc;
     }
+    /* This **must** occur after OpenSSL registers any atexit handlers (**sigh**). */
+    std::call_once(atexit_registered, []() {
+      std::atexit(cephsqlite_atexit);
+    });
     auto s = _cluster->get_addrs();
     ldout(cct, 5) << "completed connection to RADOS with address " << s << dendl;
     cluster = std::move(_cluster);
+
     return 0;
   }
 
+  std::once_flag atexit_registered;
   ceph::mutex cluster_mutex = ceph::make_mutex("libcephsqlite");;
   cctptr cct;
   rsptr cluster;
@@ -246,7 +264,7 @@ struct cephsqlite_file {
   struct sqlite3_vfs* vfs = nullptr;
   int flags = 0;
   // There are 5 lock states: https://sqlite.org/c3ref/c_lock_exclusive.html
-  int lock = 0;
+  SimpleRADOSStriper::LockLevel lock = SimpleRADOSStriper::LockLevel::None;
   struct cephsqlite_fileloc loc{};
   struct cephsqlite_fileio io{};
 };
@@ -254,26 +272,41 @@ struct cephsqlite_file {
 
 #define getdata(vfs) (*((cephsqlite_appdata*)((vfs)->pAppData)))
 
+/*
+ * SQLite VFS lock states map directly to the SimpleRADOSStriper lock levels:
+ * SQLITE_LOCK_NONE (0)      -> Striper Level 0 (No locks)
+ * SQLITE_LOCK_SHARED (1)    -> Striper Level 1 (Primary shared)
+ * SQLITE_LOCK_RESERVED (2)  -> Striper Level 2 (Primary shared + XATTR_EXCL populated)
+ * SQLITE_LOCK_PENDING (3)   -> Striper Level 3 (Primary shared + XATTR_EXCL populated)
+ * SQLITE_LOCK_EXCLUSIVE (4) -> Striper Level 4 (Primary exclusive + XATTR_EXCL populated)
+ *
+ * The XATTR_EXCL attribute acts as a gatekeeper for writers to prevent upgrade deadlocks.
+ */
 static int Lock(sqlite3_file *file, int ilock)
 {
   auto f = (cephsqlite_file*)file;
+  auto target_lock = static_cast<SimpleRADOSStriper::LockLevel>(ilock);
   auto start = ceph::coarse_mono_clock::now();
-  df(5) << std::hex << ilock << dendl;
+  df(5) << std::hex << std::to_underlying(target_lock) << dendl;
 
   auto& lock = f->lock;
-  ceph_assert(!f->io.rs->is_locked() || lock > SQLITE_LOCK_NONE);
-  ceph_assert(lock <= ilock);
-  if (!f->io.rs->is_locked() && ilock > SQLITE_LOCK_NONE) {
-    if (int rc = f->io.rs->lock(0); rc < 0) {
+  ceph_assert(!f->io.rs->is_locked() || lock > SimpleRADOSStriper::LockLevel::None);
+  ceph_assert(lock <= target_lock);
+
+  if (lock < target_lock) {
+    if (int rc = f->io.rs->lock(target_lock); rc < 0) {
       df(5) << "failed: " << rc << dendl;
+      if (rc == -EBUSY) {
+        return SQLITE_BUSY;
+      }
       if (rc == -EBLOCKLISTED) {
         getdata(f->vfs).maybe_reconnect(f->io.cluster);
       }
-      return SQLITE_IOERR;
+      return SQLITE_IOERR_LOCK;
     }
   }
 
-  lock = ilock;
+  lock = target_lock;
   auto end = ceph::coarse_mono_clock::now();
   getdata(f->vfs).logger->tinc(P_OPF_LOCK, end-start);
   return SQLITE_OK;
@@ -282,14 +315,16 @@ static int Lock(sqlite3_file *file, int ilock)
 static int Unlock(sqlite3_file *file, int ilock)
 {
   auto f = (cephsqlite_file*)file;
+  auto target_lock = static_cast<SimpleRADOSStriper::LockLevel>(ilock);
   auto start = ceph::coarse_mono_clock::now();
-  df(5) << std::hex << ilock << dendl;
+  df(5) << std::hex << std::to_underlying(target_lock) << dendl;
 
   auto& lock = f->lock;
-  ceph_assert(lock == SQLITE_LOCK_NONE || (lock > SQLITE_LOCK_NONE && f->io.rs->is_locked()));
-  ceph_assert(lock >= ilock);
-  if (ilock <= SQLITE_LOCK_NONE && SQLITE_LOCK_NONE < lock) {
-    if (int rc = f->io.rs->unlock(); rc < 0) {
+  ceph_assert(lock == SimpleRADOSStriper::LockLevel::None || (lock > SimpleRADOSStriper::LockLevel::None && f->io.rs->is_locked()));
+  ceph_assert(lock >= target_lock);
+
+  if (lock > target_lock) {
+    if (int rc = f->io.rs->unlock(target_lock); rc < 0) {
       df(5) << "failed: " << rc << dendl;
       if (rc == -EBLOCKLISTED) {
         getdata(f->vfs).maybe_reconnect(f->io.cluster);
@@ -298,7 +333,7 @@ static int Unlock(sqlite3_file *file, int ilock)
     }
   }
 
-  lock = ilock;
+  lock = target_lock;
   auto end = ceph::coarse_mono_clock::now();
   getdata(f->vfs).logger->tinc(P_OPF_UNLOCK, end-start);
   return SQLITE_OK;
@@ -312,8 +347,17 @@ static int CheckReservedLock(sqlite3_file *file, int *result)
   *result = 0;
 
   auto& lock = f->lock;
-  if (lock > SQLITE_LOCK_SHARED) {
+  if (lock > SimpleRADOSStriper::LockLevel::Shared) {
     *result = 1;
+  } else {
+    bool is_reserved = false;
+    if (int rc = f->io.rs->check_reservation(&is_reserved); rc < 0) {
+      if (rc == -EBLOCKLISTED) {
+        getdata(f->vfs).maybe_reconnect(f->io.cluster);
+      }
+      return SQLITE_IOERR;
+    }
+    *result = is_reserved ? 1 : 0;
   }
 
   df(10);
@@ -423,6 +467,12 @@ static int Sync(sqlite3_file *file, int flags)
 }
 
 
+static bool should_inject_stat_error(CephContext* cct)
+{
+  auto p = cct->_conf.get_val<double>("cephsqlite_inject_stat_error_probability");
+  return p && rand() % 10000 < p * 10000.0;
+}
+
 static int FileSize(sqlite3_file *file, sqlite_int64 *osize)
 {
   auto f = (cephsqlite_file*)file;
@@ -430,12 +480,14 @@ static int FileSize(sqlite3_file *file, sqlite_int64 *osize)
   df(5) << dendl;
 
   uint64_t size = 0;
-  if (int rc = f->io.rs->stat(&size); rc < 0) {
+  int rc = should_inject_stat_error(f->io.cct.get()) ? -EIO : f->io.rs->stat(&size);
+  if (rc < 0) {
     df(5) << "stat failed: " << cpp_strerror(rc) << dendl;
     if (rc == -EBLOCKLISTED) {
       getdata(f->vfs).maybe_reconnect(f->io.cluster);
+      return SQLITE_IOERR_LOCK;
     }
-    return SQLITE_NOTFOUND;
+    return SQLITE_IOERR_FSTAT;
   }
 
   *osize = (sqlite_int64)size;
@@ -528,9 +580,30 @@ static int FileControl(sqlite3_file* sf, int op, void *arg)
   auto f = (cephsqlite_file*)sf;
   auto start = ceph::coarse_mono_clock::now();
   df(5) << op << ", " << arg << dendl;
+
+  int rc = SQLITE_NOTFOUND;
+  if (op == SQLITE_FCNTL_LOCKSTATE) {
+    auto* state = static_cast<int32_t*>(arg);
+    *state = std::to_underlying(f->lock);
+    df(5) << "SQLITE_FCNTL_LOCKSTATE: " << *state << dendl;
+    rc = SQLITE_OK;
+  } else if (op == SQLITE_FCNTL_SIZE_HINT) {
+    auto* hint = static_cast<int64_t*>(arg);
+    df(5) << "SQLITE_FCNTL_SIZE_HINT: " << *hint << dendl;
+    rc = SQLITE_OK;
+  } else if (op == SQLITE_FCNTL_LOCK_TIMEOUT) {
+    auto* timeout_ptr = static_cast<int32_t*>(arg);
+    int prev_timeout = f->io.rs->get_acquire_timeout().count();
+    auto value = std::chrono::milliseconds(*timeout_ptr);
+    df(2) << "Updating SQLITE_FCNTL_LOCK_TIMEOUT to " << value << dendl;
+    f->io.rs->set_acquire_timeout(std::chrono::milliseconds(*timeout_ptr));
+    *timeout_ptr = prev_timeout;
+    rc = SQLITE_OK;
+  }
+
   auto end = ceph::coarse_mono_clock::now();
   getdata(f->vfs).logger->tinc(P_OPF_FILECONTROL, end-start);
-  return SQLITE_NOTFOUND;
+  return rc;
 }
 
 static int DeviceCharacteristics(sqlite3_file* sf)
@@ -661,7 +734,27 @@ static int Delete(sqlite3_vfs* vfs, const char* path, int dsync)
     return SQLITE_IOERR;
   }
 
-  if (int rc = io.rs->lock(0); rc < 0) {
+  if (int rc = io.rs->lock(SimpleRADOSStriper::LockLevel::Shared); rc < 0) {
+    return SQLITE_IOERR;
+  }
+  if (int rc = io.rs->lock(SimpleRADOSStriper::LockLevel::Reserved); rc < 0) {
+    if (int rc = io.rs->unlock(SimpleRADOSStriper::LockLevel::None); rc < 0) {
+      dv(5) << "failed to unwind lock: " << rc << dendl;
+      if (rc == -EBLOCKLISTED) {
+        getdata(vfs).maybe_reconnect(io.cluster);
+      }
+      return SQLITE_IOERR;
+    }
+    return SQLITE_IOERR;
+  }
+  if (int rc = io.rs->lock(SimpleRADOSStriper::LockLevel::Exclusive); rc < 0) {
+    if (int rc = io.rs->unlock(SimpleRADOSStriper::LockLevel::None); rc < 0) {
+      dv(5) << "failed to unwind lock: " << rc << dendl;
+      if (rc == -EBLOCKLISTED) {
+        getdata(vfs).maybe_reconnect(io.cluster);
+      }
+      return SQLITE_IOERR;
+    }
     return SQLITE_IOERR;
   }
 
@@ -712,9 +805,15 @@ static int Access(sqlite3_vfs* vfs, const char* path, int flags, int* result)
   }
 
   uint64_t size = 0;
-  if (int rc = io.rs->stat(&size); rc < 0) {
+  int access_rc = SQLITE_OK;
+  if (int rc = should_inject_stat_error(cct.get()) ? -EIO : io.rs->stat(&size); rc < 0) {
     dv(5) << "= " << rc << " (" << cpp_strerror(rc) << ")" << dendl;
-    *result = 0;
+    if (rc == -EBLOCKLISTED) {
+      getdata(vfs).maybe_reconnect(cluster);
+      access_rc = SQLITE_IOERR_LOCK;
+    } else {
+      access_rc = SQLITE_IOERR_FSTAT;
+    }
   } else {
     dv(5) << "= 0" << dendl;
     *result = 1;
@@ -722,7 +821,7 @@ static int Access(sqlite3_vfs* vfs, const char* path, int flags, int* result)
 
   auto end = ceph::coarse_mono_clock::now();
   getdata(vfs).logger->tinc(P_OP_ACCESS, end-start);
-  return SQLITE_OK;
+  return access_rc;
 }
 
 /* This method is only called once for each database. It provides a chance to
@@ -769,6 +868,19 @@ static int CurrentTime(sqlite3_vfs* vfs, sqlite3_int64* time)
   return SQLITE_OK;
 }
 
+static int Sleep(sqlite3_vfs* vfs, int microseconds)
+{
+  auto start = ceph::coarse_mono_clock::now();
+  auto [cct, cluster] = getdata(vfs).get_cluster();
+  dv(5) << microseconds << dendl;
+
+  std::this_thread::sleep_for(std::chrono::microseconds(microseconds));
+
+  auto end = ceph::coarse_mono_clock::now();
+  getdata(vfs).logger->tinc(P_OP_SLEEP, end-start);
+  return microseconds;
+}
+
 LIBCEPHSQLITE_API int cephsqlite_setcct(CephContext* _cct, char** ident)
 {
   ldout(_cct, 1) << "cct: " << _cct << dendl;
@@ -809,8 +921,8 @@ static void f_perf(sqlite3_context* ctx, int argc, sqlite3_value** argv)
   auto&& appd = getdata(vfs);
   JSONFormatter f(false);
   f.open_object_section("ceph_perf");
-  appd.logger->dump_formatted(&f, false, false);
-  appd.striper_logger->dump_formatted(&f, false, false);
+  appd.logger->dump_formatted(&f, false, select_labeled_t::unlabeled);
+  appd.striper_logger->dump_formatted(&f, false, select_labeled_t::unlabeled);
   f.close_section();
   {
     CachedStackStringStream css;
@@ -909,6 +1021,7 @@ LIBCEPHSQLITE_API int sqlite3_cephsqlite_init(sqlite3* db, char** err, const sql
     vfs->xOpen = Open;
     vfs->xDelete = Delete;
     vfs->xAccess = Access;
+    vfs->xSleep = Sleep;
     vfs->xFullPathname = FullPathname;
     vfs->xCurrentTimeInt64 = CurrentTime;
     if (int rc = sqlite3_vfs_register(vfs, 0); rc) {
@@ -916,10 +1029,6 @@ LIBCEPHSQLITE_API int sqlite3_cephsqlite_init(sqlite3* db, char** err, const sql
       free(vfs);
       return rc;
     }
-  }
-
-  if (int rc = std::atexit(cephsqlite_atexit); rc) {
-    return SQLITE_INTERNAL;
   }
 
   if (int rc = sqlite3_auto_extension((void(*)(void))autoreg); rc) {

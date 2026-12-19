@@ -1,5 +1,5 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab ft=cpp
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
 /*
  * Ceph - scalable distributed file system
@@ -16,6 +16,7 @@
 
 #include "include/function2.hpp"
 #include "include/utime.h"
+#include "common/Clock.h" // for ceph_clock_now()
 #include "common/lru_map.h"
 #include "common/RefCountedObj.h"
 #include "common/Thread.h"
@@ -23,13 +24,11 @@
 
 #include "rgw_common.h"
 #include "rgw_sal.h"
-#include "rgw_sal_rados.h"
 #include "rgw_quota.h"
 #include "rgw_bucket.h"
-#include "rgw_user.h"
+#include "driver/rados/rgw_user.h"
 
 #include "services/svc_sys_obj.h"
-#include "services/svc_meta.h"
 
 #include <atomic>
 
@@ -267,7 +266,7 @@ int RGWBucketStatsCache::fetch_stats_from_storage(const rgw_owner& owner, const 
   string master_ver;
 
   map<RGWObjCategory, RGWStorageStats> bucket_stats;
-  r = bucket->read_stats(dpp, index, RGW_NO_SHARD, &bucket_ver,
+  r = bucket->read_stats(dpp, y, index, RGW_NO_SHARD, &bucket_ver,
 			 &master_ver, bucket_stats, nullptr);
   if (r < 0) {
     ldpp_dout(dpp, 0) << "could not get bucket stats for bucket="
@@ -340,7 +339,6 @@ int RGWBucketStatsCache::init_refresh(const rgw_owner& owner, const rgw_bucket& 
 }
 
 class RGWOwnerStatsCache : public RGWQuotaCache<rgw_owner> {
-  const DoutPrefixProvider *dpp;
   std::atomic<bool> down_flag = { false };
   ceph::shared_mutex mutex = ceph::make_shared_mutex("RGWOwnerStatsCache");
   map<rgw_bucket, rgw_owner> modified_buckets;
@@ -358,6 +356,21 @@ class RGWOwnerStatsCache : public RGWQuotaCache<rgw_owner> {
 
     void *entry() override {
       ldout(cct, 20) << "BucketsSyncThread: start" << dendl;
+
+      // rgw_reshard_debug_interval is a DEV level configuration
+      // option, so we can assume it won't change while the RGW server
+      // is running, so we'll handle it once before we loop
+      double sync_interval_factor = 1.0;
+      const int64_t debug_interval = cct->_conf->rgw_reshard_debug_interval;
+      if (debug_interval >= 1) {
+	  constexpr double secs_per_day = 60 * 60 * 24;
+	  sync_interval_factor = debug_interval / secs_per_day;
+
+	  ldout(cct, 0) << "DEBUG: since the rgw_reshard_debug_interval is set at " <<
+	    debug_interval << " the rgw_user_quota_bucket_sync_interval will be "
+	    "multiplied by a factor of " << sync_interval_factor << dendl;
+      }
+
       do {
         map<rgw_bucket, rgw_owner> buckets;
 
@@ -372,14 +385,20 @@ class RGWOwnerStatsCache : public RGWQuotaCache<rgw_owner> {
           }
         }
 
-        if (stats->going_down())
+        if (stats->going_down()) {
           break;
+	}
 
+	uint64_t wait_secs = cct->_conf->rgw_user_quota_bucket_sync_interval;
+	wait_secs = std::max(uint64_t(1),
+			     uint64_t(wait_secs * sync_interval_factor));
+
+	// note: this will likely wait for the intended period of
+	// time, but could wait for less
 	std::unique_lock locker{lock};
-	cond.wait_for(
-          locker,
-          std::chrono::seconds(cct->_conf->rgw_user_quota_bucket_sync_interval));
+	cond.wait_for(locker, std::chrono::seconds(wait_secs));
       } while (!stats->going_down());
+
       ldout(cct, 20) << "BucketsSyncThread: done" << dendl;
 
       return NULL;
@@ -482,8 +501,8 @@ protected:
   }
 
 public:
-  RGWOwnerStatsCache(const DoutPrefixProvider *dpp, rgw::sal::Driver* _driver, bool quota_threads)
-    : RGWQuotaCache<rgw_owner>(_driver, _driver->ctx()->_conf->rgw_bucket_quota_cache_size), dpp(dpp)
+  RGWOwnerStatsCache(rgw::sal::Driver* _driver, bool quota_threads)
+    : RGWQuotaCache<rgw_owner>(_driver, _driver->ctx()->_conf->rgw_bucket_quota_cache_size)
   {
     if (quota_threads) {
       buckets_sync_thread = new BucketsSyncThread(driver->ctx(), this);
@@ -537,11 +556,12 @@ int RGWOwnerStatsCache::init_refresh(const rgw_owner& owner, const rgw_bucket& b
   boost::intrusive_ptr cb = new OwnerAsyncRefreshHandler(
       this, std::move(waiter), owner, bucket);
 
-  ldpp_dout(dpp, 20) << "initiating async quota refresh for owner=" << owner << dendl;
+  const DoutPrefix dp(driver->ctx(), dout_subsys, "rgw owner async refresh handler: ");
+  ldpp_dout(&dp, 20) << "initiating async quota refresh for owner=" << owner << dendl;
 
-  int r = driver->load_stats_async(dpp, owner, std::move(cb));
+  int r = driver->load_stats_async(&dp, owner, std::move(cb));
   if (r < 0) {
-    ldpp_dout(dpp, 0) << "could not read stats for owner=" << owner << dendl;
+    ldpp_dout(&dp, 0) << "could not read stats for owner=" << owner << dendl;
     return r;
   }
 
@@ -905,9 +925,9 @@ class RGWQuotaHandlerImpl : public RGWQuotaHandler {
     return 0;
   }
 public:
-  RGWQuotaHandlerImpl(const DoutPrefixProvider *dpp, rgw::sal::Driver* _driver, bool quota_threads) : driver(_driver),
+  RGWQuotaHandlerImpl(rgw::sal::Driver* _driver, bool quota_threads) : driver(_driver),
                                     bucket_stats_cache(_driver),
-                                    owner_stats_cache(dpp, _driver, quota_threads) {}
+                                    owner_stats_cache(_driver, quota_threads) {}
 
   int check_quota(const DoutPrefixProvider *dpp,
                   const rgw_owner& owner,
@@ -958,35 +978,12 @@ public:
     bucket_stats_cache.adjust_stats(owner, bucket, obj_delta, added_bytes, removed_bytes);
     owner_stats_cache.adjust_stats(owner, bucket, obj_delta, added_bytes, removed_bytes);
   }
-
-  void check_bucket_shards(const DoutPrefixProvider *dpp, uint64_t max_objs_per_shard,
-                           uint64_t num_shards, uint64_t num_objs, bool is_multisite,
-                           bool& need_resharding, uint32_t *suggested_num_shards) override
-  {
-    if (num_objs > num_shards * max_objs_per_shard) {
-      ldpp_dout(dpp, 0) << __func__ << ": resharding needed: stats.num_objects=" << num_objs
-             << " shard max_objects=" <<  max_objs_per_shard * num_shards << dendl;
-      need_resharding = true;
-      if (suggested_num_shards) {
-        uint32_t obj_multiplier = 2;
-        if (is_multisite) {
-          // if we're maintaining bilogs for multisite, reshards are significantly
-          // more expensive. scale up the shard count much faster to minimize the
-          // number of reshard events during a write workload
-          obj_multiplier = 8;
-        }
-        *suggested_num_shards = num_objs * obj_multiplier / max_objs_per_shard;
-      }
-    } else {
-      need_resharding = false;
-    }
-  }
-};
+}; // class RGWQuotaHandlerImpl
 
 
-RGWQuotaHandler *RGWQuotaHandler::generate_handler(const DoutPrefixProvider *dpp, rgw::sal::Driver* driver, bool quota_threads)
+RGWQuotaHandler *RGWQuotaHandler::generate_handler(rgw::sal::Driver* driver, bool quota_threads)
 {
-  return new RGWQuotaHandlerImpl(dpp, driver, quota_threads);
+  return new RGWQuotaHandlerImpl(driver, quota_threads);
 }
 
 void RGWQuotaHandler::free_handler(RGWQuotaHandler *handler)
@@ -1041,14 +1038,16 @@ void RGWQuotaInfo::dump(Formatter *f) const
   f->dump_int("max_objects", max_objects);
 }
 
-void RGWQuotaInfo::generate_test_instances(std::list<RGWQuotaInfo*>& o)
+std::list<RGWQuotaInfo> RGWQuotaInfo::generate_test_instances()
 {
-  o.push_back(new RGWQuotaInfo);
-  o.push_back(new RGWQuotaInfo);
-  o.back()->enabled = true;
-  o.back()->check_on_raw = true;
-  o.back()->max_size = 1024;
-  o.back()->max_objects = 1;
+  std::list<RGWQuotaInfo> o;
+  o.emplace_back();
+  o.emplace_back();
+  o.back().enabled = true;
+  o.back().check_on_raw = true;
+  o.back().max_size = 1024;
+  o.back().max_objects = 1;
+  return o;
 }
 
 void RGWQuotaInfo::decode_json(JSONObj *obj)

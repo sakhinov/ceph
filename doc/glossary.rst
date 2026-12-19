@@ -42,6 +42,11 @@
                 Ceph is a distributed network storage and file system with
                 distributed metadata management and POSIX semantics.
 
+        `ceph-ansible <https://docs.ceph.com/projects/ceph-ansible/en/latest/index.html>`_
+                A GitHub repository, supported from the Jewel release to the
+                Quincy release, that facilitates the installation of a Ceph
+                cluster.
+                
 	Ceph Block Device
                 Also called "RADOS Block Device" and :term:`RBD`. A software
                 instrument that orchestrates the storage of block-based data in
@@ -89,6 +94,11 @@
                 POSIX-compliant file system built on top of Ceph’s distributed
                 object store, RADOS.  See :ref:`CephFS Architecture
                 <arch-cephfs>` for more details.
+
+        :ref:`ceph-fuse <man-ceph-fuse>`
+                :ref:`ceph-fuse <man-ceph-fuse>` is a FUSE ("**F**\ilesystem in
+                **USE**\rspace") client for CephFS. ceph-fuse mounts a Ceph FS
+                ata  specified mount point. 
 
 	Ceph Interim Release
                 See :term:`Releases`.
@@ -190,12 +200,19 @@
                 applications, Ceph Users, and :term:`Ceph Client`\s. Ceph
                 Storage Clusters receive data from :term:`Ceph Client`\s.
 
+	cephadm
+                The tool that deploys and manages a Ceph cluster as containers
+                on a set of hosts. ``cephadm bootstrap`` creates a new cluster
+                on one host, and the ``ceph orch`` commands then add hosts and
+                daemons through the orchestrator. See :ref:`cephadm`.
+
 	CephX
                 The Ceph authentication protocol. CephX authenticates users and
                 daemons. CephX operates like Kerberos, but it has no single
-                point of failure. See the :ref:`High-availability
-                Authentication section<arch_high_availability_authentication>`
-                of the Architecture document and the :ref:`CephX Configuration
+                point of failure and allows authentication to a class of
+                services. See the :ref:`High-availability Authentication
+                section<arch_high_availability_authentication>` of the
+                Architecture document and the :ref:`CephX Configuration
                 Reference<rados-cephx-config-ref>`. 
 
 	Client
@@ -213,8 +230,12 @@
                 Ceph cluster. See :ref:`the "Cluster Map" section of the
                 Architecture document<architecture_cluster_map>` for details.
 
+        CRC
+                *C*\yclic *R*\edundancy *C*\heck. An algorithm used to detect
+                errors in data transmission. CRC cannot correct errors.
+
         Crimson
-                A next-generation OSD architecture whose main aim is the
+                A next-generation OSD architecture whose aim is the
                 reduction of latency costs incurred due to cross-core
                 communications. A re-design of the OSD reduces lock
                 contention by reducing communication between shards in the data
@@ -251,6 +272,21 @@
                 Another name for :term:`Dashboard`.
 
 	Dashboard Plugin
+                The dashboard plugin was a Mimic-era web application that
+                visualized information and statistics about the Ceph cluster
+                using a web server hosted by the :ref:`Ceph
+                Manager<ceph-manager-daemon>`.
+
+                See `the Mimic-era Dashboard Plugin documentation
+                <https://docs.ceph.com/en/mimic/mgr/dashboard/>`_.
+
+        DC
+                **D**\ata **C**\enter.
+
+        Flapping OSD
+                An OSD that is repeatedly marked ``up`` and then ``down`` in
+                rapid succession. See :ref:`rados_tshooting_flapping_osd`.
+
         FQDN
                 **F**\ully **Q**\ualified **D**\omain **N**\ame. A domain name
                 that is applied to a node in a network and that specifies the
@@ -268,6 +304,14 @@
 
         Hybrid OSD  
                 Refers to an OSD that has both HDD and SSD drives.
+
+	Keyring
+                A file that holds one or more Ceph user names and their secret
+                keys. Clients and daemons present a key from a keyring to
+                authenticate with :term:`CephX`. The bootstrap process writes
+                the administrator's keyring to
+                ``/etc/ceph/ceph.client.admin.keyring``. See :ref:`User
+                Management <user-management>`.
 
         librados
                 An API that can be used to create a custom interface to a Ceph
@@ -310,21 +354,38 @@
 	Node
                 See :term:`Ceph Node`.
 
+	Object Storage
+                Object storage is one of three kinds of storage relevant to
+                Ceph. The other two kinds of storage relevant to Ceph are file
+                storage and block storage. Object storage is the category of
+                storage most fundamental to Ceph.
+
 	Object Storage Device
                 See :term:`OSD`.
 
-        OMAP
+        omap 
                 "object map". A key-value store (a database) that is used to
                 reduce the time it takes to read data from and to write to the
-                Ceph cluster. RGW bucket indexes are stored as OMAPs.
-                Erasure-coded pools cannot store RADOS OMAP data structures.
+                Ceph cluster. RGW bucket indexes are stored as omaps.
+                Erasure-coded pools, by default, cannot store RADOS omap data
+                structures. This functionality can be enabled in non-Crimson
+                erasure-coded pools by enabling EC optimizations.
                
-                Run the command ``ceph osd df`` to see your OMAPs.
+                Run the command ``ceph osd df`` to see the storage space used by
+                omaps on each OSD.
 
                 See Eleanor Cawthon's 2012 paper `A Distributed Key-Value Store
                 using Ceph
                 <https://ceph.io/assets/pdfs/CawthonKeyValueStore.pdf>`_ (17
                 pages).
+
+        OpenStack Swift
+                In the context of Ceph, OpenStack Swift is one of the two APIs
+                supported by the Ceph Object Store. The other API supported by
+                the Ceph Object Store is S3.
+
+                See `the OpenStack Storage API overview page
+                <https://docs.openstack.org/swift/latest/api/object_api_v1_overview.html>`_.
 
 	OSD
                 Probably :term:`Ceph OSD`, but not necessarily. Sometimes
@@ -336,6 +397,9 @@
                 :term:`Ceph OSD Daemon` despite an industry push in the
                 mid-2010s to insist that "OSD" should refer to "Object Storage
                 Device", so it is important to know which meaning is intended. 
+
+        OSD, flapping
+                See :term:`Flapping OSD`.
 
 	OSD FSID 
                 The OSD fsid is a unique identifier that is used to identify an
@@ -371,7 +435,15 @@
                 placement group, and each placement group belongs to exactly
                 one Ceph pool. 
 
+        PLP 
+                **P**\ower **L**\oss **P**\rotection. A technology that
+                protects the data of solid-state drives by using capacitors to
+                extend the amount of time available for transferring data from
+                the DRAM cache to the SSD's permanent memory. Consumer-grade
+                SSDs are rarely equipped with PLP.
+
 	:ref:`Pool<rados_pools>`
+
 		A pool is a logical partition used to store objects.
 
 	Pools
@@ -383,6 +455,12 @@
                 OSD") in an acting set. Primary affinity was introduced in
                 Firefly (v. 0.80). See :ref:`Primary Affinity
                 <rados_ops_primary_affinity>`.
+
+        :ref:`Prometheus <mgr-prometheus>`
+                An open-source monitoring and alerting toolkit. Ceph offers a
+                :ref:`"Prometheus module" <mgr-prometheus>`, which provides a
+                Prometheus exporter that passes performance counters from a
+                collection point in ``ceph-mgr`` to Prometheus.
 
         Quorum	
                 Quorum is the state that exists when a majority of the
@@ -452,6 +530,14 @@
                 provides a gateway to both the Amazon S3 RESTful API and the
                 OpenStack Swift API. 
 
+        S3
+                In the context of Ceph, S3 is one of the two APIs supported by
+                the Ceph Object Store. The other API supported by the Ceph
+                Object Store is OpenStack Swift.
+
+                See `the Amazon S3 overview page
+                <https://aws.amazon.com/s3/>`_.
+
         scrubs
 
                 The processes by which Ceph ensures data integrity. During the
@@ -488,6 +574,9 @@
                 which will exit upon completion (it is not intended to
                 daemonize)
 
+        Swift
+                See :term:`OpenStack Swift`.
+
 	Teuthology
 		The collection of software that performs scripted tests on Ceph.
 
@@ -504,4 +593,4 @@
                 :ref:`Zones<radosgw-zones>`.
 
 .. _https://github.com/ceph: https://github.com/ceph
-.. _Cluster Map: ../architecture#cluster-map   
+.. _Cluster Map: ../architecture/scalability-high-availability#cluster-map   

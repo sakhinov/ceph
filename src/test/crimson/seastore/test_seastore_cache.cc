@@ -1,5 +1,7 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
+#include <cstring>
 
 #include "test/crimson/gtest_seastar.h"
 
@@ -81,13 +83,16 @@ struct cache_test_t : public seastar_test_suite_t {
 	cache->complete_commit(*t, prev, seq /* TODO */);
         return prev;
       },
-      crimson::ct_error::assert_all{"failed to submit"}
+      crimson::ct_error::assert_all("failed to submit")
      );
   }
 
   auto get_transaction() {
     return cache->create_transaction(
-        Transaction::src_t::MUTATE, "test_cache", false);
+      Transaction::src_t::MUTATE,
+      "test_cache",
+      CACHE_HINT_TOUCH,
+      false);
   }
 
   template <typename T, typename... Args>
@@ -101,14 +106,21 @@ struct cache_test_t : public seastar_test_suite_t {
   }
 
   seastar::future<> set_up_fut() final {
-    segment_manager = segment_manager::create_test_ephemeral();
+    segment_manager = segment_manager::create_test_ephemeral(
+      0, device_type_t::EPHEMERAL_MAIN);
     return segment_manager->init(
     ).safe_then([this] {
       return segment_manager->mkfs(
-        segment_manager::get_ephemeral_device_config(0, 1, 0));
+        segment_manager::get_ephemeral_device_config(
+          0, device_set_t{}, device_set_t{}, true));
     }).safe_then([this] {
-      epm.reset(new ExtentPlacementManager());
-      cache.reset(new Cache(*epm));
+      rewrite_gen_t hot_tier_generations = crimson::common::get_conf<uint64_t>(
+	"seastore_cache_device_generations");
+      rewrite_gen_t cold_tier_generations = crimson::common::get_conf<uint64_t>(
+	"seastore_data_device_generations");
+      epm.reset(new ExtentPlacementManager(
+	hot_tier_generations, cold_tier_generations, 0));
+      cache.reset(new Cache(*epm, 0));
       current = paddr_t::make_seg_paddr(segment_id_t(segment_manager->get_device_id(), 0), 0);
       epm->test_init_no_background(segment_manager.get());
       return seastar::do_with(
@@ -123,7 +135,7 @@ struct cache_test_t : public seastar_test_suite_t {
         });
       });
     }).handle_error(
-      crimson::ct_error::assert_all{"failed to submit"}
+      crimson::ct_error::assert_all("failed to submit")
     );
   }
 
@@ -134,7 +146,7 @@ struct cache_test_t : public seastar_test_suite_t {
       epm.reset();
       cache.reset();
     }).handle_error(
-      Cache::close_ertr::assert_all{}
+      Cache::close_ertr::assert_all("unexpected error")
     );
   }
 };
@@ -149,11 +161,10 @@ TEST_F(cache_test_t, test_addr_fixup)
       auto extent = cache->alloc_new_non_data_extent<TestBlockPhysical>(
 	*t,
 	TestBlockPhysical::SIZE,
-	placement_hint_t::HOT,
-	0);
+	{placement_hint_t::HOT, 0});
       extent->set_contents('c');
       csum = extent->calc_crc32c();
-      submit_transaction(std::move(t)).get0();
+      submit_transaction(std::move(t)).get();
       addr = extent->get_paddr();
     }
     {
@@ -161,7 +172,7 @@ TEST_F(cache_test_t, test_addr_fixup)
       auto extent = get_extent<TestBlockPhysical>(
 	*t,
 	addr,
-	TestBlockPhysical::SIZE).unsafe_get0();
+	TestBlockPhysical::SIZE).unsafe_get();
       ASSERT_EQ(extent->get_paddr(), addr);
       ASSERT_EQ(extent->calc_crc32c(), csum);
     }
@@ -180,8 +191,7 @@ TEST_F(cache_test_t, test_dirty_extent)
       auto extent = cache->alloc_new_non_data_extent<TestBlockPhysical>(
 	*t,
 	TestBlockPhysical::SIZE,
-	placement_hint_t::HOT,
-	0);
+	{placement_hint_t::HOT, 0});
       extent->set_contents('c');
       csum = extent->calc_crc32c();
       auto reladdr = extent->get_paddr();
@@ -192,14 +202,13 @@ TEST_F(cache_test_t, test_dirty_extent)
 	auto extent = get_extent<TestBlockPhysical>(
 	  *t,
 	  reladdr,
-	  TestBlockPhysical::SIZE).unsafe_get0();
-	ASSERT_TRUE(extent->is_clean());
-	ASSERT_TRUE(extent->is_pending());
+	  TestBlockPhysical::SIZE).unsafe_get();
+	ASSERT_TRUE(extent->is_initial_pending());
 	ASSERT_TRUE(extent->get_paddr().is_relative());
 	ASSERT_EQ(extent->get_version(), 0);
 	ASSERT_EQ(csum, extent->calc_crc32c());
       }
-      submit_transaction(std::move(t)).get0();
+      submit_transaction(std::move(t)).get();
       addr = extent->get_paddr();
     }
     {
@@ -208,12 +217,12 @@ TEST_F(cache_test_t, test_dirty_extent)
       auto extent = get_extent<TestBlockPhysical>(
 	*t,
 	addr,
-	TestBlockPhysical::SIZE).unsafe_get0();
+	TestBlockPhysical::SIZE).unsafe_get();
       auto t2 = get_transaction();
       auto extent2 = get_extent<TestBlockPhysical>(
 	*t2,
 	addr,
-	TestBlockPhysical::SIZE).unsafe_get0();
+	TestBlockPhysical::SIZE).unsafe_get();
       ASSERT_EQ(&*extent, &*extent2);
     }
     {
@@ -222,7 +231,7 @@ TEST_F(cache_test_t, test_dirty_extent)
       auto extent = get_extent<TestBlockPhysical>(
 	*t,
 	addr,
-	TestBlockPhysical::SIZE).unsafe_get0();
+	TestBlockPhysical::SIZE).unsafe_get();
       // duplicate and reset contents
       extent = cache->duplicate_for_write(*t, extent)->cast<TestBlockPhysical>();
       extent->set_contents('c');
@@ -235,9 +244,8 @@ TEST_F(cache_test_t, test_dirty_extent)
 	auto extent = get_extent<TestBlockPhysical>(
 	  *t2,
 	  addr,
-	  TestBlockPhysical::SIZE).unsafe_get0();
-	ASSERT_TRUE(extent->is_clean());
-	ASSERT_FALSE(extent->is_pending());
+	  TestBlockPhysical::SIZE).unsafe_get();
+	ASSERT_FALSE(extent->is_initial_pending());
 	ASSERT_EQ(addr, extent->get_paddr());
 	ASSERT_EQ(extent->get_version(), 0);
 	ASSERT_EQ(csum, extent->calc_crc32c());
@@ -247,16 +255,15 @@ TEST_F(cache_test_t, test_dirty_extent)
 	auto extent = get_extent<TestBlockPhysical>(
 	  *t,
 	  addr,
-	  TestBlockPhysical::SIZE).unsafe_get0();
-	ASSERT_TRUE(extent->is_dirty());
-	ASSERT_TRUE(extent->is_pending());
+	  TestBlockPhysical::SIZE).unsafe_get();
+	ASSERT_TRUE(extent->is_mutation_pending());
 	ASSERT_EQ(addr, extent->get_paddr());
 	ASSERT_EQ(extent->get_version(), 1);
 	ASSERT_EQ(csum2, extent->calc_crc32c());
       }
       // submit transaction
-      submit_transaction(std::move(t)).get0();
-      ASSERT_TRUE(extent->is_dirty());
+      submit_transaction(std::move(t)).get();
+      ASSERT_TRUE(extent->is_stable_dirty());
       ASSERT_EQ(addr, extent->get_paddr());
       ASSERT_EQ(extent->get_version(), 1);
       ASSERT_EQ(extent->calc_crc32c(), csum2);
@@ -267,11 +274,71 @@ TEST_F(cache_test_t, test_dirty_extent)
       auto extent = get_extent<TestBlockPhysical>(
 	*t,
 	addr,
-	TestBlockPhysical::SIZE).unsafe_get0();
-      ASSERT_TRUE(extent->is_dirty());
+	TestBlockPhysical::SIZE).unsafe_get();
+      ASSERT_TRUE(extent->is_stable_dirty());
       ASSERT_EQ(addr, extent->get_paddr());
       ASSERT_EQ(extent->get_version(), 1);
       ASSERT_EQ(csum2, extent->calc_crc32c());
     }
   });
+}
+
+TEST_F(cache_test_t, test_alloc_remapped_extent_shares_aligned_bptr)
+{
+  run_async([this] {
+    constexpr extent_len_t parent_len = 16 << 10;
+    constexpr extent_len_t off = 4 << 10;
+    constexpr extent_len_t len = 4 << 10;
+
+    auto parent = ceph::bufferptr(buffer::create_page_aligned(parent_len));
+    parent.zero();
+    std::memset(parent.c_str() + off, 'A', len);
+
+    auto t = get_transaction();
+    auto ext = cache->alloc_remapped_extent<TestBlock>(
+      *t,
+      laddr_t::from_byte_offset(off),
+      paddr_t::make_seg_paddr(
+	segment_id_t(segment_manager->get_device_id(), 0), off),
+      off,
+      len,
+      parent);
+
+    // Leftover pointer must be page-aligned for DMA.
+    ASSERT_TRUE(ext->get_bptr().is_page_aligned());
+    // Leftover length must be a multiple of the page size.
+    ASSERT_TRUE(ext->get_bptr().is_n_page_sized());
+    // Remap created a 4K EXIST_CLEAN extent
+    ASSERT_EQ(len, ext->get_length());
+    // Skip path: leftover is a slice of the parent raw, not a memcpy.
+    ASSERT_EQ(parent.c_str() + off, ext->get_bptr().c_str());
+  });
+}
+
+TEST_F(cache_test_t, test_alloc_remapped_extent_unaligned_aborts)
+{
+  // Default death tests clone() this process, which is unsafe once
+  // Seastar's reactor is running (main() starts it before RUN_ALL_TESTS).
+  // "threadsafe" makes ASSERT_DEATH re-exec the binary in a child instead.
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  // Spawn happens here: parent waits, child runs the statement and must abort.
+  ASSERT_DEATH({
+    run_async([this] {
+      constexpr extent_len_t parent_len = 16 << 10;
+      // Not a multiple of CEPH_PAGE_SIZE; alloc_remapped_extent must abort.
+      constexpr extent_len_t off = 512;
+      constexpr extent_len_t len = 4 << 10;
+
+      auto parent = ceph::bufferptr(buffer::create_page_aligned(parent_len));
+      auto t = get_transaction();
+      cache->alloc_remapped_extent<TestBlock>(
+	*t,
+	laddr_t::from_raw_uint(off),
+	paddr_t::make_seg_paddr(
+	  segment_id_t(segment_manager->get_device_id(), 0), 0),
+	off,
+	len,
+	parent);
+    });
+  }, "ceph_assert\\(remap_offset");
 }

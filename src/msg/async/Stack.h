@@ -1,5 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*- 
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*- 
+// vim: ts=8 sw=2 sts=2 expandtab
+
 /*
  * Ceph - scalable distributed file system
  *
@@ -22,6 +23,17 @@
 #include "include/spinlock.h"
 #include "msg/async/Event.h"
 #include "msg/msg_types.h"
+
+#ifdef WITH_CRIMSON
+#include "crimson/common/perf_counters_collection.h"
+#else
+#include "common/perf_counters_collection.h"
+#endif
+
+#include <atomic>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
 #include <string>
 
 class Worker;
@@ -221,6 +233,7 @@ enum {
 
   l_msgr_connection_ready_timeouts,
   l_msgr_connection_idle_timeouts,
+  l_msgr_connection_stall_timeouts,
 
   l_msgr_labeled_last,
 };
@@ -231,7 +244,9 @@ class Worker {
   bool init = false;
 
  public:
-  bool done = false;
+  // set by NetworkStack::stop(), polled by the worker loop; relaxed is
+  // enough: it guards no other data, and stop() joins the worker
+  std::atomic<bool> done = false;
 
   CephContext *cct;
   PerfCounters *perf_logger;
@@ -257,7 +272,7 @@ class Worker {
     plb.add_u64_counter(l_msgr_send_messages, "msgr_send_messages", "Network sent messages");
     plb.add_u64_counter(l_msgr_recv_bytes, "msgr_recv_bytes", "Network received bytes", NULL, 0, unit_t(UNIT_BYTES));
     plb.add_u64_counter(l_msgr_send_bytes, "msgr_send_bytes", "Network sent bytes", NULL, 0, unit_t(UNIT_BYTES));
-    plb.add_u64_counter(l_msgr_active_connections, "msgr_active_connections", "Active connection number");
+    plb.add_u64(l_msgr_active_connections, "msgr_active_connections", "Active connection number");
     plb.add_u64_counter(l_msgr_created_connections, "msgr_created_connections", "Created connection number");
 
     plb.add_time(l_msgr_running_total_time, "msgr_running_total_time", "The total time of thread running");
@@ -289,6 +304,10 @@ class Worker {
         l_msgr_connection_idle_timeouts, "msgr_connection_idle_timeouts",
         "Number of connections closed due to idleness", NULL,
         PerfCountersBuilder::PRIO_USEFUL);
+    plb_labeled.add_u64_counter(
+        l_msgr_connection_stall_timeouts, "msgr_connection_stall_timeouts",
+        "Number of connections reset because no message was acknowledged",
+        NULL, PerfCountersBuilder::PRIO_USEFUL);
 
     perf_labeled_logger = plb_labeled.create_perf_counters();
     cct->get_perfcounters_collection()->add(perf_labeled_logger);
@@ -337,7 +356,7 @@ class Worker {
     init = false;
     init_cond.notify_all();
     init_lock.unlock();
-    done = false;
+    done.store(false, std::memory_order_relaxed);
   }
 };
 
@@ -352,7 +371,7 @@ class NetworkStack {
     static constexpr int TASK_COMM_LEN = 16;
     char tp_name[TASK_COMM_LEN];
     sprintf(tp_name, "msgr-worker-%u", id);
-    ceph_pthread_setname(pthread_self(), tp_name);
+    ceph_pthread_setname(tp_name);
   }
 
  protected:

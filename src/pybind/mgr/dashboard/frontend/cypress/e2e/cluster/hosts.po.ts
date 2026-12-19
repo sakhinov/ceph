@@ -9,11 +9,17 @@ export class HostsPageHelper extends PageHelper {
   pages = pages;
 
   columnIndex = {
-    hostname: 2,
-    services: 3,
-    labels: 4,
-    status: 5
+    hostname: 1,
+    labels: 2,
+    status: 3
   };
+
+  clickHostTab(hostname: string, tabName: 'Service instances' | 'Storage Devices') {
+    this.navigateTo();
+    this.getResourcePage(hostname).click();
+    cy.contains('cd-host-sidebar cds-sidenav a.cds--side-nav__link', tabName).click();
+    cy.get('cd-host-resource-page').should('exist');
+  }
 
   check_for_host() {
     this.getTableCount('total').should('not.be.eq', 0);
@@ -21,7 +27,7 @@ export class HostsPageHelper extends PageHelper {
 
   add(hostname: string, exist?: boolean, maintenance?: boolean, labels: string[] = []) {
     cy.get(`${this.pages.add.id}`).within(() => {
-      cy.get('#hostname').type(hostname);
+      cy.get('#hostname').type(hostname, { force: true });
       if (maintenance) {
         cy.get('label[for=maintenance]').click();
       }
@@ -31,25 +37,35 @@ export class HostsPageHelper extends PageHelper {
     });
 
     if (labels.length) {
-      this.selectPredefinedLabels(labels);
+      this.selectLabels(labels);
     }
 
     cy.get('cd-submit-button').click();
+    cy.get('cds-modal').should('not.exist');
     // back to host list
     cy.get(`${this.pages.index.id}`);
   }
 
-  selectPredefinedLabels(labels: string[]) {
-    cy.get('a[data-testid=select-menu-edit]').click();
+  selectLabels(labels: string[], add = true) {
     for (const label of labels) {
-      cy.get('.popover-body div.select-menu-item-content').contains(label).click();
+      cy.get('cds-modal input#labels').clear().type(label);
+      cy.get('cds-dropdown-list li')
+        .should('have.length', 1)
+        .and('have.attr', 'title', label)
+        .and('have.attr', 'aria-selected', String(!add));
+      cy.get('cds-modal input#labels').type('{downarrow}');
+      cy.get('cds-dropdown-list [role="listbox"]').should('be.focused').type('{enter}');
     }
+    cy.get('cds-modal cds-modal-header h3').click();
   }
 
-  checkExist(hostname: string, exist: boolean) {
+  checkExist(hostname: string, exist: boolean, shouldReload = false) {
+    if (shouldReload) {
+      cy.reload(true, { log: true, timeout: 5 * 1000 });
+    }
     this.getTableCell(this.columnIndex.hostname, hostname, true)
       .parent()
-      .find(`datatable-body-cell:nth-child(${this.columnIndex.hostname}) span`)
+      .find(`[cdstabledata]:nth-child(${this.columnIndex.hostname}) span`)
       .should(($elements) => {
         const hosts = $elements.toArray().map((v) => v.innerText);
         if (exist) {
@@ -61,29 +77,15 @@ export class HostsPageHelper extends PageHelper {
   }
 
   remove(hostname: string) {
-    super.delete(hostname, this.columnIndex.hostname, 'hosts');
+    super.delete(hostname, this.columnIndex.hostname, 'hosts', true, false, true, true);
   }
 
   // Add or remove labels on a host, then verify labels in the table
   editLabels(hostname: string, labels: string[], add: boolean) {
-    this.getTableCell(this.columnIndex.hostname, hostname, true).click();
-    this.clickActionButton('edit');
-
-    // add or remove label badges
-    if (add) {
-      cy.get('cd-modal').find('.select-menu-edit').click();
-      for (const label of labels) {
-        cy.contains('cd-modal .badge', new RegExp(`^${label}$`)).should('not.exist');
-        cy.get('.popover-body input').type(`${label}{enter}`);
-      }
-    } else {
-      for (const label of labels) {
-        cy.contains('cd-modal .badge', new RegExp(`^${label}$`))
-          .find('.badge-remove')
-          .click();
-      }
-    }
-    cy.get('cd-modal cd-submit-button').click();
+    this.clickRowActionButton(hostname, 'edit');
+    this.selectLabels(labels, add);
+    cy.get('cds-modal button[aria-label="Save changes"]').click();
+    cy.get('cds-modal').should('not.exist');
     this.checkLabelExists(hostname, labels, add);
   }
 
@@ -91,9 +93,8 @@ export class HostsPageHelper extends PageHelper {
     // Verify labels are added or removed from Labels column
     // First find row with hostname, then find labels in the row
     this.getTableCell(this.columnIndex.hostname, hostname, true)
-      .click()
       .parent()
-      .find(`datatable-body-cell:nth-child(${this.columnIndex.labels}) .badge`)
+      .find(`[cdstabledata]:nth-child(${this.columnIndex.labels}) cds-tag span`)
       .should(($ele) => {
         const newLabels = $ele.toArray().map((v) => v.innerText);
         for (const label of labels) {
@@ -110,16 +111,15 @@ export class HostsPageHelper extends PageHelper {
   maintenance(hostname: string, exit = false, force = false) {
     this.clearTableSearchInput();
     if (force) {
-      this.getTableCell(this.columnIndex.hostname, hostname, true).click();
-      this.clickActionButton('enter-maintenance');
+      this.clickRowActionButton(hostname, 'enter-maintenance');
 
-      cy.get('cd-modal').within(() => {
+      cy.get('cds-modal').within(() => {
         cy.contains('button', 'Continue').click();
       });
 
       this.getTableCell(this.columnIndex.hostname, hostname, true)
         .parent()
-        .find(`datatable-body-cell:nth-child(${this.columnIndex.status}) .badge`)
+        .find(`[cdstabledata]:nth-child(${this.columnIndex.status}) cds-tag`)
         .should(($ele) => {
           const status = $ele.toArray().map((v) => v.innerText);
           expect(status).to.include('maintenance');
@@ -127,30 +127,28 @@ export class HostsPageHelper extends PageHelper {
     }
     if (exit) {
       this.getTableCell(this.columnIndex.hostname, hostname, true)
-        .click()
         .parent()
-        .find(`datatable-body-cell:nth-child(${this.columnIndex.status})`)
+        .find(`[cdstabledata]:nth-child(${this.columnIndex.status})`)
         .then(($ele) => {
           const status = $ele.toArray().map((v) => v.innerText);
           if (status[0].includes('maintenance')) {
-            this.clickActionButton('exit-maintenance');
+            this.clickRowActionButton(hostname, 'exit-maintenance');
           }
         });
 
       this.getTableCell(this.columnIndex.hostname, hostname, true)
         .parent()
-        .find(`datatable-body-cell:nth-child(${this.columnIndex.status})`)
+        .find(`[cdstabledata]:nth-child(${this.columnIndex.status})`)
         .should(($ele) => {
           const status = $ele.toArray().map((v) => v.innerText);
           expect(status).to.not.include('maintenance');
         });
     } else {
-      this.getTableCell(this.columnIndex.hostname, hostname, true).click();
-      this.clickActionButton('enter-maintenance');
+      this.clickRowActionButton(hostname, 'enter-maintenance');
 
       this.getTableCell(this.columnIndex.hostname, hostname, true)
         .parent()
-        .find(`datatable-body-cell:nth-child(${this.columnIndex.status}) .badge`)
+        .find(`[cdstabledata]:nth-child(${this.columnIndex.status}) cds-tag`)
         .should(($ele) => {
           const status = $ele.toArray().map((v) => v.innerText);
           expect(status).to.include('maintenance');
@@ -160,27 +158,15 @@ export class HostsPageHelper extends PageHelper {
 
   @PageHelper.restrictTo(pages.index.url)
   drain(hostname: string) {
-    this.getTableCell(this.columnIndex.hostname, hostname, true).click();
-    this.clickActionButton('start-drain');
+    this.clickRowActionButton(hostname, 'start-drain');
     cy.wait(1000);
     this.checkLabelExists(hostname, ['_no_schedule'], true);
 
-    this.clickTab('cd-host-details', hostname, 'Daemons');
-    cy.get('cd-host-details').within(() => {
+    this.clickHostTab(hostname, 'Service instances');
+    cy.get('cd-host-resource-page cd-service-daemon-list').within(() => {
       cy.wait(20000);
       this.expectTableCount('total', 0);
     });
-  }
-
-  checkServiceInstancesExist(hostname: string, instances: string[]) {
-    this.getTableCell(this.columnIndex.hostname, hostname, true)
-      .parent()
-      .find(`datatable-body-cell:nth-child(${this.columnIndex.services}) .badge`)
-      .should(($ele) => {
-        const serviceInstances = $ele.toArray().map((v) => v.innerText);
-        for (const instance of instances) {
-          expect(serviceInstances).to.include(instance);
-        }
-      });
+    this.navigateTo();
   }
 }

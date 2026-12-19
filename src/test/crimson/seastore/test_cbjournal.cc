@@ -1,5 +1,5 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #include "test/crimson/gtest_seastar.h"
 
@@ -100,12 +100,12 @@ struct entry_validator_t {
       paddr_t paddr = seq.offset.add_offset(offset);
       cursor.seq.offset = paddr;
       auto md = cbj.test_read_validate_record_metadata(
-	cursor, magic).unsafe_get0();
+	cursor, magic).unsafe_get();
       assert(md);
       auto& [header, md_bl] = *md;
       auto dbuf = cbj.read(
 	paddr.add_offset(header.mdlength),
-	header.dlength).unsafe_get0();
+	header.dlength).unsafe_get();
 
       bufferlist bl;
       bl.append(md_bl);
@@ -142,13 +142,17 @@ struct cbjournal_test_t : public seastar_test_suite_t, JournalTrimmer
   uint64_t block_size;
   WritePipeline pipeline;
 
-  cbjournal_test_t() = default;
+  cbjournal_test_t() : JournalTrimmer(true) {}
 
   /*
    * JournalTrimmer interfaces
    */
-  journal_seq_t get_journal_head() const {
+  journal_seq_t get_journal_head() const final {
     return JOURNAL_SEQ_NULL;
+  }
+
+  segment_seq_t get_journal_head_sequence() const final {
+    return NULL_SEG_SEQ;
   }
 
   journal_seq_t get_dirty_tail() const final {
@@ -160,6 +164,8 @@ struct cbjournal_test_t : public seastar_test_suite_t, JournalTrimmer
   }
 
   void set_journal_head(journal_seq_t head) final {}
+
+  void set_journal_head_sequence(segment_seq_t) final {}
 
   void update_journal_tails(
     journal_seq_t dirty_tail,
@@ -175,19 +181,27 @@ struct cbjournal_test_t : public seastar_test_suite_t, JournalTrimmer
 
   auto submit_record(record_t&& record) {
     entries.push_back(record);
+    entry_validator_t& back = entries.back();
     OrderingHandle handle = get_dummy_ordering_handle();
-    auto [addr, w_result] = cbj->submit_record(
-	  std::move(record),
-	  handle).unsafe_get0();
-    entries.back().seq = w_result.start_seq;
-    entries.back().entries = 1;
-    entries.back().magic = cbj->get_cjs().get_cbj_header().magic;
-    logger().debug("submit entry to addr {}", entries.back().seq);
-    return convert_paddr_to_abs_addr(entries.back().seq.offset);
+    cbj->submit_record(
+      std::move(record),
+      handle,
+      transaction_type_t::MUTATE,
+      [this, &back](auto locator) {
+        back.seq = locator.write_result.start_seq;
+        back.entries = 1;
+        back.magic = cbj->get_cjs().get_cbj_header().magic;
+        logger().debug("submit entry to addr {}", back.seq);
+      }
+    ).unsafe_get();
+    return convert_paddr_to_abs_addr(back.seq.offset);
   }
 
   seastar::future<> tear_down_fut() final {
-    return close();
+    return close(
+    ).then([this] {
+      cbj.reset();
+    });
   }
 
   extent_t generate_extent(size_t blocks) {
@@ -235,7 +249,7 @@ struct cbjournal_test_t : public seastar_test_suite_t, JournalTrimmer
 	     auto &dirty_seq,
 	     auto &alloc_seq,
 	     auto last_modified) {
-      bool found = false;
+      [[maybe_unused]] bool found = false;
       for (auto &i : entries) {
 	paddr_t base = offsets.write_result.start_seq.offset; 
 	rbm_abs_addr addr = convert_paddr_to_abs_addr(base);
@@ -252,7 +266,8 @@ struct cbjournal_test_t : public seastar_test_suite_t, JournalTrimmer
   }
 
   auto mkfs() {
-    device_config_t config = get_rbm_ephemeral_device_config(0, 1);
+    device_config_t config = get_rbm_ephemeral_device_config(
+      0, device_set_t{}, device_set_t{}, true);
     return device->mkfs(config
     ).safe_then([this]() {
       return device->mount(
@@ -273,7 +288,7 @@ struct cbjournal_test_t : public seastar_test_suite_t, JournalTrimmer
     });
   }
   seastar::future<> close() {
-    return cbj->close().handle_error(crimson::ct_error::assert_all{});
+    return cbj->close().handle_error(crimson::ct_error::assert_all("unexpected error"));
   }
   auto get_records_available_size() {
     return cbj->get_cjs().get_records_available_size();
@@ -308,7 +323,7 @@ struct cbjournal_test_t : public seastar_test_suite_t, JournalTrimmer
     cbj->update_journal_tail(
       seq,
       seq
-    ).get0();
+    ).get();
   }
   void set_written_to(journal_seq_t seq) {
     cbj->set_written_to(seq);
@@ -316,8 +331,8 @@ struct cbjournal_test_t : public seastar_test_suite_t, JournalTrimmer
 
   seastar::future<> set_up_fut() final {
     device = random_block_device::create_test_ephemeral(
-     random_block_device::DEFAULT_TEST_CBJOURNAL_SIZE, 0);
-    cbj.reset(new CircularBoundedJournal(*this, device.get(), std::string()));
+     0, random_block_device::DEFAULT_TEST_CBJOURNAL_SIZE, 0);
+    cbj.reset(new CircularBoundedJournal(0, *this, device.get(), std::string()));
     block_size = device->get_block_size();
     cbj->set_write_pipeline(&pipeline);
     return mkfs(
@@ -329,7 +344,7 @@ struct cbjournal_test_t : public seastar_test_suite_t, JournalTrimmer
 	  return replay();
 	});
       });
-    }).handle_error(crimson::ct_error::assert_all{});
+    }).handle_error(crimson::ct_error::assert_all("unexpected error"));
   }
 };
 
@@ -447,7 +462,7 @@ TEST_F(cbjournal_test_t, boudary_check_verify)
 TEST_F(cbjournal_test_t, update_header)
 {
   run_async([this] {
-    auto [header, _buf] = *(cbj->get_cjs().read_header().unsafe_get0());
+    auto [header, _buf] = *(cbj->get_cjs().read_header().unsafe_get());
     record_t rec {
      { generate_extent(1), generate_extent(2) },
      { generate_delta(20), generate_delta(21) }
@@ -457,10 +472,10 @@ TEST_F(cbjournal_test_t, update_header)
     submit_record(std::move(rec));
 
     update_journal_tail(entries.front().get_abs_addr(), record_total_size);
-    cbj->get_cjs().write_header().unsafe_get0();
-    auto [update_header, update_buf2] = *(cbj->get_cjs().read_header().unsafe_get0());
-    cbj->close().unsafe_get0();
-    replay().unsafe_get0();
+    cbj->get_cjs().write_header().unsafe_get();
+    auto [update_header, update_buf2] = *(cbj->get_cjs().read_header().unsafe_get());
+    cbj->close().unsafe_get();
+    replay().unsafe_get();
 
     ASSERT_EQ(update_header.dirty_tail.offset, update_header.dirty_tail.offset);
   });
@@ -496,8 +511,8 @@ TEST_F(cbjournal_test_t, replay)
        { generate_delta(20), generate_delta(21) }
        });
     ASSERT_TRUE(avail - record_total_size >= get_records_available_size());
-    cbj->close().unsafe_get0();
-    replay().unsafe_get0();
+    cbj->close().unsafe_get();
+    replay().unsafe_get();
   });
 }
 
@@ -525,8 +540,8 @@ TEST_F(cbjournal_test_t, replay_after_reset)
 	convert_abs_addr_to_paddr(
 	  cbj->get_records_start(),
 	  cbj->get_device_id())});
-    cbj->close().unsafe_get0();
-    replay().unsafe_get0();
+    cbj->close().unsafe_get();
+    replay().unsafe_get();
     ASSERT_EQ(old_written_to, get_written_to());
     ASSERT_EQ(old_used_size,
       get_records_used_size());
@@ -568,9 +583,9 @@ TEST_F(cbjournal_test_t, multiple_submit_at_end)
 	    writes++;
 	  }
 	});
-      }).get0();
-    auto old_written_to = get_written_to();
-    cbj->close().unsafe_get0();
+      }).get();
+    [[maybe_unused]] auto old_written_to = get_written_to();
+    cbj->close().unsafe_get();
     cbj->replay(
       [](const auto &offsets,
 	     const auto &e,
@@ -579,7 +594,7 @@ TEST_F(cbjournal_test_t, multiple_submit_at_end)
 	     auto last_modified) {
       return Journal::replay_ertr::make_ready_future<
 	std::pair<bool, CachedExtentRef>>(true, nullptr);
-    }).unsafe_get0();
-    assert(get_written_to() == old_written_to);
+    }).unsafe_get();
+    ASSERT_EQ(get_written_to(), old_written_to);
   });
 }

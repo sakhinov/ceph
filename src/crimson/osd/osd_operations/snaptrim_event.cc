@@ -1,10 +1,12 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
+#include "crimson/common/coroutine.h"
 #include "crimson/osd/osd_operations/snaptrim_event.h"
 #include "crimson/osd/ops_executer.h"
 #include "crimson/osd/pg.h"
 #include <seastar/core/sleep.hh>
+#include <seastar/util/defer.hh>
 
 namespace {
   seastar::logger& logger() {
@@ -22,6 +24,13 @@ namespace crimson {
 
   template <>
   struct EventBackendRegistry<osd::SnapTrimObjSubEvent> {
+    static std::tuple<> get_backends() {
+      return {};
+    }
+  };
+
+  template <>
+  struct EventBackendRegistry<osd::SnapTrimInitiate> {
     static std::tuple<> get_backends() {
       return {};
     }
@@ -63,30 +72,21 @@ CommonPGPipeline& SnapTrimEvent::client_pp()
 SnapTrimEvent::snap_trim_event_ret_t
 SnapTrimEvent::start()
 {
+  ceph_assert(pg->is_active_clean());
+
+  /* TODO: add a way to expose progress via the optracker without misusing
+   * pipeline stages. https://tracker.ceph.com/issues/66473 */
   ShardServices &shard_services = pg->get_shard_services();
-  return enter_stage<interruptor>(
-    client_pp().wait_for_active
-  ).then_interruptible([this] {
-    return with_blocking_event<PGActivationBlocker::BlockingEvent,
-			       interruptor>([this] (auto&& trigger) {
-      return pg->wait_for_active_blocker.wait(std::move(trigger));
+  {
+    logger().debug("{}: waiting for pg background_process_lock", *this);
+    co_await pg->background_process_lock.lock_with_op(*this);
+    logger().debug("{}: acquired pg background_process_lock", *this);
+    auto unlocker = seastar::defer([this] {
+      logger().debug("{}: releasing pg background_process_lock", *this);
+      pg->background_process_lock.unlock();
     });
-  }).then_interruptible([this] {
-    return enter_stage<interruptor>(
-      client_pp().recover_missing);
-  }).then_interruptible([] {
-    //return do_recover_missing(pg, get_target_oid());
-    return seastar::now();
-  }).then_interruptible([this] {
-    return enter_stage<interruptor>(
-      client_pp().get_obc);
-  }).then_interruptible([this] {
-    return pg->background_process_lock.lock_with_op(*this);
-  }).then_interruptible([this] {
-    return enter_stage<interruptor>(
-      client_pp().process);
-  }).then_interruptible([&shard_services, this] {
-    return interruptor::async([this] {
+
+    auto to_trim_fut = interruptor::async([this] {
       using crimson::common::local_conf;
       const auto max =
 	local_conf().get_val<uint64_t>("osd_pg_max_concurrent_snap_trims");
@@ -100,65 +100,45 @@ SnapTrimEvent::start()
       }
       logger().debug("{}: async almost done line {}", *this, __LINE__);
       return std::move(*to_trim);
-    }).then_interruptible([&shard_services, this] (const auto& to_trim) {
-      if (to_trim.empty()) {
-	// the legit ENOENT -> done
-	logger().debug("{}: to_trim is empty! Stopping iteration", *this);
-	pg->background_process_lock.unlock();
-	return snap_trim_iertr::make_ready_future<seastar::stop_iteration>(
-	  seastar::stop_iteration::yes);
-      }
-      return [&shard_services, this](const auto &to_trim) {
-	for (const auto& object : to_trim) {
-	  logger().debug("{}: trimming {}", *this, object);
-	  subop_blocker.emplace_back(
-	    shard_services.start_operation_may_interrupt<
-	    interruptor, SnapTrimObjSubEvent>(
-	      pg,
-	      object,
-	      snapid));
-	}
-	return interruptor::now();
-      }(to_trim).then_interruptible([this] {
-	return enter_stage<interruptor>(wait_subop);
-      }).then_interruptible([this] {
-	logger().debug("{}: awaiting completion", *this);
-	return subop_blocker.interruptible_wait_completion();
-      }).finally([this] {
-	pg->background_process_lock.unlock();
-      }).si_then([this] {
-	if (!needs_pause) {
-	  return interruptor::now();
-	}
-	// let's know operators we're waiting
-	return enter_stage<interruptor>(
-	  wait_trim_timer
-	).then_interruptible([this] {
-	  using crimson::common::local_conf;
-	  const auto time_to_sleep =
-	    local_conf().template get_val<double>("osd_snap_trim_sleep");
-	  logger().debug("{}: time_to_sleep {}", *this, time_to_sleep);
-	  // TODO: this logic should be more sophisticated and distinguish
-	  // between SSDs, HDDs and the hybrid case
-	  return seastar::sleep(
-	    std::chrono::milliseconds(std::lround(time_to_sleep * 1000)));
-	});
-      }).si_then([this] {
-	logger().debug("{}: all completed", *this);
-	return snap_trim_iertr::make_ready_future<seastar::stop_iteration>(
-	  seastar::stop_iteration::no);
-      });
-    }).si_then([this](auto stop) {
-      return handle.complete().then([stop] {
-	return snap_trim_iertr::make_ready_future<seastar::stop_iteration>(stop);
-      });
     });
-  }).finally([this] {
-    // This SnapTrimEvent op lifetime is maintained within
-    // PerShardState::start_operation() implementation.
-    logger().debug("{}: exit", *this);
-    handle.exit();
-  });
+    auto to_trim = co_await std::move(to_trim_fut);
+
+    logger().debug("{}: snap_mapper returned {} object(s) for this batch",
+                   *this, to_trim.size());
+    if (to_trim.empty()) {
+      // the legit ENOENT -> done
+      logger().debug("{}: to_trim is empty! Stopping iteration", *this);
+      co_return seastar::stop_iteration::yes;
+    }
+    for (const auto& object : to_trim) {
+      logger().debug("{}: trimming {}", *this, object);
+      subop_blocker.emplace_back(
+	shard_services.start_operation_may_interrupt<
+	interruptor, SnapTrimObjSubEvent>(
+	  pg,
+	  object,
+	  snapid));
+    }
+
+    logger().debug("{}: awaiting completion ({} subevent(s))", *this, to_trim.size());
+    co_await subop_blocker.interruptible_wait_completion();
+    logger().debug("{}: all subevents completed this round", *this);
+  }
+
+  if (needs_pause) {
+    using crimson::common::local_conf;
+    const auto time_to_sleep =
+      local_conf().template get_val<double>("osd_snap_trim_sleep");
+    logger().debug("{}: time_to_sleep {}", *this, time_to_sleep);
+    // TODO: this logic should be more sophisticated and distinguish
+    // between SSDs, HDDs and the hybrid case
+    co_await interruptor::make_interruptible(
+      seastar::sleep(
+	std::chrono::milliseconds(std::lround(time_to_sleep * 1000))));
+  }
+
+  logger().debug("{}: all completed", *this);
+  co_return seastar::stop_iteration::no;
 }
 
 
@@ -230,7 +210,7 @@ SnapTrimObjSubEvent::remove_clone(
     pg->get_collection_ref()->get_cid(),
     ghobject_t{coid, ghobject_t::NO_GEN, shard_id_t::NO_SHARD});
   obc->obs.oi = object_info_t(coid);
-  return OpsExecuter::snap_map_remove(coid, pg->snap_mapper, pg->osdriver, txn);
+  return interruptor::now();
 }
 
 void SnapTrimObjSubEvent::remove_head_whiteout(
@@ -271,6 +251,11 @@ void SnapTrimObjSubEvent::remove_head_whiteout(
   head_obc->obs.oi = object_info_t(head_oid);
   txn.remove(pg->get_collection_ref()->get_cid(),
              ghobject_t{head_oid, ghobject_t::NO_GEN, shard_id_t::NO_SHARD});
+  // The backend updates the attr_cache of the obc given to
+  // PG::submit_transaction() (the clone obc) only, so update the head
+  // here, as this event does with head_obc->obs and head_obc->ssc.
+  head_obc->attr_cache.clear();
+  head_obc->omap_header.reset();
 }
 
 SnapTrimObjSubEvent::interruptible_future<>
@@ -288,7 +273,7 @@ SnapTrimObjSubEvent::adjust_snaps(
   obc->obs.oi.prior_version = obc->obs.oi.version;
   obc->obs.oi.version = osd_op_p.at_version;
   ceph::bufferlist bl;
-  encode(obc->obs.oi,
+  obc->obs.oi.encode(
     bl,
     pg->get_osdmap()->get_features(CEPH_ENTITY_TYPE_OSD, nullptr));
   txn.setattr(
@@ -296,7 +281,7 @@ SnapTrimObjSubEvent::adjust_snaps(
     ghobject_t{coid, ghobject_t::NO_GEN, shard_id_t::NO_SHARD},
     OI_ATTR,
     bl);
-  add_log_entry(
+  auto &loge = add_log_entry(
     pg_log_entry_t::MODIFY,
     coid,
     obc->obs.oi.prior_version,
@@ -304,8 +289,10 @@ SnapTrimObjSubEvent::adjust_snaps(
     osd_reqid_t(),
     obc->obs.oi.mtime,
     0);
-  return OpsExecuter::snap_map_modify(
-    coid, new_snaps, pg->snap_mapper, pg->osdriver, txn);
+  bufferlist snapsbl;
+  encode(new_snaps, snapsbl);
+  loge.snaps.swap(snapsbl);
+  return interruptor::now();
 }
 
 void SnapTrimObjSubEvent::update_head(
@@ -334,13 +321,19 @@ void SnapTrimObjSubEvent::update_head(
   attrs[SS_ATTR] = std::move(bl);
 
   bl.clear();
-  head_obc->obs.oi.encode_no_oid(bl,
+  head_obc->obs.oi.encode(bl,
     pg->get_osdmap()->get_features(CEPH_ENTITY_TYPE_OSD, nullptr));
   attrs[OI_ATTR] = std::move(bl);
   txn.setattrs(
     pg->get_collection_ref()->get_cid(),
     ghobject_t{head_oid, ghobject_t::NO_GEN, shard_id_t::NO_SHARD},
     attrs);
+  // See remove_head_whiteout(). On EC pools, ECTransaction updates
+  // attr_cache.
+  if (!pg->get_pool().is_erasure()) {
+    head_obc->attr_cache[SS_ATTR] = attrs[SS_ATTR];
+    head_obc->attr_cache[OI_ATTR] = attrs[OI_ATTR];
+  }
 }
 
 SnapTrimObjSubEvent::remove_or_update_iertr::future<ceph::os::Transaction>
@@ -394,6 +387,7 @@ SnapTrimObjSubEvent::remove_or_update(
       // save head snapset
       logger().debug("{}: {} new snapset {} on {}",
 		     *this, coid, head_obc->ssc->snapset, head_obc->obs.oi);
+      osd_op_p.at_version.version++;
       if (head_obc->ssc->snapset.clones.empty() && head_obc->obs.oi.is_whiteout()) {
 	remove_head_whiteout(obc, head_obc, txn);
       } else {
@@ -418,65 +412,106 @@ SnapTrimObjSubEvent::remove_or_update(
 SnapTrimObjSubEvent::snap_trim_obj_subevent_ret_t
 SnapTrimObjSubEvent::start()
 {
-  return enter_stage<interruptor>(
-    client_pp().wait_for_active
-  ).then_interruptible([this] {
-    return with_blocking_event<PGActivationBlocker::BlockingEvent,
-                               interruptor>([this] (auto&& trigger) {
-      return pg->wait_for_active_blocker.wait(std::move(trigger));
-    });
-  }).then_interruptible([this] {
-    return enter_stage<interruptor>(
-      client_pp().recover_missing);
-  }).then_interruptible([] {
-    //return do_recover_missing(pg, get_target_oid());
-    return seastar::now();
-  }).then_interruptible([this] {
-    return enter_stage<interruptor>(
-      client_pp().get_obc);
-  }).then_interruptible([this] {
-    logger().debug("{}: getting obc for {}", *this, coid);
-    // end of commonality
-    // lock both clone's and head's obcs
-    return pg->obc_loader.with_obc<RWState::RWWRITE>(
-      coid,
-      [this](auto head_obc, auto clone_obc) {
-      logger().debug("{}: got clone_obc={}", *this, clone_obc->get_oid());
-      return enter_stage<interruptor>(
-        client_pp().process
-      ).then_interruptible(
-        [this,clone_obc=std::move(clone_obc), head_obc=std::move(head_obc)]() mutable {
-        logger().debug("{}: processing clone_obc={}", *this, clone_obc->get_oid());
-        return remove_or_update(
-          clone_obc, head_obc
-        ).safe_then_interruptible([clone_obc, this](auto&& txn) mutable {
-          auto [submitted, all_completed] = pg->submit_transaction(
-            std::move(clone_obc),
-            std::move(txn),
-            std::move(osd_op_p),
-            std::move(log_entries));
-          return submitted.then_interruptible(
-            [all_completed=std::move(all_completed), this] () mutable {
-            return enter_stage<interruptor>(
-              wait_repop
-            ).then_interruptible([all_completed=std::move(all_completed)] () mutable {
-              return std::move(all_completed);
-            });
-          });
-        });
-      });
-    },
-    false).si_then([this] {
-      logger().debug("{}: completed", *this);
-      return handle.complete();
-    }).handle_error_interruptible(
-      remove_or_update_iertr::pass_further{},
-      crimson::ct_error::assert_all{"unexpected error in SnapTrimObjSubEvent"}
-    );
-  }).finally([this] {
-    logger().debug("{}: exit", *this);
-    handle.exit();
+  using crimson::common::local_conf;
+  obc_orderer = pg->obc_loader.get_obc_orderer(
+    coid);
+
+  ceph_assert(pg->is_active_clean());
+
+  auto exit_handle = seastar::defer([this, opref = IRef(this)] {
+    logger().debug("{}: exit", *opref);
+    std::ignore = handle.complete().then([opref = std::move(opref)] {});
   });
+
+  logger().debug("{}: entering obc pipeline process", *this);
+  // acquire throttle BEFORE entering exclusive obc_pp.process stage
+  // consistent with ClientRequest pattern -- orderer preserves ordering
+  auto throttle = co_await interruptor::make_interruptible(
+    pg->get_shard_services().get_throttle(
+      scheduler::params_t{
+        std::max<int>(pg->get_average_object_size(), 1),
+        static_cast<unsigned>(local_conf()->osd_snap_trim_priority),
+        0,
+        SchedulerClass::background_best_effort},
+      scheduler::throttle_level_t::foreground));
+
+  co_await enter_stage<interruptor>(
+    obc_orderer->obc_pp().process);
+
+  logger().debug("{}: getting obc for {}", *this, coid);
+
+
+  auto obc_manager = pg->obc_loader.get_obc_manager(
+    *obc_orderer,
+    coid, false /* resolve_oid */);
+
+  bool load_failed = false;
+  co_await pg->obc_loader.load_and_lock(
+    obc_manager, RWState::RWWRITE
+  ).handle_error_interruptible(
+    remove_or_update_iertr::pass_further{},
+    crimson::ct_error::object_corrupted::handle([this, &load_failed] {
+      logger().error("{}: object corrupted during snap trim - repair needed", *this);
+      load_failed = true;
+      return seastar::now();
+    }),
+    crimson::ct_error::assert_all(
+      "{} error SnapTrimObjSubEvent::snap_trim_obj_subevent_ret_t with {}",
+      std::cref(*this), coid)
+  );
+  if (load_failed) {
+    // Object is corrupted - following classic OSD behavior:
+    // Set error state and stop snap trimming (do not remove from snap_mapper)
+    // This requires manual repair intervention
+    pg->get_peering_state().state_set(PG_STATE_SNAPTRIM_ERROR);
+    pg->publish_stats_to_osd();
+    logger().error("{}: snap trim encountered corrupted object {}, stopping snap trim",
+                   *this, coid);
+    co_return;
+  }
+
+  // If we got here, the object was loaded successfully
+  logger().debug("{}: got obc={}", *this, obc_manager.get_obc()->get_oid());
+
+  auto all_completed = interruptor::now();
+  {
+    auto unlocker = seastar::defer([this] {
+      logger().debug("{}: releasing submit_lock", *this);
+      pg->submit_lock.unlock();
+    });
+    // as with PG::submit_executer, we need to build the pg log entries
+    // and submit the transaction atomically
+    logger().debug("{}: acquiring submit_lock", *this);
+    co_await interruptor::make_interruptible(pg->submit_lock.lock());
+    logger().debug("{}: submit_lock held", *this);
+
+    logger().debug("{}: calling remove_or_update obc={}",
+		   *this, obc_manager.get_obc()->get_oid());
+
+    auto txn = co_await remove_or_update(
+      obc_manager.get_obc(), obc_manager.get_head_obc());
+
+    auto submitted = interruptor::now();
+    std::tie(submitted, all_completed) = co_await pg->submit_transaction(
+      ObjectContextRef(obc_manager.get_obc()),
+      nullptr,
+      nullptr,
+      std::move(txn),
+      std::move(osd_op_p),
+      std::move(log_entries)
+    );
+    logger().debug("{}: transaction submitted, waiting local apply", *this);
+    co_await std::move(submitted);
+  }
+
+  logger().debug("{}: entering wait_repop", *this);
+  co_await enter_stage<interruptor>(obc_orderer->obc_pp().wait_repop);
+
+  logger().debug("{}: waiting repop completion future", *this);
+  co_await std::move(all_completed);
+
+  logger().debug("{}: completed", *this);
+  // throttle destructs here after all_completed resolves
 }
 
 void SnapTrimObjSubEvent::print(std::ostream &lhs) const
@@ -492,6 +527,25 @@ void SnapTrimObjSubEvent::dump_detail(Formatter *f) const
   f->open_object_section("SnapTrimObjSubEvent");
   f->dump_stream("coid") << coid;
   f->close_section();
+}
+
+void SnapTrimInitiate::print(std::ostream &lhs) const
+{
+  fmt::print(lhs, "SnapTrimInitiate(pgid={})", pg->get_pgid());
+}
+
+void SnapTrimInitiate::dump_detail(Formatter *f) const
+{
+  Formatter::ObjectSection section(*f, "SnapTrimInitiate");
+  f->dump_stream("pgid") << pg->get_pgid();
+}
+
+seastar::future<> SnapTrimInitiate::start()
+{
+  logger().debug("{}: start", *this);
+  pg->initiate_snap_trim();
+  logger().debug("{}: complete", *this);
+  co_return;
 }
 
 } // namespace crimson::osd

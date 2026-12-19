@@ -1,17 +1,16 @@
 import { HttpClientTestingModule, HttpTestingController } from '@angular/common/http/testing';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { ReactiveFormsModule } from '@angular/forms';
-import { ActivatedRoute } from '@angular/router';
+import { ActivatedRoute, Router } from '@angular/router';
 import { RouterTestingModule } from '@angular/router/testing';
 
 import { NgbTypeaheadModule } from '@ng-bootstrap/ng-bootstrap';
-import { ToastrModule } from 'ngx-toastr';
+
 import { Observable, of } from 'rxjs';
 
 import { NfsFormClientComponent } from '~/app/ceph/nfs/nfs-form-client/nfs-form-client.component';
 import { NfsFormComponent } from '~/app/ceph/nfs/nfs-form/nfs-form.component';
 import { Directory } from '~/app/shared/api/nfs.service';
-import { LoadingPanelComponent } from '~/app/shared/components/loading-panel/loading-panel.component';
 import { SharedModule } from '~/app/shared/shared.module';
 import { ActivatedRouteStub } from '~/testing/activated-route-stub';
 import { configureTestBed, RgwHelper } from '~/testing/unit-test-helper';
@@ -21,33 +20,47 @@ describe('NfsFormComponent', () => {
   let fixture: ComponentFixture<NfsFormComponent>;
   let httpTesting: HttpTestingController;
   let activatedRoute: ActivatedRouteStub;
+  let router: Router;
 
-  configureTestBed(
+  const nfsClusterListResponse = [
     {
-      declarations: [NfsFormComponent, NfsFormClientComponent],
-      imports: [
-        HttpClientTestingModule,
-        ReactiveFormsModule,
-        RouterTestingModule,
-        SharedModule,
-        ToastrModule.forRoot(),
-        NgbTypeaheadModule
-      ],
-      providers: [
-        {
-          provide: ActivatedRoute,
-          useValue: new ActivatedRouteStub({ cluster_id: 'mynfs', export_id: '1' })
-        }
-      ]
-    },
-    [LoadingPanelComponent]
-  );
+      name: 'mynfs',
+      enable_rdma: false,
+      backend: [],
+      virtual_ip: null,
+      placement: {}
+    }
+  ];
+
+  const flushNfsClusterList = () => {
+    const req = httpTesting.expectOne(
+      (request) =>
+        request.url === 'api/nfs-ganesha/cluster' && request.params.get('info') === 'true'
+    );
+    req.flush(nfsClusterListResponse);
+  };
+
+  configureTestBed({
+    declarations: [NfsFormComponent, NfsFormClientComponent],
+    imports: [
+      HttpClientTestingModule,
+      ReactiveFormsModule,
+      RouterTestingModule,
+      SharedModule,
+      NgbTypeaheadModule
+    ],
+    providers: [
+      {
+        provide: ActivatedRoute,
+        useValue: new ActivatedRouteStub({ cluster_id: 'mynfs', export_id: '1' })
+      }
+    ]
+  });
 
   const matchSquash = (backendSquashValue: string, uiSquashValue: string) => {
     component.ngOnInit();
-    httpTesting.expectOne('ui-api/nfs-ganesha/fsals').flush(['CEPH', 'RGW']);
+    flushNfsClusterList();
     httpTesting.expectOne('ui-api/nfs-ganesha/cephfs/filesystems').flush([{ id: 1, name: 'a' }]);
-    httpTesting.expectOne('api/nfs-ganesha/cluster').flush(['mynfs']);
     httpTesting.expectOne('api/nfs-ganesha/export/mynfs/1').flush({
       fsal: {
         name: 'RGW'
@@ -69,12 +82,16 @@ describe('NfsFormComponent', () => {
     component = fixture.componentInstance;
     httpTesting = TestBed.inject(HttpTestingController);
     activatedRoute = <ActivatedRouteStub>TestBed.inject(ActivatedRoute);
+    router = TestBed.inject(Router);
+
+    Object.defineProperty(router, 'url', {
+      get: jasmine.createSpy('url').and.returnValue('/cephfs/nfs')
+    });
     RgwHelper.selectDaemon();
     fixture.detectChanges();
 
-    httpTesting.expectOne('ui-api/nfs-ganesha/fsals').flush(['CEPH', 'RGW']);
+    flushNfsClusterList();
     httpTesting.expectOne('ui-api/nfs-ganesha/cephfs/filesystems').flush([{ id: 1, name: 'a' }]);
-    httpTesting.expectOne('api/nfs-ganesha/cluster').flush(['mynfs']);
     httpTesting.verify();
   });
 
@@ -82,32 +99,97 @@ describe('NfsFormComponent', () => {
     expect(component).toBeTruthy();
   });
 
-  it('should process all data', () => {
-    expect(component.allFsals).toEqual([
-      { descr: 'CephFS', value: 'CEPH', disabled: false },
-      { descr: 'Object Gateway', value: 'RGW', disabled: false }
-    ]);
-    expect(component.allFsNames).toEqual([{ id: 1, name: 'a' }]);
-    expect(component.allClusters).toEqual([{ cluster_id: 'mynfs' }]);
-  });
-
   it('should create the form', () => {
     expect(component.nfsForm.value).toEqual({
       access_type: 'RW',
       clients: [],
       cluster_id: 'mynfs',
-      fsal: { fs_name: 'a', name: 'CEPH' },
-      path: '/',
+      fsal: { fs_name: '', name: 'CEPH', user_id: '' },
+      path: '',
       protocolNfsv4: true,
       protocolNfsv3: true,
       pseudo: '',
+      rgw_export_type: null,
       sec_label_xattr: 'security.selinux',
       security_label: false,
       squash: 'no_root_squash',
+      subvolume: '',
+      subvolume_group: '_nogroup',
       transportTCP: true,
-      transportUDP: true
+      transportUDP: true,
+      transportRDMA: false
     });
     expect(component.nfsForm.get('cluster_id').disabled).toBeFalsy();
+  });
+
+  it('should hide RDMA transport when cluster does not support it', () => {
+    component.resolveClusters([
+      {
+        name: 'no-rdma-cluster',
+        enable_rdma: false,
+        backend: [],
+        virtual_ip: null,
+        placement: {}
+      }
+    ]);
+    expect(component.isSelectedClusterRdmaEnabled()).toBe(false);
+  });
+
+  it('should show RDMA transport when selected cluster supports it', () => {
+    component.allClusters = [
+      { cluster_id: 'rdma-cluster', enable_rdma: true },
+      { cluster_id: 'no-rdma-cluster', enable_rdma: false }
+    ];
+    component.nfsForm.get('cluster_id').setValue('rdma-cluster');
+    expect(component.isSelectedClusterRdmaEnabled()).toBe(true);
+  });
+
+  it('should pre-select cluster from route param (selected row)', () => {
+    component.isEdit = false;
+    component.selectedClusterId = 'second-cluster';
+    component.resolveClusters([
+      {
+        name: 'first-cluster',
+        enable_rdma: false,
+        backend: [],
+        virtual_ip: null,
+        placement: {}
+      },
+      {
+        name: 'second-cluster',
+        enable_rdma: true,
+        backend: [],
+        virtual_ip: null,
+        placement: {}
+      }
+    ]);
+    expect(component.nfsForm.get('cluster_id').value).toBe('second-cluster');
+    expect(component.isSelectedClusterRdmaEnabled()).toBe(true);
+    expect(component.nfsForm.get('transportRDMA').value).toBe(true);
+  });
+
+  it('should not auto-select when no cluster context provided', () => {
+    component.isEdit = false;
+    component.selectedClusterId = '';
+    component.nfsForm.get('cluster_id').setValue('');
+    component.resolveClusters([
+      {
+        name: 'first-cluster',
+        enable_rdma: false,
+        backend: [],
+        virtual_ip: null,
+        placement: {}
+      },
+      {
+        name: 'second-cluster',
+        enable_rdma: true,
+        backend: [],
+        virtual_ip: null,
+        placement: {}
+      }
+    ]);
+    // No selectedClusterId → user must pick from dropdown
+    expect(component.nfsForm.get('cluster_id').value).toBe('');
   });
 
   it('should prepare data when selecting an cluster', () => {
@@ -227,10 +309,33 @@ describe('NfsFormComponent', () => {
     });
   });
 
+  describe('edit mode CephFS subvolume fields', () => {
+    it('should populate subvolume group and subvolume from export path', () => {
+      component.isEdit = true;
+      spyOn(component['subvolgrpService'], 'get').and.returnValue(of([{ name: 'g1' }]));
+      spyOn(component['subvolService'], 'get').and.returnValue(of([{ name: 'sv1' }]));
+
+      component.resolveModel({
+        fsal: { name: 'CEPH', fs_name: 'testfs' },
+        path: '/volumes/g1/sv1',
+        protocols: [3, 4],
+        transports: ['TCP'],
+        clients: [],
+        squash: 'none'
+      });
+
+      expect(component.nfsForm.get('subvolume_group').value).toBe('g1');
+      expect(component.nfsForm.get('subvolume').value).toBe('sv1');
+      expect(component['subvolgrpService'].get).toHaveBeenCalledWith('testfs');
+      expect(component['subvolService'].get).toHaveBeenCalledWith('testfs', 'g1');
+      expect(component.allsubvols).toEqual([{ name: 'sv1' }]);
+    });
+  });
+
   describe('pathExistence', () => {
     beforeEach(() => {
-      component['nfsService']['lsDir'] = jest.fn(
-        (): Observable<Directory> => of({ paths: ['/path1'] })
+      component['nfsService']['lsDir'] = jest.fn((): Observable<Directory> =>
+        of({ paths: ['/path1'] })
       );
       component.nfsForm.get('name').setValue('CEPH');
       component.setPathValidation();

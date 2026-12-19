@@ -2,11 +2,11 @@ import { PageHelper } from '../page-helper.po';
 
 export class NavigationPageHelper extends PageHelper {
   pages = {
-    index: { url: '#/dashboard', id: 'cd-dashboard' }
+    index: { url: '#/overview', id: 'cd-overview' }
   };
 
   navigations = [
-    { menu: 'Dashboard', component: 'cd-dashboard' },
+    { menu: 'Overview', component: 'cd-overview' },
     {
       menu: 'Multi-Cluster',
       submenus: [
@@ -41,14 +41,16 @@ export class NavigationPageHelper extends PageHelper {
         { menu: 'Users', component: 'cd-rgw-user-list' },
         { menu: 'Multi-site', component: 'cd-rgw-multisite-details' },
         { menu: 'Gateways', component: 'cd-rgw-daemon-list' },
-        { menu: 'NFS', component: 'cd-error' }
+        { menu: 'NFS', component: 'cd-error' },
+        { menu: 'SMB', component: 'cd-smb-cluster-list' }
       ]
     },
     {
       menu: 'File',
       submenus: [
         { menu: 'File Systems', component: 'cd-cephfs-list' },
-        { menu: 'NFS', component: 'cd-error' }
+        { menu: 'NFS', component: 'cd-error' },
+        { menu: 'SMB', component: 'cd-smb-cluster-list' }
       ]
     },
     {
@@ -75,7 +77,7 @@ export class NavigationPageHelper extends PageHelper {
   }
 
   getMenuToggler() {
-    return cy.get('[aria-label="toggle sidebar visibility"]');
+    return cy.get('[data-testid="main-menu-toggler"]');
   }
 
   checkNavigations(navs: any) {
@@ -85,9 +87,9 @@ export class NavigationPageHelper extends PageHelper {
     cy.intercept('/ui-api/block/rbd/status', { fixture: 'block-rbd-status.json' });
 
     navs.forEach((nav: any) => {
-      cy.get('.simplebar-content li.nav-item a').each(($link) => {
+      cy.get('cds-sidenav-item').each(($link) => {
         if ($link.text().trim() === nav.menu.trim()) {
-          cy.wrap($link).click();
+          cy.wrap($link).click({ force: true });
         }
       });
       if (nav.submenus) {
@@ -100,9 +102,9 @@ export class NavigationPageHelper extends PageHelper {
 
   checkNavSubMenu(menu: any, submenu: any) {
     submenu.forEach((nav: any) => {
-      cy.get('.simplebar-content li.nav-item a').each(($link) => {
+      cy.get('cds-sidenav-item').each(($link) => {
         if ($link.text().trim() === menu.trim()) {
-          cy.contains(`ul.list-unstyled li a`, nav.menu).click();
+          cy.contains(`cds-sidenav-menu`, nav.menu).click();
         }
       });
     });

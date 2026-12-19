@@ -2,10 +2,9 @@
 # pylint: disable=too-many-lines
 import errno
 import json
-import logging
 import os
 from collections import defaultdict
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import cephfs
 import cherrypy
@@ -13,12 +12,15 @@ import cherrypy
 from .. import mgr
 from ..exceptions import DashboardException
 from ..security import Scope
-from ..services.ceph_service import CephService
+from ..services.ceph_service import CephService, SendCommandError
 from ..services.cephfs import CephFS as CephFS_
+from ..services.cephfs import ensure_mirroring_client_caps, \
+    get_subvolumegroup_path, is_unmanaged_volume_entry, unmanaged_volume_info
 from ..services.exception import handle_cephfs_error
 from ..tools import ViewCache, str_to_bool
-from . import APIDoc, APIRouter, DeletePermission, Endpoint, EndpointDoc, \
-    RESTController, UIRouter, UpdatePermission, allow_empty_body
+from . import APIDoc, APIRouter, CreatePermission, DeletePermission, Endpoint, \
+    EndpointDoc, ReadPermission, RESTController, UIRouter, UpdatePermission, \
+    allow_empty_body
 
 GET_QUOTAS_SCHEMA = {
     'max_bytes': (int, ''),
@@ -30,7 +32,129 @@ GET_STATFS_SCHEMA = {
     'subdirs': (int, '')
 }
 
-logger = logging.getLogger("controllers.rgw")
+LIST_PEERS_SCHEMA = [{
+    'uuid': ({
+        'client_name': (str, 'Ceph client name'),
+        'site_name': (str, 'Remote site name'),
+        'fs_name': (str, 'File system name'),
+    }, 'Peer ID'),
+}]
+
+BOOTSTRAP_PEERS_SCHEMA = {
+    'token': (str, 'Bootstrap token'),
+}
+
+DAEMON_STATUS_SCHEMA = [{
+    'daemon_id': (int, 'Daemon ID'),
+    'filesystems': ([{
+        'filesystem_id': (int, 'Filesystem ID'),
+        'name': (str, 'Filesystem name'),
+        'directory_count': (int, 'Directory count'),
+        'peers': ([{
+            'uuid': (str, 'Peer UUID'),
+            'remote': ({
+                'client_name': (str, 'Ceph client name'),
+                'cluster_name': (str, 'Remote site name'),
+                'fs_name': (str, 'Remote filesystem name'),
+            }, 'Remote peer information'),
+            'stats': ({
+                'failure_count': (int, 'Number of sync failures'),
+                'recovery_count': (int, 'Number of peer recoveries'),
+            }, 'Peer statistics'),
+        }], 'List of peer objects'),
+    }], 'List of filesystems on daemon'),
+}]
+
+MIRROR_SYNC_PHASE_SCHEMA = {
+    'state': (str, 'Phase state, e.g. completed, in-progress, or waiting'),
+    'duration': (str, 'Phase duration'),
+}
+
+MIRROR_SYNC_BYTES_PROGRESS_SCHEMA = {
+    'sync_bytes': (str, 'Bytes synced so far'),
+    'total_bytes': (str, 'Total bytes to sync'),
+    'sync_percent': (str, 'Sync completion percentage'),
+}
+
+MIRROR_SYNC_FILES_PROGRESS_SCHEMA = {
+    'sync_files': (str, 'Files synced so far'),
+    'total_files': (str, 'Total files to sync'),
+    'sync_percent': (str, 'Sync completion percentage'),
+}
+
+MIRROR_LAST_SYNCED_SNAP_SCHEMA = {
+    'id': (int, 'Snapshot ID'),
+    'name': (str, 'Snapshot name'),
+    'crawl_duration': (str, 'Time taken to scan directory'),
+    'datasync_queue_wait_duration': (str, 'Time in data sync queue'),
+    'sync_duration': (str, 'Snapshot sync duration'),
+    'sync_time_stamp': (str, 'Wall-clock time when the snapshot sync finished'),
+    'sync_bytes': (str, 'Bytes synced for the snapshot'),
+    'sync_files': (int, 'Number of files synced for the snapshot'),
+}
+
+MIRROR_CURRENT_SYNCING_SNAP_SCHEMA = {
+    'id': (int, 'Snapshot ID'),
+    'name': (str, 'Snapshot name'),
+    'sync-mode': (str, 'Snapshot sync mode: full or delta'),
+    'avg_read_throughput_bytes': (str, 'Average read throughput'),
+    'avg_write_throughput_bytes': (str, 'Average write throughput'),
+    'crawl': (MIRROR_SYNC_PHASE_SCHEMA, 'Directory crawl progress'),
+    'datasync_queue_wait': (MIRROR_SYNC_PHASE_SCHEMA, 'Data sync queue wait progress'),
+    'bytes': (MIRROR_SYNC_BYTES_PROGRESS_SCHEMA, 'Byte sync progress'),
+    'files': (MIRROR_SYNC_FILES_PROGRESS_SCHEMA, 'File sync progress'),
+    'eta': (str, 'Estimated time remaining for the current sync'),
+}
+
+MIRROR_PEER_SYNC_STAT_SCHEMA = {
+    'state': (str, 'Mirror sync state: idle, syncing, stale, or failed'),
+    'failure_reason': (str, 'Last sync failure reason when state is failed'),
+    'current_syncing_snap': (MIRROR_CURRENT_SYNCING_SNAP_SCHEMA,
+                             'Snapshot currently being synchronized'),
+    'last_synced_snap': (MIRROR_LAST_SYNCED_SNAP_SCHEMA,
+                         'Last successfully synchronized snapshot'),
+    'snaps_synced': (int, 'Total number of snapshots synchronized'),
+    'snaps_deleted': (int, 'Total number of snapshots deleted on the peer'),
+    'snaps_renamed': (int, 'Total number of snapshots renamed on the peer'),
+    'metrics_updated_at': (float, 'Wall-clock time when metrics were last updated'),
+}
+
+MIRROR_DIR_METRICS_SCHEMA = {
+    'peer': ({
+        'peer_uuid': (MIRROR_PEER_SYNC_STAT_SCHEMA,
+                      'Sync statistics keyed by peer UUID'),
+    }, 'Peer sync statistics for the mirrored directory'),
+}
+
+MIRROR_STATUS_SCHEMA = {
+    'metrics': ({
+        '/dir_path': (MIRROR_DIR_METRICS_SCHEMA,
+                      'Mirror directory metrics keyed by absolute path'),
+    }, 'Snapshot mirror sync metrics grouped by mirrored directory path'),
+}
+
+CHECKPOINT_SCHEMA = {
+    'snap_id': (int, 'Snapshot ID'),
+    'snap_name': (str, 'Snapshot name'),
+    'status': (str, 'Checkpoint status'),
+    'created_at': (str, 'Checkpoint creation time'),
+    'updated_at': (str, 'Checkpoint last update time'),
+    'error_msg': (str, 'Checkpoint error message'),
+}
+
+CHECKPOINT_LIST_SCHEMA = {
+    'dir_root': (str, 'Mirrored directory path'),
+    'checkpoints': ([CHECKPOINT_SCHEMA], 'Checkpoints for the directory'),
+}
+
+CHECKPOINT_MUTATION_SCHEMA = {
+    'status': (str, 'Operation status'),
+    'message': (str, 'Status message'),
+    'dir_root': (str, 'Mirrored directory path'),
+    'snap_id': (int, 'Snapshot ID'),
+    'snap_name': (str, 'Snapshot name'),
+    'checkpoint_status': (str, 'Checkpoint status'),
+}
 
 
 # pylint: disable=R0904
@@ -45,10 +169,15 @@ class CephFS(RESTController):
         self.cephfs_clients = {}
 
     def list(self):
-        fsmap = mgr.get("fs_map")
-        return fsmap['filesystems']
+        return CephFS_.list_filesystems(all_info=True)
 
-    def create(self, name: str, service_spec: Dict[str, Any]):
+    def create(
+        self,
+        name: str,
+        service_spec: Dict[str, Any],
+        data_pool: Optional[str] = None,
+        metadata_pool: Optional[str] = None
+    ):
         service_spec_str = '1 '
         if 'labels' in service_spec['placement']:
             for label in service_spec['placement']['labels']:
@@ -59,8 +188,17 @@ class CephFS(RESTController):
                 service_spec_str += f'{host} '
             service_spec_str = service_spec_str[:-1]
 
-        error_code, _, err = mgr.remote('volumes', '_cmd_fs_volume_create', None,
-                                        {'name': name, 'placement': service_spec_str})
+        error_code, _, err = mgr.remote(
+            'volumes',
+            '_cmd_fs_volume_create',
+            None,
+            {
+                'name': name,
+                'placement': service_spec_str,
+                'data_pool': data_pool,
+                'meta_pool': metadata_pool
+            }
+        )
         if error_code != 0:
             raise RuntimeError(
                 f'Error creating volume {name} with placement {str(service_spec)}: {err}')
@@ -181,7 +319,7 @@ class CephFS(RESTController):
         for mds_name in mds_names:
             result[mds_name] = {}
             for counter in counters:
-                data = mgr.get_counter("mds", mds_name, counter)
+                data = mgr.get_unlabeled_counter("mds", mds_name, counter)
                 if data is not None:
                     result[mds_name][counter] = data[counter]
                 else:
@@ -234,10 +372,10 @@ class CephFS(RESTController):
             if daemon_info['state'] != "up:standby-replay":
                 continue
 
-            inos = mgr.get_latest("mds", daemon_info['name'], "mds_mem.ino")
-            dns = mgr.get_latest("mds", daemon_info['name'], "mds_mem.dn")
-            dirs = mgr.get_latest("mds", daemon_info['name'], "mds_mem.dir")
-            caps = mgr.get_latest("mds", daemon_info['name'], "mds_mem.cap")
+            inos = mgr.get_unlabeled_counter_latest("mds", daemon_info['name'], "mds_mem.ino")
+            dns = mgr.get_unlabeled_counter_latest("mds", daemon_info['name'], "mds_mem.dn")
+            dirs = mgr.get_unlabeled_counter_latest("mds", daemon_info['name'], "mds_mem.dir")
+            caps = mgr.get_unlabeled_counter_latest("mds", daemon_info['name'], "mds_mem.cap")
 
             activity = CephService.get_rate(
                 "mds", daemon_info['name'], "mds_log.replay")
@@ -290,16 +428,17 @@ class CephFS(RESTController):
             if up:
                 gid = mdsmap['up']["mds_{0}".format(rank)]
                 info = mdsmap['info']['gid_{0}'.format(gid)]
-                dns = mgr.get_latest("mds", info['name'], "mds_mem.dn")
-                inos = mgr.get_latest("mds", info['name'], "mds_mem.ino")
-                dirs = mgr.get_latest("mds", info['name'], "mds_mem.dir")
-                caps = mgr.get_latest("mds", info['name'], "mds_mem.cap")
+                dns = mgr.get_unlabeled_counter_latest("mds", info['name'], "mds_mem.dn")
+                inos = mgr.get_unlabeled_counter_latest("mds", info['name'], "mds_mem.ino")
+                dirs = mgr.get_unlabeled_counter_latest("mds", info['name'], "mds_mem.dir")
+                caps = mgr.get_unlabeled_counter_latest("mds", info['name'], "mds_mem.cap")
 
                 # In case rank 0 was down, look at another rank's
                 # sessionmap to get an indication of clients.
                 if rank == 0 or client_count == 0:
-                    client_count = mgr.get_latest("mds", info['name'],
-                                                  "mds_sessions.session_count")
+                    client_count = mgr.get_unlabeled_counter_latest(
+                        "mds", info["name"], "mds_sessions.session_count"
+                    )
 
                 laggy = "laggy_since" in info
 
@@ -394,7 +533,12 @@ class CephFS(RESTController):
         except AttributeError:
             raise cherrypy.HTTPError(404,
                                      "No cephfs with id {0}".format(fs_id))
-        except RuntimeError:
+        except (RuntimeError, SendCommandError, cephfs.Error):
+            # MDS down: send_command may raise SendCommandError, or (via
+            # mgr_module → LibCephFS.mds_command2) cephfs.WouldBlock. Note
+            # cephfs.OSError/WouldBlock are NOT subclasses of builtin OSError.
+            if suppress_get_errors == 'True':
+                return {'status': ViewCache.VALUE_NONE, 'data': []}
             raise cherrypy.HTTPError(500,
                                      f"Could not fetch client(s), maybe there "
                                      f"is no active MDS on CephFS {fs_id} or "
@@ -639,6 +783,17 @@ class CephFS(RESTController):
         cfs = self._cephfs_instance(fs_id)
         cfs.rm_snapshot(path, name)
 
+    @RESTController.Resource('PUT', path='/rename-path')
+    def rename_path(self, fs_id, src_path, dst_path) -> None:
+        """
+        Rename a file or directory.
+        :param fs_id: The filesystem identifier.
+        :param src_path: The path to the existing file or directory.
+        :param dst_path: The new name of the file or directory.
+        """
+        cfs = self._cephfs_instance(fs_id)
+        cfs.rename_path(src_path, dst_path)
+
 
 class CephFSClients(object):
     def __init__(self, module_inst, fscid):
@@ -649,7 +804,11 @@ class CephFSClients(object):
     def get(self, suppress_errors='True'):
         try:
             ret = CephService.send_command('mds', 'session ls', srv_spec='{0}:0'.format(self.fscid))
-        except RuntimeError:
+        except (RuntimeError, SendCommandError, cephfs.Error):
+            # When rank 0 is failed/unreachable, mgr send_command for MDS goes
+            # through LibCephFS.mds_command2 and raises cephfs.WouldBlock
+            # (cephfs.Error), not builtin OSError / RuntimeError. SendCommandError
+            # covers the rados path. Default suppress keeps /tabs usable.
             if suppress_errors == 'True':
                 ret = []
             else:
@@ -712,6 +871,19 @@ class CephFsUi(CephFS):
             paths = []
         return paths
 
+    @Endpoint('GET', path='/used-pools')
+    @ReadPermission
+    def ls_used_pools(self):
+        """
+        This API is created just to list all the used pools to the UI
+        so that it can be used for different validation purposes within
+        the UI
+        """
+        pools = []
+        for fs in CephFS_.list_filesystems(all_info=True):
+            pools.extend(fs['mdsmap']['data_pools'] + [fs['mdsmap']['metadata_pool']])
+        return pools
+
 
 @APIRouter('/cephfs/subvolume', Scope.CEPHFS)
 @APIDoc('CephFS Subvolume Management API', 'CephFSSubvolume')
@@ -729,7 +901,7 @@ class CephFSSubvolume(RESTController):
             )
         subvolumes = json.loads(out)
 
-        if info:
+        if str_to_bool(info):
             for subvolume in subvolumes:
                 params['sub_name'] = subvolume['name']
                 error_code, out, err = mgr.remote('volumes', '_cmd_fs_subvolume_info', None,
@@ -740,10 +912,17 @@ class CephFSSubvolume(RESTController):
                 if error_code == -errno.EAGAIN:
                     pass
                 elif error_code != 0:
-                    raise DashboardException(
-                        f'Failed to get info for subvolume {subvolume["name"]}: {err}'
-                    )
-                if out:
+                    if is_unmanaged_volume_entry(error_code, err):
+                        subvolume['info'] = unmanaged_volume_info()
+                        error_code, out, err = mgr.remote(
+                            'volumes', '_cmd_fs_subvolume_getpath', None, params)
+                        if error_code == 0:
+                            subvolume['info']['path'] = out
+                    else:
+                        raise DashboardException(
+                            f'Failed to get info for subvolume {subvolume["name"]}: {err}'
+                        )
+                elif out:
                     subvolume['info'] = json.loads(out)
         return subvolumes
 
@@ -755,6 +934,13 @@ class CephFSSubvolume(RESTController):
         error_code, out, err = mgr.remote('volumes', '_cmd_fs_subvolume_info', None,
                                           params)
         if error_code != 0:
+            if is_unmanaged_volume_entry(error_code, err):
+                info = unmanaged_volume_info()
+                error_code, out, err = mgr.remote(
+                    'volumes', '_cmd_fs_subvolume_getpath', None, params)
+                if error_code == 0:
+                    info['path'] = out
+                return info
             raise DashboardException(
                 f'Failed to get info for subvolume {subvol_name}: {err}'
             )
@@ -816,6 +1002,68 @@ class CephFSSubvolume(RESTController):
             return False
         return True
 
+    @RESTController.Resource('GET', path='/snapshot-visibility')
+    def snapshot_visibility(
+        self,
+        vol_name: str,
+        subvol_name: str,
+        group_name: str = ''
+    ):
+        params = {
+            'vol_name': vol_name,
+            'sub_name': subvol_name
+        }
+
+        if group_name:
+            params['group_name'] = group_name
+
+        error_code, out, err = mgr.remote(
+            'volumes',
+            '_cmd_fs_subvolume_snapshot_visibility_get',
+            None,
+            params
+        )
+
+        if error_code != 0:
+            raise DashboardException(
+                f'Failed to get snapshot visibility for subvolume '
+                f'{subvol_name}: {err}'
+            )
+
+        return out
+
+    @RESTController.Resource('PUT', path='/snapshot-visibility')
+    def set_snapshot_visibility(
+        self,
+        vol_name: str,
+        subvol_name: str,
+        value: str,
+        group_name: str = ''
+    ):
+        params = {
+            'vol_name': vol_name,
+            'sub_name': subvol_name,
+            'value': value
+        }
+
+        if group_name:
+            params['group_name'] = group_name
+
+        error_code, out, err = mgr.remote(
+            'volumes',
+            '_cmd_fs_subvolume_snapshot_visibility_set',
+            None,
+            params
+        )
+
+        if error_code != 0:
+            raise DashboardException(
+                f'Failed to set snapshot visibility for subvolume '
+                f'{subvol_name}: {err}'
+            )
+
+        return out
+
 
 @APIRouter('/cephfs/subvolume/group', Scope.CEPHFS)
 @APIDoc("Cephfs Subvolume Group Management API", "CephfsSubvolumeGroup")
@@ -832,16 +1080,21 @@ class CephFSSubvolumeGroups(RESTController):
                 f'Error listing subvolume groups for {vol_name}')
         subvolume_groups = json.loads(out)
 
-        if info:
+        if str_to_bool(info):
             for group in subvolume_groups:
                 error_code, out, err = mgr.remote('volumes', '_cmd_fs_subvolumegroup_info',
                                                   None, {'vol_name': vol_name,
                                                          'group_name': group['name']})
                 if error_code != 0:
-                    raise DashboardException(
-                        f'Failed to get info for subvolume group {group["name"]}: {err}'
-                    )
-                group['info'] = json.loads(out)
+                    if not is_unmanaged_volume_entry(error_code, err):
+                        raise DashboardException(
+                            f'Failed to get info for subvolume group {group["name"]}: {err}'
+                        )
+                    group['info'] = unmanaged_volume_info()
+                else:
+                    group['info'] = json.loads(out)
+                group['info']['path'] = get_subvolumegroup_path(
+                    vol_name, group['name'])
         return subvolume_groups
 
     @RESTController.Resource('GET')
@@ -849,10 +1102,15 @@ class CephFSSubvolumeGroups(RESTController):
         error_code, out, err = mgr.remote('volumes', '_cmd_fs_subvolumegroup_info', None, {
             'vol_name': vol_name, 'group_name': group_name})
         if error_code != 0:
-            raise DashboardException(
-                f'Failed to get info for subvolume group {group_name}: {err}'
-            )
-        return json.loads(out)
+            if not is_unmanaged_volume_entry(error_code, err):
+                raise DashboardException(
+                    f'Failed to get info for subvolume group {group_name}: {err}'
+                )
+            group = unmanaged_volume_info()
+        else:
+            group = json.loads(out)
+        group['path'] = get_subvolumegroup_path(vol_name, group_name)
+        return group
 
     def create(self, vol_name: str, group_name: str, **kwargs):
         error_code, _, err = mgr.remote('volumes', '_cmd_fs_subvolumegroup_create', None, {
@@ -899,7 +1157,7 @@ class CephFSSubvolumeSnapshots(RESTController):
             )
         snapshots = json.loads(out)
 
-        if info:
+        if str_to_bool(info):
             for snapshot in snapshots:
                 params['snap_name'] = snapshot['name']
                 error_code, out, err = mgr.remote('volumes', '_cmd_fs_subvolume_snapshot_info',
@@ -910,10 +1168,13 @@ class CephFSSubvolumeSnapshots(RESTController):
                 if error_code == -errno.EAGAIN:
                     pass
                 elif error_code != 0:
-                    raise DashboardException(
-                        f'Failed to get info for subvolume snapshot {snapshot["name"]}: {err}'
-                    )
-                if out:
+                    if is_unmanaged_volume_entry(error_code, err):
+                        snapshot['info'] = unmanaged_volume_info()
+                    else:
+                        raise DashboardException(
+                            f'Failed to get info for subvolume snapshot {snapshot["name"]}: {err}'
+                        )
+                elif out:
                     snapshot['info'] = json.loads(out)
         return snapshots
 
@@ -925,6 +1186,8 @@ class CephFSSubvolumeSnapshots(RESTController):
         error_code, out, err = mgr.remote('volumes', '_cmd_fs_subvolume_snapshot_info', None,
                                           params)
         if error_code != 0:
+            if is_unmanaged_volume_entry(error_code, err):
+                return unmanaged_volume_info()
             raise DashboardException(
                 f'Failed to get info for subvolume snapshot {snap_name}: {err}'
             )
@@ -993,20 +1256,22 @@ class CephFSSnapshotSchedule(RESTController):
 
         snapshot_schedule_list = out.split('\n')
         output: List[Any] = []
+        seen_paths = set()
 
         for snap in snapshot_schedule_list:
             current_path = snap.strip().split(' ')[0]
+            if not current_path or current_path in seen_paths:
+                continue
+            seen_paths.add(current_path)
             error_code, status_out, err = mgr.remote('snap_schedule', 'snap_schedule_get',
                                                      current_path, fs, None, None, 'json')
             output = output + json.loads(status_out)
-
-        output_json = json.dumps(output)
 
         if error_code != 0:
             raise DashboardException(
                 f'Failed to get list of snapshot schedules for path {path}: {err}'
             )
-        return json.loads(output_json)
+        return output
 
     def create(self, fs: str, path: str, snap_schedule: str, start: str, retention_policy=None,
                subvol=None, group=None):
@@ -1151,3 +1416,294 @@ class CephFSSnapshotSchedule(RESTController):
             )
 
         return f'Snapshot schedule for path {path} activated successfully'
+
+
+@APIRouter('/cephfs/mirror', Scope.CEPHFS_MIRROR)
+@APIDoc("Cephfs Mirror Management API", "CephfsMirror")
+class CephFSMirror(RESTController):
+
+    @EndpointDoc("Get peers",
+                 parameters={
+                     'fs_name': (str, 'File system name'),
+                 },
+                 responses={200: LIST_PEERS_SCHEMA})
+    def list(self, fs_name: str):
+        error_code, out, err = mgr.remote('mirroring', 'snapshot_mirror_peer_list', fs_name)
+        if error_code != 0:
+            raise DashboardException(
+                msg=f'Failed to get Cephfs mirror peers: {err}',
+                code=error_code,
+                component='cephfs.mirror'
+            )
+        return json.loads(out)
+
+    @EndpointDoc("Enable mirroring for a filesystem",
+                 parameters={
+                     'fs_name': (str, 'File system name'),
+                 },
+                 responses={201: {}})
+    @RESTController.Collection('POST', path='/enable', status=201)
+    @CreatePermission
+    def enable(self, fs_name: str):
+        error_code, out, err = mgr.remote('mirroring', 'snapshot_mirror_enable', fs_name)
+        if error_code != 0:
+            raise DashboardException(
+                msg=f'Failed to enable Cephfs mirroring: {err}',
+                code=error_code,
+                component='cephfs.mirror'
+            )
+        return json.loads(out) if out else {}
+
+    @EndpointDoc("Disable mirroring for a filesystem",
+                 parameters={
+                     'fs_name': (str, 'File system name'),
+                 },
+                 responses={200: {}})
+    @RESTController.Collection('POST', path='/disable', status=200)
+    @DeletePermission
+    def disable(self, fs_name: str):
+        error_code, out, err = mgr.remote('mirroring', 'snapshot_mirror_disable', fs_name)
+        if error_code != 0:
+            raise DashboardException(
+                msg=f'Failed to disable Cephfs mirroring: {err}',
+                code=error_code,
+                component='cephfs.mirror'
+            )
+        return json.loads(out) if out else {}
+
+    @EndpointDoc("Create bootstrap token",
+                 parameters={
+                     'fs_name': (str, 'File system name'),
+                     'client_name': (str, 'Client entity\'s name'),
+                     'site_name': (str, 'Site name'),
+                 },
+                 responses={200: BOOTSTRAP_PEERS_SCHEMA})
+    @Endpoint('POST')
+    @CreatePermission
+    def token(self, fs_name: str, client_name: str, site_name: str):
+        ensure_mirroring_client_caps(client_name, fs_name)
+        error_code, out, err = mgr.remote(
+            'mirroring', 'snapshot_mirror_peer_bootstrap_create', fs_name, client_name, site_name)
+        if error_code != 0:
+            raise DashboardException(
+                msg=f'Failed to create bootstrap token: {err}',
+                code=error_code,
+                component='cephfs.mirror'
+            )
+        return json.loads(out)
+
+    @EndpointDoc("Create bootstrap peer",
+                 parameters={
+                     'fs_name': (str, 'File system name'),
+                     'token': (str, 'Bootstrap token'),
+                 },
+                 responses={200: {}})
+    @CreatePermission
+    def create(self, fs_name: str, token: str):
+        import urllib.parse
+        decoded_token = urllib.parse.unquote(token)
+        error_code, out, err = mgr.remote(
+            'mirroring', 'snapshot_mirror_peer_bootstrap_import', fs_name, decoded_token)
+        if error_code != 0:
+            raise DashboardException(
+                msg=f'Failed to import the token to create bootstrap peer: {err}',
+                code=error_code,
+                component='cephfs.mirror'
+            )
+        return json.loads(out)
+
+    @EndpointDoc("Delete peer",
+                 parameters={
+                     'fs_name': (str, 'File system name'),
+                     'peer_uuid': (str, 'Peer UUID'),
+                 })
+    @DeletePermission
+    def delete(self, fs_name: str, peer_uuid: str):
+        error_code, _, err = mgr.remote(
+            'mirroring', 'snapshot_mirror_peer_remove', fs_name, peer_uuid)
+        if error_code != 0:
+            raise DashboardException(
+                msg=f'Failed to delete peer: {err}',
+                code=error_code,
+                component='cephfs.mirror'
+            )
+
+    @EndpointDoc("Add a directory path for snapshot mirroring",
+                 parameters={
+                     'fs_name': (str, 'File system name'),
+                     'path': (str, 'Directory path to mirror'),
+                 })
+    @Endpoint('POST', path='/directory')
+    @CreatePermission
+    def add_directory(self, fs_name: str, path: str):
+        error_code, out, err = mgr.remote(
+            'mirroring', 'snapshot_mirror_add_dir', fs_name, path)
+        if error_code != 0:
+            raise DashboardException(
+                msg=f'Failed to add mirroring path {path}: {err}',
+                code=error_code,
+                component='cephfs.mirror'
+            )
+        return json.loads(out) if out else {}
+
+    @EndpointDoc("Remove a directory path from snapshot mirroring",
+                 parameters={
+                     'fs_name': (str, 'File system name'),
+                     'path': (str, 'Directory path to remove from mirroring'),
+                 })
+    @Endpoint('DELETE', path='/directory', query_params=['fs_name', 'path'])
+    @DeletePermission
+    def remove_directory(self, fs_name: str, path: str):
+        error_code, out, err = mgr.remote(
+            'mirroring', 'snapshot_mirror_remove_dir', fs_name, path)
+        if error_code != 0:
+            raise DashboardException(
+                msg=f'Failed to remove mirroring path {path}: {err}',
+                code=error_code,
+                component='cephfs.mirror'
+            )
+        return json.loads(out) if out else {}
+
+    @EndpointDoc("List snapshot mirrored directories",
+                 parameters={
+                     'fs_name': (str, 'File system name'),
+                 })
+    @Endpoint('GET', path='/directory')
+    @ReadPermission
+    def list_directories(self, fs_name: str):
+        error_code, out, err = mgr.remote(
+            'mirroring', 'snapshot_mirror_ls', fs_name)
+        if error_code != 0:
+            raise DashboardException(
+                msg=f'Failed to list mirroring directories: {err}',
+                code=error_code,
+                component='cephfs.mirror'
+            )
+        return json.loads(out) if out else []
+
+    @EndpointDoc("List checkpoints for a mirrored directory",
+                 parameters={
+                     'fs_name': (str, 'File system name'),
+                     'path': (str, 'Mirrored directory path'),
+                 },
+                 responses={200: CHECKPOINT_LIST_SCHEMA})
+    @Endpoint('GET', path='/{fs_name}/checkpoint', query_params=['path'])
+    @ReadPermission
+    def list_checkpoints(self, fs_name: str, path: str):
+        error_code, out, err = mgr.remote(
+            'mirroring', 'snapshot_mirror_checkpoint_ls', fs_name, path)
+        if error_code != 0:
+            raise DashboardException(
+                msg=f'Failed to list checkpoints for {path}: {err}',
+                code=error_code,
+                component='cephfs.mirror'
+            )
+        return json.loads(out) if out else {'dir_root': path, 'checkpoints': []}
+
+    @EndpointDoc("Add a checkpoint for a snapshot",
+                 parameters={
+                     'fs_name': (str, 'File system name'),
+                     'path': (str, 'Mirrored directory path'),
+                     'snap_name': (str, 'Snapshot name'),
+                 },
+                 responses={200: CHECKPOINT_MUTATION_SCHEMA})
+    @Endpoint('POST', path='/{fs_name}/checkpoint')
+    @CreatePermission
+    def add_checkpoint(self, fs_name: str, path: str, snap_name: str):
+        error_code, out, err = mgr.remote(
+            'mirroring', 'snapshot_mirror_checkpoint_add', fs_name, path, snap_name)
+        if error_code != 0:
+            raise DashboardException(
+                msg=f'Failed to add checkpoint for snapshot {snap_name}: {err}',
+                code=error_code,
+                component='cephfs.mirror'
+            )
+        return json.loads(out) if out else {}
+
+    @EndpointDoc("Create a checkpoint on the latest snapshot",
+                 parameters={
+                     'fs_name': (str, 'File system name'),
+                     'path': (str, 'Mirrored directory path'),
+                 },
+                 responses={200: CHECKPOINT_MUTATION_SCHEMA})
+    @Endpoint('POST', path='/{fs_name}/checkpoint/now')
+    @CreatePermission
+    def checkpoint_now(self, fs_name: str, path: str):
+        error_code, out, err = mgr.remote(
+            'mirroring', 'snapshot_mirror_checkpoint_now', fs_name, path)
+        if error_code != 0:
+            raise DashboardException(
+                msg=f'Failed to create checkpoint on latest snapshot for {path}: {err}',
+                code=error_code,
+                component='cephfs.mirror'
+            )
+        return json.loads(out) if out else {}
+
+    @EndpointDoc("Remove a checkpoint from a snapshot",
+                 parameters={
+                     'fs_name': (str, 'File system name'),
+                     'path': (str, 'Mirrored directory path'),
+                     'snap_name': (str, 'Snapshot name'),
+                 })
+    @Endpoint('DELETE', path='/{fs_name}/checkpoint', query_params=['path', 'snap_name'])
+    @DeletePermission
+    def remove_checkpoint(self, fs_name: str, path: str, snap_name: str):
+        error_code, out, err = mgr.remote(
+            'mirroring', 'snapshot_mirror_checkpoint_remove', fs_name, path, snap_name)
+        if error_code != 0:
+            raise DashboardException(
+                msg=f'Failed to remove checkpoint for snapshot {snap_name}: {err}',
+                code=error_code,
+                component='cephfs.mirror'
+            )
+        return json.loads(out) if out else {}
+
+    @EndpointDoc("Get mirror daemon and peers information",
+                 responses={200: DAEMON_STATUS_SCHEMA})
+    @Endpoint('GET', path='/daemon/status')
+    @ReadPermission
+    def daemon_status(self):
+        error_code, out, err = mgr.remote('mirroring', 'snapshot_mirror_daemon_status')
+        if error_code != 0:
+            raise DashboardException(
+                msg=f'Failed to get Cephfs mirror daemon status: {err}',
+                code=error_code,
+                component='cephfs.mirror'
+            )
+        return json.loads(out)
+
+    @EndpointDoc("Get snapshot mirror sync metrics",
+                 parameters={
+                     'fs_name': (str, 'File system name'),
+                     'path': (str, 'Mirrored directory path'),
+                     'peer_id': (str, 'Peer UUID'),
+                 },
+                 responses={200: MIRROR_STATUS_SCHEMA})
+    @Endpoint('GET', path='/{fs_name}/status')
+    @ReadPermission
+    def mirror_fs_status(self, fs_name: str, path: str = '', peer_id: str = ''):
+        error_code, out, err = mgr.remote(
+            'mirroring', 'snapshot_mirror_status', fs_name,
+            path or None, peer_id or None)
+        if error_code != 0:
+            raise DashboardException(
+                msg=f'Failed to get Cephfs mirror status: {err}',
+                code=error_code,
+                component='cephfs.mirror'
+            )
+        return json.loads(out)
+
+
+@UIRouter('/cephfs/mirror')
+class CephFSMirrorStatus(RESTController):
+    @ReadPermission
+    @EndpointDoc("Get Cephfs mirror status")
+    @Endpoint()
+    def status(self):
+        status: Dict[str, Any] = {'available': False, 'message': None}
+        try:
+            mgr.remote('mirroring', 'snapshot_mirror_daemon_status')
+            status['available'] = True
+        except (ImportError, RuntimeError):
+            status['message'] = 'Cephfs mirror module is not enabled'
+        return status

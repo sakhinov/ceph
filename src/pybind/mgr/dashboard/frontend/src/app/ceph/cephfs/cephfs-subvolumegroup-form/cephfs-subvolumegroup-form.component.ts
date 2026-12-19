@@ -1,6 +1,5 @@
-import { Component, OnInit } from '@angular/core';
+import { Component, Inject, OnInit, Optional } from '@angular/core';
 import { FormControl, Validators } from '@angular/forms';
-import { NgbActiveModal } from '@ng-bootstrap/ng-bootstrap';
 import { CephfsSubvolumeGroupService } from '~/app/shared/api/cephfs-subvolume-group.service';
 import { ActionLabelsI18n, URLVerbs } from '~/app/shared/constants/app.constants';
 import { CdFormGroup } from '~/app/shared/forms/cd-form-group';
@@ -18,14 +17,10 @@ import { OctalToHumanReadablePipe } from '~/app/shared/pipes/octal-to-human-read
 @Component({
   selector: 'cd-cephfs-subvolumegroup-form',
   templateUrl: './cephfs-subvolumegroup-form.component.html',
-  styleUrls: ['./cephfs-subvolumegroup-form.component.scss']
+  styleUrls: ['./cephfs-subvolumegroup-form.component.scss'],
+  standalone: false
 })
 export class CephfsSubvolumegroupFormComponent extends CdForm implements OnInit {
-  fsName: string;
-  subvolumegroupName: string;
-  pools: Pool[];
-  isEdit: boolean = false;
-
   subvolumegroupForm: CdFormGroup;
 
   action: string;
@@ -43,20 +38,25 @@ export class CephfsSubvolumegroupFormComponent extends CdForm implements OnInit 
   scopes: string[] = ['owner', 'group', 'others'];
 
   constructor(
-    public activeModal: NgbActiveModal,
     private actionLabels: ActionLabelsI18n,
     private taskWrapper: TaskWrapperService,
     private cephfsSubvolumeGroupService: CephfsSubvolumeGroupService,
     private formatter: FormatterService,
     private dimlessBinary: DimlessBinaryPipe,
-    private octalToHumanReadable: OctalToHumanReadablePipe
+    private octalToHumanReadable: OctalToHumanReadablePipe,
+
+    @Optional() @Inject('fsName') public fsName: string,
+    @Optional() @Inject('subvolumegroupName') public subvolumegroupName: string,
+    @Optional() @Inject('pools') public pools: Pool[],
+    @Optional() @Inject('isEdit') public isEdit = false,
+    @Optional() @Inject('isRecreate') public isRecreate = false
   ) {
     super();
     this.resource = $localize`subvolume group`;
   }
 
   ngOnInit(): void {
-    this.action = this.actionLabels.CREATE;
+    this.action = this.isRecreate ? this.actionLabels.RECREATE : this.actionLabels.CREATE;
     this.columns = [
       {
         prop: 'scope',
@@ -86,7 +86,22 @@ export class CephfsSubvolumegroupFormComponent extends CdForm implements OnInit 
     this.dataPools = this.pools.filter((pool) => pool.type === 'data');
     this.createForm();
 
-    this.isEdit ? this.populateForm() : this.loadingReady();
+    if (this.isEdit) {
+      this.populateForm();
+    } else {
+      if (this.isRecreate) {
+        this.prepareRecreateForm();
+      }
+      this.loadingReady();
+    }
+  }
+
+  private prepareRecreateForm() {
+    const nameControl = this.subvolumegroupForm.get('subvolumegroupName');
+    nameControl.setValue(this.subvolumegroupName);
+    nameControl.disable();
+    nameControl.clearAsyncValidators();
+    nameControl.updateValueAndValidity();
   }
 
   createForm() {
@@ -166,7 +181,7 @@ export class CephfsSubvolumegroupFormComponent extends CdForm implements OnInit 
             this.subvolumegroupForm.setErrors({ cdSubmitButton: true });
           },
           complete: () => {
-            this.activeModal.close();
+            this.closeModal();
           }
         });
     } else {
@@ -190,7 +205,7 @@ export class CephfsSubvolumegroupFormComponent extends CdForm implements OnInit 
             this.subvolumegroupForm.setErrors({ cdSubmitButton: true });
           },
           complete: () => {
-            this.activeModal.close();
+            this.closeModal();
           }
         });
     }

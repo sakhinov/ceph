@@ -11,14 +11,15 @@ describe('Images page', () => {
     cy.login();
     // Need pool for image testing
     pools.navigateTo('create');
-    pools.create(poolName, 8, 'rbd');
+    pools.create(poolName, 8, ['rbd']);
+    pools.navigateTo();
     pools.existTableCell(poolName);
   });
 
   after(() => {
     // Deletes images test pool
     pools.navigateTo();
-    pools.delete(poolName);
+    pools.delete(poolName, null, null, true, false, false, true);
     pools.navigateTo();
     pools.existTableCell(poolName, false);
   });
@@ -58,33 +59,19 @@ describe('Images page', () => {
     });
 
     it('should delete image', () => {
-      images.delete(newImageName);
+      images.delete(newImageName, null, null, true, false, false, true);
     });
   });
 
   describe('move to trash, restore and purge image tests', () => {
-    const imageName = 'e2e_trash#image';
-    const newImageName = 'e2e_newtrash#image';
+    it('should move an image to trash, restore it, and purge it', () => {
+      const imageName = `e2e_trash#image_${Cypress.currentRetry}`;
+      const newImageName = `e2e_newtrash#image_${Cypress.currentRetry}`;
 
-    before(() => {
-      cy.login();
-      // Need image for trash testing
+      // Each retry starts with its own image instead of depending on earlier tests.
       images.createImage(imageName, poolName, '1');
-      images.getFirstTableCell(imageName).should('exist');
-    });
-
-    it('should move the image to the trash', () => {
       images.moveToTrash(imageName);
-      images.getFirstTableCell(imageName).should('exist');
-    });
-
-    it('should restore image to images table', () => {
       images.restoreImage(imageName, newImageName);
-      images.getFirstTableCell(newImageName).should('exist');
-    });
-
-    it('should purge trash in images trash tab', () => {
-      images.getFirstTableCell(newImageName).should('exist');
       images.moveToTrash(newImageName);
       images.purgeTrash(newImageName, poolName);
     });

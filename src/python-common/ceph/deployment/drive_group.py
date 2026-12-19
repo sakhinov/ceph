@@ -2,7 +2,7 @@ import enum
 import yaml
 
 from ceph.deployment.inventory import Device
-from ceph.deployment.service_spec import (
+from ceph.deployment.service_spec import (  # noqa: F401 (type comments)
     CustomConfig,
     GeneralArgList,
     PlacementSpec,
@@ -11,7 +11,7 @@ from ceph.deployment.service_spec import (
 from ceph.deployment.hostspec import SpecValidationError
 
 try:
-    from typing import Optional, List, Dict, Any, Union
+    from typing import Optional, List, Dict, Any, Union  # noqa: F401
 except ImportError:
     pass
 
@@ -19,6 +19,14 @@ except ImportError:
 class OSDMethod(str, enum.Enum):
     raw = 'raw'
     lvm = 'lvm'
+
+    def to_json(self) -> str:
+        return self.value
+
+
+class OSDType(str, enum.Enum):
+    crimson = 'crimson'
+    classic = 'classic'
 
     def to_json(self) -> str:
         return self.value
@@ -117,7 +125,11 @@ class DeviceSelection(object):
         # type: () -> Dict[str, Any]
         ret: Dict[str, Any] = {}
         if self.paths:
-            ret['paths'] = [p.path for p in self.paths]
+            ret['paths'] = [
+                {'path': p.path, 'crush_device_class': p.crush_device_class}
+                if p.crush_device_class else p.path
+                for p in self.paths
+            ]
         if self.model:
             ret['model'] = self.model
         if self.vendor:
@@ -166,12 +178,14 @@ class DriveGroupSpec(ServiceSpec):
     """
 
     _supported_features = [
-        "encrypted", "block_wal_size", "osds_per_device",
+        "encrypted", "tpm2", "block_wal_size", "osds_per_device",
         "db_slots", "wal_slots", "block_db_size", "placement", "service_id", "service_type",
         "data_devices", "db_devices", "wal_devices", "journal_devices",
         "data_directories", "osds_per_device", "objectstore", "osd_id_claims",
         "journal_size", "unmanaged", "filter_logic", "preview_only", "extra_container_args",
-        "extra_entrypoint_args", "data_allocate_fraction", "method", "crush_device_class", "config",
+        "extra_entrypoint_args", "data_allocate_fraction", "method",
+        "termination_grace_period_seconds", "crush_device_class", "config",
+        "osd_type",
     ]
 
     def __init__(self,
@@ -185,6 +199,7 @@ class DriveGroupSpec(ServiceSpec):
                  osds_per_device=None,  # type: Optional[int]
                  objectstore='bluestore',  # type: str
                  encrypted=False,  # type: bool
+                 tpm2=False,  # type: bool
                  db_slots=None,  # type: Optional[int]
                  wal_slots=None,  # type: Optional[int]
                  osd_id_claims=None,  # type: Optional[Dict[str, List[str]]]
@@ -202,6 +217,8 @@ class DriveGroupSpec(ServiceSpec):
                  config=None,  # type: Optional[Dict[str, str]]
                  custom_configs=None,  # type: Optional[List[CustomConfig]]
                  crush_device_class=None,  # type: Optional[str]
+                 osd_type=None,  # type: Optional[OSDType]
+                 termination_grace_period_seconds: Optional[int] = 30,
                  ):
         assert service_type is None or service_type == 'osd'
         super(DriveGroupSpec, self).__init__('osd', service_id=service_id,
@@ -211,7 +228,9 @@ class DriveGroupSpec(ServiceSpec):
                                              preview_only=preview_only,
                                              extra_container_args=extra_container_args,
                                              extra_entrypoint_args=extra_entrypoint_args,
-                                             custom_configs=custom_configs)
+                                             custom_configs=custom_configs,
+                                             termination_grace_period_seconds=(
+                                                 termination_grace_period_seconds))
 
         #: A :class:`ceph.deployment.drive_group.DeviceSelection`
         self.data_devices = data_devices
@@ -242,11 +261,14 @@ class DriveGroupSpec(ServiceSpec):
         #: A list of strings, containing paths which should back OSDs
         self.data_directories = data_directories
 
-        #: ``filestore`` or ``bluestore``
+        #: ``filestore`` or ``bluestore`` or ``seastore``
         self.objectstore = objectstore
 
         #: ``true`` or ``false``
         self.encrypted = encrypted
+
+        #: ``true`` or ``false``
+        self.tpm2 = tpm2
 
         #: How many OSDs per DB device
         self.db_slots = db_slots
@@ -272,6 +294,9 @@ class DriveGroupSpec(ServiceSpec):
 
         #: Crush device class to assign to OSDs
         self.crush_device_class = crush_device_class
+
+        #: OSD type to install, defaults to classic OSDs if not specified
+        self.osd_type = osd_type if osd_type is not None else "classic"
 
     @classmethod
     def _from_json_impl(cls, json_drive_group):
@@ -344,10 +369,10 @@ class DriveGroupSpec(ServiceSpec):
                     self.service_id,
                     "`all` is only allowed for data_devices")
 
-        if self.objectstore not in ('bluestore'):
+        if self.objectstore not in ['bluestore', 'seastore']:
             raise DriveGroupValidationError(self.service_id,
                                             f"{self.objectstore} is not supported. Must be "
-                                            f"one of ('bluestore')")
+                                            f"one of bluestore, seastore")
 
         if self.block_wal_size is not None and type(self.block_wal_size) not in [int, str]:
             raise DriveGroupValidationError(
@@ -375,11 +400,22 @@ class DriveGroupSpec(ServiceSpec):
             raise DriveGroupValidationError(
                 self.service_id,
                 'method raw only supports bluestore')
-
+        if self.method == 'raw' and self.objectstore == 'seastore':
+            raise DriveGroupValidationError(
+                self.service_id,
+                'method raw only supports bluestore')
         if self.data_devices.paths is not None:
             for device in list(self.data_devices.paths):
                 if not device.path:
                     raise DriveGroupValidationError(self.service_id, 'Device path cannot be empty')  # noqa E501
+        if self.osd_type not in ['classic', 'crimson']:
+            raise DriveGroupValidationError(
+                self.service_id,
+                'osd_type must be one of classic, crimson')
+        if self.objectstore == 'seastore' and self.osd_type == 'classic':
+            raise DriveGroupValidationError(
+                self.service_id,
+                'objectstore seastore only supports osd type crimson')
 
 
 yaml.add_representer(DriveGroupSpec, DriveGroupSpec.yaml_representer)

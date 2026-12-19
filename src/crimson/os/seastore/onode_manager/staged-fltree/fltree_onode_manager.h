@@ -1,13 +1,77 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
-// vim: ts=8 sw=2 smarttab
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #pragma once
 
+#include <map>
+#include <memory>
+#include <utility>
+
+#include "crimson/os/seastore/collection_manager.h"
 #include "crimson/os/seastore/onode_manager.h"
 #include "crimson/os/seastore/onode_manager/staged-fltree/value.h"
 #include "crimson/os/seastore/onode_manager/staged-fltree/tree.h"
 
 namespace crimson::os::seastore::onode {
+
+struct FakeOnode final : Onode {
+  FakeOnode(const hobject_t &hobj, onode_layout_t layout)
+      : Onode(hobj), layout(layout) {}
+
+  onode_layout_t layout{};
+
+  laddr_hint_t init_hint(extent_len_t block_size, bool is_metadata) const final {
+    ceph_abort("impossible");
+    return LADDR_HINT_NULL;
+  }
+  laddr_hint_t generate_clone_hint(
+    local_object_id_t object_id,
+    extent_len_t block_size,
+    bool is_metadata) const final {
+    ceph_abort("impossible");
+    return LADDR_HINT_NULL;
+  }
+
+  laddr_hint_t generate_temp_hint(
+    local_object_id_t object_id,
+    extent_len_t block_size,
+    bool is_metadata) const final {
+    ceph_abort("impossible");
+    return LADDR_HINT_NULL;
+  }
+
+  bool is_alive() const final { return true; }
+  const onode_layout_t &get_layout() const final {
+    return layout;
+  }
+  void update_onode_size(Transaction &, uint32_t) final {
+    ceph_abort("impossible");
+  }
+  void update_omap_root(Transaction &, omap_root_t &root) final {
+    ceph_abort("impossible");
+  }
+  void update_xattr_root(Transaction &, omap_root_t &root) final {
+    ceph_abort("impossible");
+  }
+  void update_object_data(Transaction &, object_data_t &data) final {
+    ceph_abort("impossible");
+  }
+  void update_object_info(Transaction &, ceph::bufferlist &) final {
+    ceph_abort("impossible");
+  }
+  void update_snapset(Transaction &, ceph::bufferlist &) final {
+    ceph_abort("impossible");
+  }
+  void clear_object_info(Transaction &) final { ceph_abort("impossible"); }
+  void clear_snapset(Transaction &) final { ceph_abort("impossible"); }
+  void set_need_cow(Transaction &) final {}
+  void unset_need_cow(Transaction &) final {}
+  void swap_layout(Transaction &, Onode &o) final { ceph_abort("impossible"); }
+  boost::intrusive_ptr<Onode> offload_data_and_md(Transaction &t) final {
+    ceph_abort("impossible");
+    return nullptr;
+  }
+};
 
 struct FLTreeOnode final : Onode, Value {
   static constexpr tree_conf_t TREE_CONF = {
@@ -36,13 +100,8 @@ struct FLTreeOnode final : Onode, Value {
   FLTreeOnode& operator=(const FLTreeOnode&) = delete;
 
   template <typename... T>
-  FLTreeOnode(uint32_t ddr, uint32_t dmr, T&&... args)
-    : Onode(ddr, dmr),
-      Value(std::forward<T>(args)...) {}
-
-  template <typename... T>
-  FLTreeOnode(T&&... args)
-    : Onode(0, 0),
+  FLTreeOnode(const hobject_t &hobj, T&&... args)
+    : Onode(hobj),
       Value(std::forward<T>(args)...) {}
 
   struct Recorder : public ValueDeltaRecorder {
@@ -55,7 +114,9 @@ struct FLTreeOnode final : Onode, Value {
       UPDATE_SNAPSET,
       CLEAR_OBJECT_INFO,
       CLEAR_SNAPSET,
-      CREATE_DEFAULT
+      CREATE_DEFAULT,
+      SET_NEED_COW,
+      UNSET_NEED_COW
     };
     Recorder(bufferlist &bl) : ValueDeltaRecorder(bl) {}
 
@@ -66,7 +127,7 @@ struct FLTreeOnode final : Onode, Value {
     void apply_value_delta(
       ceph::bufferlist::const_iterator &bliter,
       NodeExtentMutable &value,
-      laddr_t value_addr) final;
+      laddr_offset_t value_addr_offset) final;
 
     void encode_update(NodeExtentMutable &payload_mut, delta_op_t op);
   };
@@ -90,6 +151,56 @@ struct FLTreeOnode final : Onode, Value {
     layout_func(p.first, p.second);
   }
 
+  void swap_layout(Transaction &t, Onode &onode) final {
+    _swap_layout(t, static_cast<FLTreeOnode&>(onode));
+  }
+
+  boost::intrusive_ptr<Onode> offload_data_and_md(Transaction & t) final {
+    assert(status != status_t::DELETED);
+    auto fake_onode = new FakeOnode(hobj, get_layout());
+    object_data_t data{L_ADDR_NULL, 0};
+    update_object_data(t, data);
+    omap_root_t root;
+    root.type = omap_type_t::OMAP;
+    update_omap_root(t, root);
+    root.type = omap_type_t::XATTR;
+    update_xattr_root(t, root);
+    root.type = omap_type_t::LOG;
+    return fake_onode;
+  }
+
+  void _swap_layout(Transaction &t, FLTreeOnode &other) {
+    assert(status != status_t::DELETED);
+    assert(other.status != status_t::DELETED);
+    auto [payload_mut, recorder] = prepare_mutate_payload<
+      onode_layout_t, Recorder>(t);
+    auto &mlayout = *reinterpret_cast<onode_layout_t*>(
+      payload_mut.get_write());
+    auto [o_payload_mut, o_recorder] = other.prepare_mutate_payload<
+      onode_layout_t, Recorder>(t);
+    auto &o_mlayout = *reinterpret_cast<onode_layout_t*>(
+      o_payload_mut.get_write());
+    std::swap(mlayout.object_data, o_mlayout.object_data);
+    std::swap(mlayout.omap_root, o_mlayout.omap_root);
+    std::swap(mlayout.xattr_root, o_mlayout.xattr_root);
+    if (recorder) {
+      recorder->encode_update(
+	payload_mut, Recorder::delta_op_t::UPDATE_OBJECT_DATA);
+      recorder->encode_update(
+	payload_mut, Recorder::delta_op_t::UPDATE_OMAP_ROOT);
+      recorder->encode_update(
+	payload_mut, Recorder::delta_op_t::UPDATE_XATTR_ROOT);
+    }
+    if (o_recorder) {
+      o_recorder->encode_update(
+	o_payload_mut, Recorder::delta_op_t::UPDATE_OBJECT_DATA);
+      o_recorder->encode_update(
+	o_payload_mut, Recorder::delta_op_t::UPDATE_OMAP_ROOT);
+      o_recorder->encode_update(
+	o_payload_mut, Recorder::delta_op_t::UPDATE_XATTR_ROOT);
+    }
+  }
+
   void create_default_layout(Transaction &t) {
     with_mutable_layout(
       t,
@@ -100,6 +211,34 @@ struct FLTreeOnode final : Onode, Value {
 	if (recorder) {
 	  recorder->encode_update(
 	    payload_mut, Recorder::delta_op_t::CREATE_DEFAULT);
+	}
+    });
+  }
+
+  void set_need_cow(Transaction &t) final {
+    with_mutable_layout(
+      t,
+      [](NodeExtentMutable &payload_mut, Recorder *recorder) {
+	auto &mlayout = *reinterpret_cast<onode_layout_t*>(
+          payload_mut.get_write());
+	mlayout.need_cow = true;
+	if (recorder) {
+	  recorder->encode_update(
+	    payload_mut, Recorder::delta_op_t::SET_NEED_COW);
+	}
+    });
+  }
+
+  void unset_need_cow(Transaction &t) final {
+    with_mutable_layout(
+      t,
+      [](NodeExtentMutable &payload_mut, Recorder *recorder) {
+	auto &mlayout = *reinterpret_cast<onode_layout_t*>(
+          payload_mut.get_write());
+	mlayout.need_cow = false;
+	if (recorder) {
+	  recorder->encode_update(
+	    payload_mut, Recorder::delta_op_t::UNSET_NEED_COW);
 	}
     });
   }
@@ -119,6 +258,8 @@ struct FLTreeOnode final : Onode, Value {
   }
 
   void update_omap_root(Transaction &t, omap_root_t &oroot) final {
+    assert(oroot.get_type() == omap_type_t::OMAP ||
+	  oroot.get_type() == omap_type_t::LOG);
     with_mutable_layout(
       t,
       [&oroot](NodeExtentMutable &payload_mut, Recorder *recorder) {
@@ -133,6 +274,7 @@ struct FLTreeOnode final : Onode, Value {
   }
 
   void update_xattr_root(Transaction &t, omap_root_t &xroot) final {
+    assert(xroot.get_type() == omap_type_t::XATTR);
     with_mutable_layout(
       t,
       [&xroot](NodeExtentMutable &payload_mut, Recorder *recorder) {
@@ -232,9 +374,25 @@ struct FLTreeOnode final : Onode, Value {
     status = status_t::DELETED;
   }
 
-  laddr_t get_hint() const final {
-    return Value::get_hint();
+  laddr_hint_t init_hint(
+    extent_len_t block_size,
+    bool is_metadata) const final {
+    return Value::init_hint(block_size, is_metadata);
   }
+  laddr_hint_t generate_clone_hint(
+    local_object_id_t object_id,
+    extent_len_t block_size,
+    bool is_metadata) const final {
+    return Value::generate_clone_hint(object_id, block_size, is_metadata);
+  }
+  laddr_hint_t generate_temp_hint(
+    local_object_id_t object_id,
+    extent_len_t block_size,
+    bool is_metadata) const final {
+    return Value::generate_temp_hint(
+      object_id, block_size, is_metadata);
+  }
+
   ~FLTreeOnode() final {}
 };
 
@@ -243,49 +401,85 @@ using OnodeTree = Btree<FLTreeOnode>;
 using crimson::common::get_conf;
 
 class FLTreeOnodeManager : public crimson::os::seastore::OnodeManager {
-  OnodeTree tree;
+  TransactionManager &tm;
+  CollectionManager &collection_manager;
 
   uint32_t default_data_reservation = 0;
-  uint32_t default_metadata_offset = 0;
-  uint32_t default_metadata_range = 0;
+
+  // One onode tree per collection, all on the one shared LBA.
+  //
+  // Each tree's root is durable via its collection's coll_info_t (meta is the one
+  // exception, see root_t::meta_onode_root).
+  // In-memory helper to represent the durable tree.
+  std::map<coll_t, std::unique_ptr<OnodeTree>> trees;
+
+  // Read-only onode ops (contains_onode/get_onode/list_onodes) can race
+  // ahead of their collection's create_collection transaction op. The tree
+  // lookups find nothing then: get_super() checks that the collection
+  // exists while it reads the root address from the collection node.
+  // Such a lookup leaves a tree object with no root in trees;
+  // create_tree() uses it, and remove_tree() erases it.
+  OnodeTree &tree_for(const coll_t &cid) {
+    auto it = trees.find(cid);
+    if (it == trees.end()) {
+      it = trees.emplace_hint(it, cid, std::make_unique<OnodeTree>(
+        NodeExtentManager::create_seastore(tm, cid, collection_manager)));
+    }
+    return *it->second;
+  }
+
 public:
-  FLTreeOnodeManager(TransactionManager &tm) :
-    tree(NodeExtentManager::create_seastore(tm)),
+  FLTreeOnodeManager(
+    TransactionManager &tm,
+    CollectionManager &collection_manager) :
+    tm(tm), collection_manager(collection_manager),
     default_data_reservation(
-      get_conf<uint64_t>("seastore_default_max_object_size")),
-    default_metadata_offset(default_data_reservation),
-    default_metadata_range(
-      get_conf<uint64_t>("seastore_default_object_metadata_reservation"))
+      get_conf<uint64_t>("seastore_default_max_object_size"))
   {}
 
   mkfs_ret mkfs(Transaction &t) {
-    return tree.mkfs(t);
+    // meta need no CollectionManager entry, create empty root on mkfs.
+    return tree_for(coll_t::meta()).mkfs(t);
+  }
+
+  create_tree_ret create_tree(Transaction &t, coll_t cid) final {
+    return tree_for(cid).mkfs(t);
+  }
+
+  void remove_tree(coll_t cid) final {
+    trees.erase(cid);
   }
 
   contains_onode_ret contains_onode(
     Transaction &trans,
+    const coll_t &cid,
     const ghobject_t &hoid) final;
 
   get_onode_ret get_onode(
     Transaction &trans,
+    const coll_t &cid,
     const ghobject_t &hoid) final;
 
   get_or_create_onode_ret get_or_create_onode(
     Transaction &trans,
+    const coll_t &cid,
     const ghobject_t &hoid) final;
 
   get_or_create_onodes_ret get_or_create_onodes(
     Transaction &trans,
+    const coll_t &cid,
     const std::vector<ghobject_t> &hoids) final;
 
   erase_onode_ret erase_onode(
     Transaction &trans,
+    const coll_t &cid,
     OnodeRef &onode) final;
 
   list_onodes_ret list_onodes(
     Transaction &trans,
-    const ghobject_t& start,
-    const ghobject_t& end,
+    const coll_t cid,
+    const ghobject_t start,
+    const ghobject_t end,
     uint64_t limit) final;
 
   ~FLTreeOnodeManager();

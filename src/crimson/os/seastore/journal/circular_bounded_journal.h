@@ -1,5 +1,5 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #pragma once
 
@@ -18,10 +18,14 @@
 #include "include/uuid.h"
 #include "crimson/os/seastore/random_block_manager.h"
 #include "crimson/os/seastore/random_block_manager/rbm_device.h"
+#include <algorithm>
+#include <limits>
 #include <list>
 #include "crimson/os/seastore/journal/record_submitter.h"
 #include "crimson/os/seastore/journal/circular_journal_space.h"
 #include "crimson/os/seastore/record_scanner.h"
+
+using namespace std::literals;
 
 namespace crimson::os::seastore::journal {
 
@@ -39,19 +43,13 @@ using RBMDevice = random_block_device::RBMDevice;
  *
  * - Commit time
  * After submit_record is done, written_to is increased(this in-memory value)
- * ---written_to represents where the new record will be appended. Note that
- * applied_to is not changed here.
+ * ---written_to represents where the new record will be appended.
  *
  * - Replay time
  * At replay time, CBJournal begins to replay records in CBjournal by reading
  * records from dirty_tail. Then, CBJournal examines whether the records is valid
  * one by one, at which point written_to is recovered
- * if the valid record is founded. Note that applied_to is stored
- * permanently when the apply work---applying the records in CBJournal to RBM---
- * is done by CBJournal (TODO).
- *
- * TODO: apply records from CircularBoundedJournal to RandomBlockManager
- *
+ * if the valid record is founded.
  */
 
 constexpr uint64_t DEFAULT_BLOCK_SIZE = 4096;
@@ -59,11 +57,16 @@ constexpr uint64_t DEFAULT_BLOCK_SIZE = 4096;
 class CircularBoundedJournal : public Journal, RecordScanner {
 public:
   CircularBoundedJournal(
+      store_index_t store_index,
       JournalTrimmer &trimmer, RBMDevice* device, const std::string &path);
   ~CircularBoundedJournal() {}
 
   JournalTrimmer &get_trimmer() final {
     return trimmer;
+  }
+
+  writer_stats_t get_writer_stats() const final {
+    return record_submitter.get_stats();
   }
 
   open_for_mkfs_ret open_for_mkfs() final;
@@ -72,13 +75,15 @@ public:
 
   close_ertr::future<> close() final;
 
-  journal_type_t get_type() final {
-    return journal_type_t::RANDOM_BLOCK;
+  backend_type_t get_type() final {
+    return backend_type_t::RANDOM_BLOCK;
   }
 
-  submit_record_ret submit_record(
+  submit_record_ertr::future<> submit_record(
     record_t &&record,
-    OrderingHandle &handle
+    OrderingHandle &handle,
+    transaction_type_t t_src,
+    on_submission_func_t &&on_submission
   ) final;
 
   seastar::future<> flush(
@@ -144,19 +149,9 @@ public:
     return cjs.get_records_start();
   }
 
-  seastar::future<> finish_commit(transaction_type_t type) final;
-
-  using cbj_delta_handler_t = std::function<
-  replay_ertr::future<bool>(
-    const record_locator_t&,
-    const delta_info_t&,
-    sea_time_point modify_time)>;
-
   Journal::replay_ret scan_valid_record_delta(
-    cbj_delta_handler_t &&delta_handler,
+    scan_delta_handler_t &&delta_handler,
     journal_seq_t tail);
-
-  submit_record_ret do_submit_record(record_t &&record, OrderingHandle &handle);
 
   void try_read_rolled_header(scan_valid_records_cursor &cursor) {
     paddr_t addr = convert_abs_addr_to_paddr(
@@ -171,7 +166,7 @@ public:
   };
 
   Journal::replay_ret replay_segment(
-    cbj_delta_handler_t &handler, scan_valid_records_cursor& cursor);
+    scan_delta_handler_t &handler, scan_valid_records_cursor& cursor);
 
   read_ret read(paddr_t start, size_t len) final;
 
@@ -180,6 +175,17 @@ public:
 
   int64_t get_segment_end_offset(paddr_t addr) final {
     return get_journal_end();
+  }
+
+  bool is_checksum_needed() final {
+    return cjs.is_checksum_needed();
+  }
+
+  extent_len_t get_max_write_length() const final {
+    // the journal can be larger than what extent_len_t can hold
+    return std::min<size_t>(
+      cjs.get_records_total_size(),
+      std::numeric_limits<extent_len_t>::max());
   }
 
   // Test interfaces
@@ -201,6 +207,7 @@ public:
   }
 
 private:
+  store_index_t store_index;
   JournalTrimmer &trimmer;
   std::string path;
   WritePipeline *write_pipeline = nullptr;
@@ -218,6 +225,20 @@ private:
   // the sequence to written records
   CircularJournalSpace cjs;
   RecordSubmitter record_submitter; 
+
+  struct {
+    uint64_t submit_record_count = 0;
+    uint64_t submit_record_size = 0;
+    std::chrono::duration<double> submit_record_latency_total = 0.0s;
+
+    uint64_t submit_record_roll_count = 0;
+    std::chrono::duration<double> submit_record_roll_latency_total = 0.0s;
+
+    uint64_t submit_record_wait_count = 0;
+    std::chrono::duration<double> submit_record_wait_latency_total = 0.0s;
+  } stats;
+  seastar::metrics::metric_group metrics;
+  void register_metrics();
 };
 
 }

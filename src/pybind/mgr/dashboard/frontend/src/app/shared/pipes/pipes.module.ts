@@ -22,12 +22,10 @@ import { IscsiBackstorePipe } from './iscsi-backstore.pipe';
 import { JoinPipe } from './join.pipe';
 import { LogPriorityPipe } from './log-priority.pipe';
 import { MapPipe } from './map.pipe';
-import { MdsSummaryPipe } from './mds-summary.pipe';
 import { MgrSummaryPipe } from './mgr-summary.pipe';
 import { MillisecondsPipe } from './milliseconds.pipe';
 import { NotAvailablePipe } from './not-available.pipe';
 import { OrdinalPipe } from './ordinal.pipe';
-import { OsdSummaryPipe } from './osd-summary.pipe';
 import { RbdConfigurationSourcePipe } from './rbd-configuration-source.pipe';
 import { RelativeDatePipe } from './relative-date.pipe';
 import { RoundPipe } from './round.pipe';
@@ -38,6 +36,15 @@ import { UpperFirstPipe } from './upper-first.pipe';
 import { OctalToHumanReadablePipe } from './octal-to-human-readable.pipe';
 import { PathPipe } from './path.pipe';
 import { PluralizePipe } from './pluralize.pipe';
+import { XmlPipe } from './xml.pipe';
+import { MbpersecondPipe } from './mbpersecond.pipe';
+import { PipeFunctionPipe } from './pipe-function.pipe';
+import { DimlessBinaryPerMinutePipe } from './dimless-binary-per-minute.pipe';
+import { RedirectLinkResolverPipe } from './redirect-link-resolver.pipe';
+import { CephVersionPipe } from './ceph-version.pipe';
+import { OverviewStatusPipe } from './overview-status.pipe';
+import { OverviewGridColumnNumbersPipe } from './overview-grid-column-numbers.pipe';
+import { ServiceCertificateStatusPipe } from './service-certificate-status.pipe';
 
 @NgModule({
   imports: [CommonModule],
@@ -74,11 +81,18 @@ import { PluralizePipe } from './pluralize.pipe';
     SearchHighlightPipe,
     HealthIconPipe,
     MgrSummaryPipe,
-    MdsSummaryPipe,
-    OsdSummaryPipe,
     OctalToHumanReadablePipe,
     PathPipe,
-    PluralizePipe
+    PluralizePipe,
+    XmlPipe,
+    MbpersecondPipe,
+    PipeFunctionPipe,
+    DimlessBinaryPerMinutePipe,
+    RedirectLinkResolverPipe,
+    CephVersionPipe,
+    OverviewStatusPipe,
+    OverviewGridColumnNumbersPipe,
+    ServiceCertificateStatusPipe
   ],
   exports: [
     ArrayPipe,
@@ -113,11 +127,18 @@ import { PluralizePipe } from './pluralize.pipe';
     SearchHighlightPipe,
     HealthIconPipe,
     MgrSummaryPipe,
-    MdsSummaryPipe,
-    OsdSummaryPipe,
     OctalToHumanReadablePipe,
     PathPipe,
-    PluralizePipe
+    PluralizePipe,
+    XmlPipe,
+    MbpersecondPipe,
+    PipeFunctionPipe,
+    DimlessBinaryPerMinutePipe,
+    RedirectLinkResolverPipe,
+    CephVersionPipe,
+    OverviewStatusPipe,
+    OverviewGridColumnNumbersPipe,
+    ServiceCertificateStatusPipe
   ],
   providers: [
     ArrayPipe,
@@ -147,9 +168,13 @@ import { PluralizePipe } from './pluralize.pipe';
     SanitizeHtmlPipe,
     HealthIconPipe,
     MgrSummaryPipe,
-    MdsSummaryPipe,
-    OsdSummaryPipe,
-    OctalToHumanReadablePipe
+    OctalToHumanReadablePipe,
+    MbpersecondPipe,
+    DimlessBinaryPerMinutePipe,
+    RedirectLinkResolverPipe,
+    CephVersionPipe,
+    OverviewStatusPipe,
+    OverviewGridColumnNumbersPipe
   ]
 })
 export class PipesModule {}

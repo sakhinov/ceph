@@ -2,8 +2,8 @@ tasks:
 - install:
     # extra packages added for the rgw-d4ntests task
     extra_system_packages:
-      deb: ['s3cmd', 'redis']
-      rpm: ['s3cmd', 'redis']
+      deb: ['s3cmd', 'valkey-server'] # valkey is named valkey-server on deb
+      rpm: ['s3cmd', 'valkey']
 - ceph:
 - redis:
     client.0:
@@ -13,8 +13,6 @@ tasks:
     client.0:
       - sudo chmod 0777 /var/lib/ceph
       - sudo chmod 0777 /var/lib/ceph/radosgw
-- d4ntests:
-    client.0:
 - workunit:
     clients:
       client.0:

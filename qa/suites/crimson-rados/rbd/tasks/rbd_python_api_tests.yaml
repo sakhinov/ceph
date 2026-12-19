@@ -9,8 +9,9 @@ overrides:
       - python3-pytest
 tasks:
 - workunit:
+    watchdog: true
     clients:
       client.0:
-        - rbd/test_librbd_python.sh -m 'not skip_if_crimson'
+        - rbd/test_librbd_python.sh
     env:
       RBD_FEATURES: "61"

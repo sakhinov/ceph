@@ -1,8 +1,9 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab ft=cpp
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
 #pragma once
 
+#include <cstdint>
 #include <map>
 #include <array>
 #include <string>
@@ -30,6 +31,9 @@ static std::string lc_oid_prefix = "lc";
 static std::string lc_index_lock_name = "lc_process";
 
 extern const char* LC_STATUS[];
+
+// Forward declaration
+struct LCBatchCounters;
 
 typedef enum {
   lc_uninitial = 0,
@@ -68,7 +72,7 @@ public:
     DECODE_FINISH(bl);
   }
   void dump(Formatter *f) const;
-  //  static void generate_test_instances(list<ACLOwner*>& o);
+  //  static list<ACLOwner> generate_test_instances();
   void set_days(const std::string& _days) { days = _days; }
   std::string get_days_str() const {
     return days;
@@ -173,6 +177,7 @@ enum class LCFlagType : uint16_t
 {
   none = 0,
   ArchiveZone,
+  Filter,
 };
 
 class LCFlag {
@@ -198,11 +203,11 @@ class LCFilter
     }
    }
 
-  static constexpr std::array<LCFlag, 2> filter_flags =
-  {
-    LCFlag(LCFlagType::none, "none"),
-    LCFlag(LCFlagType::ArchiveZone, "ArchiveZone"),
-  };
+   static constexpr std::array<LCFlag, 3> filter_flags = {
+     LCFlag(LCFlagType::none, "none"),
+     LCFlag(LCFlagType::ArchiveZone, "ArchiveZone"),
+     LCFlag(LCFlagType::Filter, "Filter"),
+   };
 
 protected:
   std::string prefix;
@@ -214,7 +219,10 @@ protected:
 public:
 
   LCFilter() : flags(make_flag(LCFlagType::none))
-    {}
+  {}
+
+  ~LCFilter()
+  {}
 
   const std::string& get_prefix() const {
     return prefix;
@@ -226,6 +234,10 @@ public:
 
   const uint32_t get_flags() const {
     return flags;
+  }
+
+  void set_flag(LCFlagType flag) {
+    flags |= make_flag(flag);
   }
 
   bool empty() const {
@@ -295,7 +307,7 @@ public:
     ENCODE_FINISH(bl);
   }
   void decode(bufferlist::const_iterator& bl) {
-    DECODE_START(3, bl);
+    DECODE_START(4, bl);
     decode(prefix, bl);
     if (struct_v >= 2) {
       decode(obj_tags, bl);
@@ -467,9 +479,9 @@ WRITE_CLASS_ENCODER(LCRule)
 struct transition_action
 {
   int days;
-  boost::optional<ceph::real_time> date;
+  std::optional<ceph::real_time> date;
   std::string storage_class;
-  transition_action() : days(0) {}
+  transition_action() : days(-1) {}
   void dump(Formatter *f) const {
     if (!date) {
       f->dump_int("days", days);
@@ -492,7 +504,7 @@ struct lc_op
   int mp_expiration{0};
   boost::optional<uint64_t> size_gt;
   boost::optional<uint64_t> size_lt;
-  boost::optional<ceph::real_time> expiration_date;
+  std::optional<ceph::real_time> expiration_date;
   boost::optional<RGWObjTags> obj_tags;
   std::map<std::string, transition_action> transitions;
   std::map<std::string, transition_action> noncur_transitions;
@@ -542,7 +554,7 @@ public:
     DECODE_FINISH(bl);
   }
   void dump(Formatter *f) const;
-  static void generate_test_instances(std::list<RGWLifecycleConfiguration*>& o);
+  static std::list<RGWLifecycleConfiguration> generate_test_instances();
 
   void add_rule(const LCRule& rule);
 
@@ -562,18 +574,126 @@ public:
 };
 WRITE_CLASS_ENCODER(RGWLifecycleConfiguration)
 
+namespace ceph::async { class spawn_throttle; }
+
+/**
+ * Interface for a bucket listing backend.
+ */
+struct ILCBucketLister {
+  virtual ~ILCBucketLister() = default;
+
+  virtual std::string_view get_bucket_name () const noexcept = 0;
+
+  virtual bool bucket_versioned() const noexcept = 0;
+
+  virtual bool allow_unordered() const noexcept = 0;
+
+  virtual int list(rgw::sal::Bucket::ListParams& params,
+                   int max_entries,
+                   rgw::sal::Bucket::ListResults& results,
+                   optional_yield y) = 0;
+};
+
+/**
+ * @brief Presents a sanitized view of the bucket index for the LC to operate on.
+ *
+ * Lists objects in a bucket for the LC to process.
+ * Relies on a bucket lister backend as the source of objects data.
+ * Accumulates per-object data such as the number of current/non-current
+ * instances per-object (which a specific LC rule might act upon).
+ * It also detects and skips any objects (all versions) which are inconsistent
+ * with a valid object state to protect from a potential data loss such as:
+ * - multiple-non-current versions newer than the current;
+ * - no current version;
+ * - multiple current versions.
+ */
+class LCObjsLister {
+
+  using obj_iter_type = std::vector<rgw_bucket_dir_entry>::iterator;
+
+  ILCBucketLister* backend;
+  const DoutPrefixProvider *dpp;
+
+  rgw::sal::Bucket::ListParams list_params;
+  rgw::sal::Bucket::ListResults list_results;
+  std::string prefix;
+  obj_iter_type obj_iter;
+  rgw_bucket_dir_entry pre_obj;
+  uint64_t num_noncurrent{0};
+  int64_t delay_ms;
+  int64_t page_index{-1};
+  bool stopped_mid_obj{false};
+  std::string skipped_key_name;
+  uint64_t skipped_not_current{0}, skipped_multiple_currents{0};
+
+  const uint64_t list_count;
+
+ public:
+
+  LCObjsLister(ILCBucketLister *backend,
+               CephContext *cct,
+               const DoutPrefixProvider *_dpp = nullptr);
+
+  ~LCObjsLister();
+
+  void set_prefix(const std::string &p) {
+    prefix = p;
+    list_params.prefix = prefix;
+  }
+
+  int init(optional_yield y);
+
+  int fetch(optional_yield y);
+
+  void delay();
+
+  bool get_obj(rgw_bucket_dir_entry *obj) const;
+
+  rgw_bucket_dir_entry get_prev_obj() const noexcept { return pre_obj; }
+
+  bool next(optional_yield y);
+
+  boost::optional<std::string> next_key_name() const;
+
+  uint64_t get_num_noncurrent() const noexcept { return num_noncurrent; }
+
+  // the object whose remaining versions the last next() skipped; the
+  // versions of it that were already returned must not be processed either
+  const std::string& skipped_key() const noexcept { return skipped_key_name; }
+
+  // true if the listing stopped at a failed or empty page while the
+  // current object may have more versions on the next page
+  bool stopped_mid_object() const noexcept { return stopped_mid_obj; }
+
+  uint64_t get_entry_pos() const noexcept {
+    return (page_index * list_count) + (obj_iter - list_results.objs.begin());
+  }
+
+private:
+
+  // assuming obj_iter points to the first instance of an object 'foo' will do either of:
+  // - return the same iter if the first instance is current;
+  // - if the first one is non-current skips to the next object key which has its first instance as current
+  obj_iter_type skip_to_key_with_first_current(obj_iter_type from, optional_yield y);
+
+  // looks at the object key pointed to by the @from iterator and skips to the first instance of the next object
+  obj_iter_type skip_to_the_next_key(obj_iter_type from, optional_yield y);
+
+  void log_skipped(const rgw_obj_key& key, uint64_t& count, const char* reason);
+
+}; /* LCObjsLister */
+
 class RGWLC : public DoutPrefixProvider {
   CephContext *cct;
   rgw::sal::Driver* driver;
   std::unique_ptr<rgw::sal::Lifecycle> sal_lc;
+  std::unique_ptr<rgw::sal::Restore> sal_restore;
   int max_objs{0};
   std::string *obj_names{nullptr};
   std::atomic<bool> down_flag = { false };
   std::string cookie;
 
 public:
-
-  class WorkPool;
 
   class LCWorker : public Thread
   {
@@ -583,14 +703,13 @@ public:
     int ix;
     std::mutex lock;
     std::condition_variable cond;
-    WorkPool* workpool{nullptr};
     /* save the target bucket names created as part of object transition
      * to cloud. This list is maintained for the duration of each RGWLC::process()
      * post which it is discarded. */
     std::set<std::string> cloud_targets;
+    time_t lc_start_time;
 
-  public:
-
+   public:
     using lock_guard = std::lock_guard<std::mutex>;
     using unique_lock = std::unique_lock<std::mutex>;
 
@@ -611,7 +730,6 @@ public:
 
     friend class RGWRados;
     friend class RGWLC;
-    friend class WorkQ;
   }; /* LCWorker */
 
   friend class RGWRados;
@@ -628,40 +746,45 @@ public:
 	      const std::unique_ptr<rgw::sal::Bucket>& optional_bucket,
 	      bool once);
   int advance_head(const std::string& lc_shard,
-		   rgw::sal::Lifecycle::LCHead& head,
-		   rgw::sal::Lifecycle::LCEntry& entry,
+		   rgw::sal::LCHead& head,
+		   const rgw::sal::LCEntry& entry,
 		   time_t start_date);
   int check_if_shard_done(const std::string& lc_shard,
- 			 rgw::sal::Lifecycle::LCHead& head,
+ 			 rgw::sal::LCHead& head,
        int worker_ix);
   int update_head(const std::string& lc_shard,
-			 rgw::sal::Lifecycle::LCHead& head,
-			 rgw::sal::Lifecycle::LCEntry& entry,
+			 rgw::sal::LCHead& head,
+			 rgw::sal::LCEntry& entry,
 			 time_t start_date, int worker_ix);
   int process(int index, int max_lock_secs, LCWorker* worker, bool once);
   int process_bucket(int index, int max_lock_secs, LCWorker* worker,
 		     const std::string& bucket_entry_marker, bool once);
-  bool expired_session(time_t started);
+  bool expired_session(time_t started, time_t lc_start_time);
   time_t thread_stop_at();
   int list_lc_progress(std::string& marker, uint32_t max_entries,
-		       std::vector<std::unique_ptr<rgw::sal::Lifecycle::LCEntry>>&,
+		       std::vector<rgw::sal::LCEntry>&,
 		       int& index);
+  int bucket_lc_process(std::string& shard_id, LCWorker* worker, time_t stop_at,
+			bool once, boost::asio::yield_context yield);
   int bucket_lc_process(std::string& shard_id, LCWorker* worker, time_t stop_at,
 			bool once);
   int bucket_lc_post(int index, int max_lock_sec,
-		     rgw::sal::Lifecycle::LCEntry& entry, int& result, LCWorker* worker);
+		     rgw::sal::LCEntry& entry, int& result, LCWorker* worker);
   bool going_down();
   void start_processor();
   void stop_processor();
-  int set_bucket_config(rgw::sal::Bucket* bucket,
+  int set_bucket_config(const DoutPrefixProvider* dpp, optional_yield y,
+                        rgw::sal::Bucket* bucket,
                         const rgw::sal::Attrs& bucket_attrs,
                         RGWLifecycleConfiguration *config);
-  int remove_bucket_config(rgw::sal::Bucket* bucket,
-                           const rgw::sal::Attrs& bucket_attrs,
-			   bool merge_attrs = true);
+  // remove a bucket from the lc list, and optionally update the bucket
+  // instance metadata to remove RGW_ATTR_LC
+  int remove_bucket_config(const DoutPrefixProvider* dpp, optional_yield y,
+                           rgw::sal::Bucket* bucket, bool update_attrs);
 
   CephContext *get_cct() const override { return cct; }
   rgw::sal::Lifecycle* get_lc() const { return sal_lc.get(); }
+  rgw::sal::Restore* get_restore() const { return sal_restore.get(); }
   unsigned get_subsys() const;
   std::ostream& gen_prefix(std::ostream& out) const;
 
@@ -669,7 +792,10 @@ public:
 
   int handle_multipart_expiration(rgw::sal::Bucket* target,
 				  const std::multimap<std::string, lc_op>& prefix_map,
-				  LCWorker* worker, time_t stop_at, bool once);
+				  ceph::async::spawn_throttle& workpool,
+				  boost::asio::yield_context yield,
+				  LCWorker* worker, LCBatchCounters* batch_counters,
+				  time_t stop_at, bool once);
 };
 
 namespace rgw::lc {
@@ -678,6 +804,11 @@ int fix_lc_shard_entry(const DoutPrefixProvider *dpp,
                        rgw::sal::Driver* driver,
 		       rgw::sal::Lifecycle* sal_lc,
 		       rgw::sal::Bucket* bucket);
+
+// returns the marker to resume a listing after the given @entry
+// an empty instance resumes before all versions of the name,
+// so a null version is named "null" instead
+rgw_obj_key list_resume_marker(const rgw_bucket_dir_entry& entry, bool list_versions);
 
 std::string s3_expiration_header(
   DoutPrefixProvider* dpp,

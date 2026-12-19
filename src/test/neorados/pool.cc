@@ -1,5 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
 /*
  * Ceph - scalable distributed file system
  *
@@ -81,20 +82,17 @@ protected:
     co_return co_await lookup_pool(pname);
   }
 
-  auto delete_pool(std::string pname) {
-    return rados().delete_pool(pname, asio::use_awaitable);
-  }
-
-  auto delete_pool(std::int64_t pid) {
-    return rados().delete_pool(pid, asio::use_awaitable);
+  auto delete_pool(std::string pname)-> boost::asio::awaitable<void> {
+    co_await rados().delete_pool(pname, asio::use_awaitable);
+    created_pools.erase(pname);
   }
 
 public:
 
   /// \brief Create RADOS handle for the test
   boost::asio::awaitable<void> CoSetUp() override {
-    rados_ = co_await neorados::RADOS::Builder{}
-      .build(asio_context, boost::asio::use_awaitable);
+    auto b = create_test_builder();
+    rados_ = co_await b.build(asio_context, boost::asio::use_awaitable);
     dpp_ = std::make_unique<DoutPrefix>(rados().cct(), 0, "NeoRadosPoolTest");
     co_return;
   }
@@ -103,7 +101,8 @@ public:
 
   /// \brief Delete pool used for testing
   boost::asio::awaitable<void> CoTearDown() override {
-    for (const auto& name : created_pools) try {
+    auto pools_to_delete = created_pools;
+    for (const auto& name : pools_to_delete) try {
 	co_await delete_pool(name);
       } catch (const sys::system_error& e) {
 	if (e.code() != osdc_errc::pool_dne) {
@@ -136,8 +135,8 @@ CORO_TEST_F(NeoRadosPools, PoolLookup, NeoRadosPool) {
 }
 
 CORO_TEST_F(NeoRadosPools, PoolLookupOtherInstance, NeoRadosPool) {
-  auto rados2 = co_await neorados::RADOS::Builder{}
-    .build(asio_context, asio::use_awaitable);
+  auto b = create_test_builder();
+  auto rados2 = co_await b.build(asio_context, asio::use_awaitable);
   const auto pname = get_temp_pool_name();
   const auto refpid = co_await create_pool(pname);
   auto respid = co_await rados2.lookup_pool(pname, asio::use_awaitable);
@@ -151,7 +150,6 @@ CORO_TEST_F(NeoRadosPools, PoolDelete, NeoRadosPool) {
   co_await delete_pool(pname);
   co_await expect_error_code(lookup_pool(pname),
 			     sys::errc::no_such_file_or_directory);
-  co_await create_pool(pname);
   co_return;
 }
 

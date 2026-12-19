@@ -13,9 +13,10 @@ overrides:
       - \(POOL_FULL\)
 tasks:
 - workunit:
+    watchdog: true
     clients:
       client.0:
-        - rbd/crimson/test_crimson_librbd.sh
+        - rbd/test_librbd.sh
     env:
       RBD_FEATURES: "61"
 

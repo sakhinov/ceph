@@ -1,5 +1,5 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #pragma once
 
@@ -12,6 +12,8 @@
 
 #include "crimson/common/layout.h"
 
+#include "crimson/os/seastore/block_io_driver.h"
+#include "crimson/os/seastore/seastore_dma_alloc.h"
 #include "crimson/os/seastore/segment_manager.h"
 
 namespace crimson::os::seastore::segment_manager::block {
@@ -41,8 +43,7 @@ public:
   }
 
   SegmentStateTracker(size_t segments, size_t block_size)
-    : bptr(ceph::buffer::create_page_aligned(
-	     get_raw_size(segments, block_size))),
+    : bptr(alloc_dma_or_page_aligned(get_raw_size(segments, block_size))),
       layout(bptr.length())
   {
     ::memset(
@@ -74,12 +75,12 @@ public:
 
   write_ertr::future<> write_out(
     device_id_t device_id,
-    seastar::file &device,
+    BlockIODriver &driver,
     uint64_t offset);
 
   read_ertr::future<> read_in(
     device_id_t device_id,
-    seastar::file &device,
+    BlockIODriver &driver,
     uint64_t offset);
 };
 
@@ -92,12 +93,12 @@ class BlockSegment final : public Segment {
 public:
   BlockSegment(BlockSegmentManager &manager, segment_id_t id);
 
-  segment_id_t get_segment_id() const final { return id; }
-  segment_off_t get_write_capacity() const final;
-  segment_off_t get_write_ptr() const final { return write_pointer; }
-  close_ertr::future<> close() final;
-  write_ertr::future<> write(segment_off_t offset, ceph::bufferlist bl) final;
-  write_ertr::future<> advance_wp(segment_off_t offset) final;
+  segment_id_t get_segment_id() const override { return id; }
+  segment_off_t get_write_capacity() const override;
+  segment_off_t get_write_ptr() const override { return write_pointer; }
+  close_ertr::future<> close() override;
+  write_ertr::future<> write(segment_off_t offset, ceph::bufferlist bl) override;
+  write_ertr::future<> advance_wp(segment_off_t offset) override;
 
   ~BlockSegment() {}
 };
@@ -112,47 +113,51 @@ public:
 class BlockSegmentManager final : public SegmentManager {
 // interfaces used by Device
 public:
-  seastar::future<> start() {
-    return shard_devices.start(device_path, superblock.config.spec.dtype);
-  }
+  seastar::future<> start(uint32_t shard_nums) override;
 
-  seastar::future<> stop() {
-    return shard_devices.stop();
-  }
+  seastar::future<> stop() override;
 
-  Device& get_sharded_device() final {
-    return shard_devices.local();
-  }
-  mount_ret mount() final;
+  Device& get_sharded_device(store_index_t store_index = 0) override;
 
-  mkfs_ret mkfs(device_config_t) final;
+  mount_ret mount() override;
+
+  mkfs_ret mkfs(device_config_t) override;
 // interfaces used by each shard device
 public:
   close_ertr::future<> close();
 
   BlockSegmentManager(
     const std::string &path,
-    device_type_t dtype)
-  : device_path(path) {
-    ceph_assert(get_device_type() == device_type_t::NONE);
+    device_type_t dtype,
+    device_id_t id,
+    store_index_t store_index = 0)
+  : SegmentManager(path, dtype, id),
+    store_index(store_index) {
     superblock.config.spec.dtype = dtype;
   }
 
   ~BlockSegmentManager();
 
-  open_ertr::future<SegmentRef> open(segment_id_t id) final;
+  ceph::unique_leakable_ptr<ceph::buffer::raw> alloc_io_buffer(
+    size_t len) final {
+    return driver ? driver->alloc_io_buffer(len) : ceph::buffer::create_page_aligned(len);
+  }
 
-  release_ertr::future<> release(segment_id_t id) final;
+  open_ertr::future<SegmentRef> open(segment_id_t id) override;
+
+  release_ertr::future<> release(segment_id_t id) override;
 
   read_ertr::future<> read(
     paddr_t addr,
     size_t len,
-    ceph::bufferptr &out) final;
+    ceph::bufferptr &out) override;
 
-  device_type_t get_device_type() const final {
-    return superblock.config.spec.dtype;
-  }
-  size_t get_available_size() const final {
+  read_ertr::future<> readv(
+    paddr_t addr, std::vector<bufferptr> vecs) override;
+
+  read_ertr::future<uint32_t> get_shard_nums() override;
+
+  size_t get_available_size() const override {
     return shard_info.size;
   }
   extent_len_t get_block_size() const {
@@ -162,12 +167,11 @@ public:
     return superblock.segment_size;
   }
 
-  device_id_t get_device_id() const final {
-    assert(device_id <= DEVICE_ID_MAX_VALID);
-    return device_id;
+  device_set_t& get_cache_devices() override {
+    return superblock.config.cache_devices;
   }
-  secondary_device_set_t& get_secondary_devices() final {
-    return superblock.config.secondary_devices;
+  device_set_t& get_data_devices() override {
+    return superblock.config.data_devices;
   }
   // public so tests can bypass segment interface when simpler
   Segment::write_ertr::future<> segment_write(
@@ -175,7 +179,7 @@ public:
     ceph::bufferlist bl,
     bool ignore_check=false);
 
-  magic_t get_magic() const final {
+  magic_t get_magic() const override {
     return superblock.config.spec.magic;
   }
 
@@ -213,22 +217,13 @@ private:
     }
   } stats;
 
-  void register_metrics();
+  void register_metrics(store_index_t store_index);
   seastar::metrics::metric_group metrics;
 
-  std::string device_path;
   std::unique_ptr<SegmentStateTracker> tracker;
-  block_shard_info_t shard_info;
-  block_sm_superblock_t superblock;
-  seastar::file device;
-
-  void set_device_id(device_id_t id) {
-    assert(id <= DEVICE_ID_MAX_VALID);
-    assert(device_id == DEVICE_ID_NULL ||
-           device_id == id);
-    device_id = id;
-  }
-  device_id_t device_id = DEVICE_ID_NULL;
+  device_shard_info_t shard_info;
+  device_superblock_t superblock;
+  BlockIODriverRef driver;
 
   size_t get_offset(paddr_t addr) {
     auto& seg_addr = addr.as_seg_paddr();
@@ -249,6 +244,10 @@ private:
       segment_id_t id, segment_off_t write_pointer);
 
 private:
+  // create the I/O driver for this shard and open the underlying device,
+  // returning its detected {size, block_size}. Stores the driver in `driver`.
+  access_ertr::future<seastar::stat_data> open_driver();
+
   // shard 0 mkfs
   mkfs_ret primary_mkfs(device_config_t);
   // all shards mkfs
@@ -256,7 +255,11 @@ private:
   // all shards mount
   mount_ret shard_mount();
 
-  seastar::sharded<BlockSegmentManager> shard_devices;
+  uint32_t device_shard_nums = 0;
+  store_index_t store_index = 0;
+  bool shard_status = true;
+
+  seastar::sharded<MultiShardDevices<BlockSegmentManager>> shard_devices;
 };
 
 }

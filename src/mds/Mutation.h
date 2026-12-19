@@ -1,5 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*- 
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*- 
+// vim: ts=8 sw=2 sts=2 expandtab
+
 /*
  * Ceph - scalable distributed file system
  *
@@ -15,32 +16,50 @@
 #ifndef CEPH_MDS_MUTATION_H
 #define CEPH_MDS_MUTATION_H
 
+#include <list>
+#include <map>
 #include <optional>
+#include <ostream>
+#include <set>
+#include <unordered_map>
+#include <vector>
+#include <memory>
 
+#include "common/ref.h" // for cref_t
+#include "include/cephfs/types.h" // for mds_rank_t
+#include "include/Context.h"
 #include "include/interval_set.h"
 #include "include/elist.h"
-#include "include/filepath.h"
+#include "common/filepath.h"
 
-#include "MDSCacheObject.h"
-#include "MDSContext.h"
-
-#include "SimpleLock.h"
 #include "Capability.h"
-#include "BatchOp.h"
+#include "LogSegmentRef.h"
+#include "mdstypes.h" // for dirfrag_t
+#include "metareqid_t.h"
 
+#include "common/StackStringStream.h"
 #include "common/TrackedOp.h"
-#include "messages/MClientRequest.h"
+
 #include "messages/MMDSPeerRequest.h"
-#include "messages/MClientReply.h"
 
 class LogSegment;
+class BatchOp;
 class CInode;
 class CDir;
 class CDentry;
+class MDSCacheObject;
+class MDSContext;
 class Session;
 class ScatterLock;
+class SimpleLock;
 struct sr_t;
 struct MDLockCache;
+class Message;
+class MClientRequest;
+class MMDSPeerRequest;
+class QuarantineTracker;
+
+using QtineMgrRef = std::shared_ptr<QuarantineTracker>;
 
 struct MutationImpl : public TrackedOp {
 public:
@@ -78,15 +97,7 @@ public:
       return lock < r.lock;
     }
 
-    void print(std::ostream& out) const {
-      CachedStackStringStream css;
-      *css << "0x" << std::hex << flags;
-      out << "LockOp(l=" << *lock << ",f=" << css->strv();
-      if (wrlock_target != MDS_RANK_NONE) {
-        out << ",wt=" << wrlock_target;
-      }
-      out << ")";
-    }
+    void print(std::ostream& out) const;
 
     SimpleLock* lock;
     mutable unsigned flags;
@@ -120,9 +131,9 @@ public:
   protected:
     void add_lock(LockOp op, int idx) {
       if (idx >= 0) {
-	emplace(cbegin() + idx, std::move(op));
+        emplace(cbegin() + idx, op);
       } else {
-	emplace_back(std::move(op));
+        emplace_back(op);
       }
     }
   };
@@ -244,12 +255,12 @@ public:
   metareqid_t reqid;
   std::optional<int> result;
   __u32 attempt = 0;      // which attempt for this request
-  LogSegment *ls = nullptr;  // the log segment i'm committing to
+  LogSegmentRef ls = nullptr;  // the log segment i'm committing to
 
   // flag mutation as peer
   mds_rank_t peer_to_mds = MDS_RANK_NONE;  // this is a peer request if >= 0.
 
-  ceph::unordered_map<MDSCacheObject*, ObjectState> object_states;
+  std::unordered_map<MDSCacheObject*, ObjectState> object_states;
   int num_pins = 0;
   int num_auth_pins = 0;
   int num_remote_auth_pins = 0;
@@ -347,7 +358,7 @@ struct MDRequestImpl : public MutationImpl {
     Context *peer_commit = nullptr;
     ceph::buffer::list rollback_bl;
 
-    MDSContext::vec waiting_for_finish;
+    std::vector<MDSContext*> waiting_for_finish;
 
     std::map<inodeno_t, metareqid_t> quiesce_ops;
 
@@ -363,7 +374,8 @@ struct MDRequestImpl : public MutationImpl {
   // ---------------------------------------------------
   struct Params {
     // keep these default values synced to MutationImpl's
-    Params() {}
+    Params();
+    ~Params() noexcept;
     const utime_t& get_recv_stamp() const {
       return initiated;
     }
@@ -389,15 +401,12 @@ struct MDRequestImpl : public MutationImpl {
     int internal_op = -1;
     bool continuous = false;
   };
-  MDRequestImpl(const Params* params, OpTracker *tracker) :
-    MutationImpl(tracker, params->initiated,
-		 params->reqid, params->attempt, params->peer_to),
-    item_session_request(this), client_request(params->client_req),
-    internal_op(params->internal_op) {}
+  MDRequestImpl(const Params* params, OpTracker *tracker);
   ~MDRequestImpl() override;
   
   More* more();
   More const* more() const;
+  bool is_live() const { return !(killed || dead); }
   bool has_more() const;
   bool has_witnesses();
   bool peer_did_prepare();
@@ -486,6 +495,17 @@ struct MDRequestImpl : public MutationImpl {
 
   // indicator for vxattr osdmap update
   bool waited_for_osdmap = false;
+
+  // quarantine fields
+  unsigned qtine_op = QUARANTINE_NONE;
+  // qtine_mgr is a temporary pointer holder until the pointer is registered
+  // with the MDSRank. This typically happens when the cli command handler
+  // creates an MDR and forwards the request to traverse the path on the auth
+  // mds to find the inode number of the subvol. During request handling, the
+  // first thing that the handler does is register the qtine_mgr with the
+  // MDSRank against the subvol root inode number.
+  QtineMgrRef qtine_mgr;
+  inodeno_t qtine_root_ino = 0;
 
 protected:
   void _dump(ceph::Formatter *f) const override {

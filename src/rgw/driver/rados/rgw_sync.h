@@ -1,5 +1,5 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab ft=cpp
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
 #pragma once
 
@@ -40,11 +40,11 @@ struct rgw_mdlog_entry {
 
   void decode_json(JSONObj *obj);
 
-  bool convert_from(cls_log_entry& le) {
+  bool convert_from(cls::log::entry& le) {
     id = le.id;
     section = le.section;
     name = le.name;
-    timestamp = le.timestamp.to_real_time();
+    timestamp = le.timestamp;
     try {
       auto iter = le.data.cbegin();
       decode(log_data, iter);
@@ -193,6 +193,12 @@ struct RGWMetaSyncEnv {
   std::string status_oid();
 };
 
+// read mdlog.sync-status from the local zone. unlike RGWMetaSyncStatusManager::read_sync_status(),
+// this does not skip the read when the zone is already treated as meta master.
+int rgw_read_local_meta_sync_status(const DoutPrefixProvider *dpp,
+                                    rgw::sal::RadosStore* store,
+                                    rgw_meta_sync_status *sync_status);
+
 class RGWRemoteMetaLog : public RGWCoroutinesManager {
   const DoutPrefixProvider *dpp;
   rgw::sal::RadosStore* store;
@@ -236,7 +242,7 @@ public:
   int read_master_log_shards_next(const DoutPrefixProvider *dpp, const std::string& period, std::map<int, std::string> shard_markers, std::map<int, rgw_mdlog_shard_data> *result);
   int read_sync_status(const DoutPrefixProvider *dpp, rgw_meta_sync_status *sync_status);
   int init_sync_status(const DoutPrefixProvider *dpp);
-  int run_sync(const DoutPrefixProvider *dpp, optional_yield y);
+  int run_sync(const DoutPrefixProvider *dpp, optional_yield y, rgw::sal::ConfigStore* cfgstore);
 
   void wakeup(int shard_id);
 
@@ -294,7 +300,7 @@ public:
     return master_log.read_master_log_shards_next(dpp, period, shard_markers, result);
   }
 
-  int run(const DoutPrefixProvider *dpp, optional_yield y) { return master_log.run_sync(dpp, y); }
+  int run(const DoutPrefixProvider *dpp, optional_yield y, rgw::sal::ConfigStore* cfgstore) { return master_log.run_sync(dpp, y, cfgstore); }
 
 
   // implements DoutPrefixProvider
@@ -371,7 +377,7 @@ public:
     }
   }
 
-  bool start(const T& pos, int index_pos, const real_time& timestamp) {
+  bool start(const T& pos, uint64_t index_pos, const real_time& timestamp) {
     if (pending.find(pos) != pending.end()) {
       return false;
     }
@@ -379,7 +385,7 @@ public:
     return true;
   }
 
-  void try_update_high_marker(const T& pos, int index_pos, const real_time& timestamp) {
+  void try_update_high_marker(const T& pos, uint64_t index_pos, const real_time& timestamp) {
     finish_markers[pos] = marker_entry(index_pos, timestamp);
   }
 

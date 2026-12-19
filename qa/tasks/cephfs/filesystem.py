@@ -61,6 +61,14 @@ class ObjectNotFound(Exception):
     def __str__(self):
         return "Object not found: '{0}'".format(self._object_name)
 
+class FSDamaged(Exception):
+    def __init__(self, ident, ranks):
+        self.ident = ident
+        self.ranks = ranks
+
+    def __str__(self):
+        return f"File system {self.ident} has damaged ranks {self.ranks}"
+
 class FSMissing(Exception):
     def __init__(self, ident):
         self.ident = ident
@@ -184,7 +192,7 @@ class FSStatus(RunCephCmd):
 
     def get_mds_addr(self, name):
         """
-        Return the instance addr as a string, like "10.214.133.138:6807\/10825"
+        Return the instance addr as a string, like "10.214.133.138:6807/10825"
         """
         info = self.get_mds(name)
         if info:
@@ -640,12 +648,17 @@ class FilesystemBase(MDSClusterBase):
     def set_joinable(self, joinable=True):
         self.set_var("joinable", joinable)
 
-    def set_max_mds(self, max_mds):
-        self.set_var("max_mds", "%d" % max_mds)
+    def set_max_mds(self, max_mds, confirm=True):
+        if confirm:
+            self.set_var('max_mds', f'{max_mds}', '--yes-i-really-mean-it')
+        else:
+            self.set_var("max_mds", f"{max_mds}",)
 
     def set_session_timeout(self, timeout):
         self.set_var("session_timeout", "%d" % timeout)
 
+    def set_session_autoclose(self, autoclose_time):
+        self.set_var("session_autoclose", "%d" % autoclose_time)
     def set_allow_standby_replay(self, yes):
         self.set_var("allow_standby_replay", yes)
 
@@ -654,6 +667,9 @@ class FilesystemBase(MDSClusterBase):
 
     def set_bal_rank_mask(self, bal_rank_mask):
         self.set_var("bal_rank_mask", bal_rank_mask)
+
+    def set_balance_automate(self, yes):
+        self.set_var("balance_automate", yes)
 
     def set_refuse_client_session(self, yes):
         self.set_var("refuse_client_session", yes)
@@ -792,14 +808,26 @@ class FilesystemBase(MDSClusterBase):
             else:
                 raise
 
+        # Disable host anti-affinity for densely populated Teuthology environments by default.
+        try:
+            self.run_ceph_cmd('fs', 'set', self.name, 'standby_enable_host_anti_affinity', 'false')
+        except CommandFailedError as e:
+            if e.exitstatus == 22:
+                # Setting not available in older Ceph versions (upgrade tests)
+                pass
+            else:
+                raise
+
         if self.fs_config is not None:
             log.debug(f"fs_config: {self.fs_config}")
             max_mds = self.fs_config.get('max_mds', 1)
             if max_mds > 1:
                 self.set_max_mds(max_mds)
 
-            standby_replay = self.fs_config.get('standby_replay', False)
-            self.set_allow_standby_replay(standby_replay)
+            # A new fs has standby-replay disabled; only touch it when asked
+            # to, so a value passed via `fs new ... set` is not overridden.
+            if 'standby_replay' in self.fs_config:
+                self.set_allow_standby_replay(self.fs_config['standby_replay'])
 
             # If absent will use the default value (60 seconds)
             session_timeout = self.fs_config.get('session_timeout', 60)
@@ -1087,9 +1115,16 @@ class FilesystemBase(MDSClusterBase):
             mds.check_status()
 
         active_count = 0
-        mds_map = self.get_mds_map(status=status)
 
+        if status is None:
+            status = self.status()
+
+        mds_map = self.get_mds_map(status=status)
         log.debug("are_daemons_healthy: mds map: {0}".format(mds_map))
+
+        damaged = self.get_damaged(status=status)
+        if damaged:
+            raise FSDamaged(self.id, damaged)
 
         for mds_id, mds_status in mds_map['info'].items():
             if mds_status['state'] not in ["up:active", "up:standby", "up:standby-replay"]:
@@ -1194,7 +1229,7 @@ class FilesystemBase(MDSClusterBase):
         try:
             self.run_ceph_cmd(args=cmd)
         except CommandFailedError:
-            cmd += ' --yes--i-really-mean-it'
+            cmd += ' --yes-i-really-mean-it'
             self.run_ceph_cmd(args=cmd)
 
     def rank_is_running(self, rank=0, status=None):
@@ -1364,6 +1399,40 @@ class FilesystemBase(MDSClusterBase):
 
         kwargs.pop('status', None) # not useful
         return self.json_asok(list(args), 'mds', mds_id, **kwargs)
+
+    def quarantine_enable(self, path, mds_id=None):
+        """Enable quarantine on the given subvolume root path.
+
+        Returns the parsed JSON result dict with keys:
+            return_code (int), operation (str), status (str), error (str, on failure)
+
+        Raises RuntimeError if the command fails.
+        """
+        try:
+            result = self.mds_asok(["quarantine", "enable", path], mds_id=mds_id)
+        except json.JSONDecodeError as e:
+            raise RuntimeError(f"Quarantine enable failed (non-JSON response): {e}")
+        if (result is None or result.get("status") != "successful" or
+                result.get("return_code", 0) != 0):
+            raise RuntimeError(f"Quarantine enable failed: {result}")
+        return result
+
+    def quarantine_disable(self, path, mds_id=None):
+        """Disable quarantine on the given subvolume root path.
+
+        Returns the parsed JSON result dict with keys:
+            return_code (int), operation (str), status (str), error (str, on failure)
+
+        Raises RuntimeError if the command fails.
+        """
+        try:
+            result = self.mds_asok(["quarantine", "disable", path], mds_id=mds_id)
+        except json.JSONDecodeError as e:
+            raise RuntimeError(f"Quarantine disable failed (non-JSON response): {e}")
+        if (result is None or result.get("status") != "successful" or
+                result.get("return_code", 0) != 0):
+            raise RuntimeError(f"Quarantine disable failed: {result}")
+        return result
 
     def mds_tell(self, *args, mds_id=None, **kwargs):
         if mds_id is None:
@@ -1699,7 +1768,9 @@ class FilesystemBase(MDSClusterBase):
         # the objecter log level (unlikely to be interesting here)
         # and does not set the mds log level (very interesting here)
         if quiet:
-            base_args = [os.path.join(self._prefix, tool), '--debug-mds=1', '--debug-objecter=1']
+            # debug ms has to be turned off explicitly, the [client] section
+            # usually has it at 1 and the tool then logs every osd op.
+            base_args = [os.path.join(self._prefix, tool), '--debug-mds=1', '--debug-ms=0', '--debug-objecter=1']
         else:
             base_args = [os.path.join(self._prefix, tool), '--debug-mds=20', '--debug-ms=1', '--debug-objecter=1']
 

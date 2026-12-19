@@ -1,5 +1,5 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
-// vim: ts=8 sw=2 smarttab expandtab
+// vim: ts=8 sw=2 sts=2 expandtab expandtab
 
 #include "segment_allocator.h"
 
@@ -41,7 +41,7 @@ segment_nonce_t calc_new_nonce(
 {
   crc &= std::numeric_limits<uint32_t>::max() >> 1;
   crc |= static_cast<uint32_t>(type) << 31;
-  return ceph_crc32c(crc, data, length);
+  return (ceph_crc32c(crc, data, length) | SEGMENT_NONCE_MASK);
 }
 
 SegmentAllocator::open_ret
@@ -63,9 +63,9 @@ SegmentAllocator::do_open(bool is_mkfs)
   return sm_group.open(new_segment_id
   ).handle_error(
     open_ertr::pass_further{},
-    crimson::ct_error::assert_all{
+    crimson::ct_error::assert_all(
       "Invalid error in SegmentAllocator::do_open open"
-    }
+    )
   ).safe_then([this, is_mkfs, FNAME, new_segment_seq](auto sref) {
     // initialize new segment
     segment_id_t segment_id = sref->get_segment_id();
@@ -93,6 +93,7 @@ SegmentAllocator::do_open(bool is_mkfs)
       alloc_tail = JOURNAL_SEQ_NULL;
     }
     auto header = segment_header_t{
+      timepoint_to_mod(seastar::lowres_system_clock::now()),
       new_segment_seq,
       segment_id,
       dirty_tail,
@@ -106,7 +107,7 @@ SegmentAllocator::do_open(bool is_mkfs)
     auto header_length = get_block_size();
     bufferlist bl;
     encode(header, bl);
-    bufferptr bp(ceph::buffer::create_page_aligned(header_length));
+    bufferptr bp(sm_group.alloc_io_buffer(header_length));
     bp.zero();
     auto iter = bl.cbegin();
     iter.copy(bl.length(), bp.c_str());
@@ -124,9 +125,9 @@ SegmentAllocator::do_open(bool is_mkfs)
     return sref->write(0, std::move(bl)
     ).handle_error(
       open_ertr::pass_further{},
-      crimson::ct_error::assert_all{
+      crimson::ct_error::assert_all(
         "Invalid error in SegmentAllocator::do_open write"
-      }
+      )
     ).safe_then([this,
                  FNAME,
                  new_journal_seq,
@@ -168,27 +169,32 @@ SegmentAllocator::roll()
   });
 }
 
-SegmentAllocator::write_ret
+journal_seq_t
+SegmentAllocator::get_written_to() const
+{
+  return journal_seq_t{
+    segment_provider.get_seg_info(
+      current_segment->get_segment_id()).seq,
+    paddr_t::make_seg_paddr(
+      current_segment->get_segment_id(),
+      written_to)
+  };
+}
+
+SegmentAllocator::write_ertr::future<>
 SegmentAllocator::write(ceph::bufferlist&& to_write)
 {
   LOG_PREFIX(SegmentAllocator::write);
   assert(can_write());
   auto write_length = to_write.length();
   auto write_start_offset = written_to;
-  auto write_start_seq = journal_seq_t{
-    segment_provider.get_seg_info(current_segment->get_segment_id()).seq,
-    paddr_t::make_seg_paddr(
-      current_segment->get_segment_id(), write_start_offset)
-  };
-  TRACE("{} {}~{}", print_name, write_start_seq, write_length);
+  if (unlikely(LOCAL_LOGGER.is_enabled(seastar::log_level::trace))) {
+    TRACE("{} {}~0x{:x}", print_name, get_written_to(), write_length);
+  }
   assert(write_length > 0);
   assert((write_length % get_block_size()) == 0);
   assert(!needs_roll(write_length));
 
-  auto write_result = write_result_t{
-    write_start_seq,
-    write_length
-  };
   written_to += write_length;
   segment_provider.update_segment_avail_bytes(
     type,
@@ -199,12 +205,10 @@ SegmentAllocator::write(ceph::bufferlist&& to_write)
     write_start_offset, std::move(to_write)
   ).handle_error(
     write_ertr::pass_further{},
-    crimson::ct_error::assert_all{
+    crimson::ct_error::assert_all(
       "Invalid error in SegmentAllocator::write"
-    }
-  ).safe_then([write_result, cs=current_segment] {
-    return write_result;
-  });
+    )
+  ).finally([cs=current_segment] {});
 }
 
 SegmentAllocator::close_ertr::future<>
@@ -246,12 +250,12 @@ SegmentAllocator::close_segment()
     close_seg_info.num_extents};
   ceph::bufferlist bl;
   encode(tail, bl);
-  INFO("{} close segment {}, written_to={}",
+  INFO("{} close segment {}, written_to=0x{:x}",
        print_name,
        tail,
        written_to);
 
-  bufferptr bp(ceph::buffer::create_page_aligned(get_block_size()));
+  bufferptr bp(sm_group.alloc_io_buffer(get_block_size()));
   bp.zero();
   auto iter = bl.cbegin();
   iter.copy(bl.length(), bp.c_str());
@@ -274,9 +278,8 @@ SegmentAllocator::close_segment()
     segment_provider.close_segment(seg_to_close->get_segment_id());
   }).handle_error(
     close_segment_ertr::pass_further{},
-    crimson::ct_error::assert_all {
-    "Invalid error in SegmentAllocator::close_segment"
-  });
+    crimson::ct_error::assert_all(
+    "Invalid error in SegmentAllocator::close_segment"));
 
 }
 

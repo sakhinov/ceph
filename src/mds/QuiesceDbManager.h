@@ -16,8 +16,15 @@
 #include <functional>
 #include <mutex>
 #include <condition_variable>
+#include <deque>
 #include <set>
+#include <optional>
 #include <queue>
+#include <unordered_map>
+#include <unordered_set>
+
+#include "include/cephfs/types.h" // for fs_cluster_id_t
+#include "include/types.h" // for epoch_t
 
 struct QuiesceClusterMembership {
   static const QuiesceInterface::PeerId INVALID_MEMBER;
@@ -227,7 +234,7 @@ class QuiesceDbManager {
     // the database.
     struct Db {
       QuiesceTimePoint time_zero;
-      epoch_t epoch;
+      epoch_t epoch = 0;
       QuiesceSetVersion set_version = 0;
       using Sets = std::unordered_map<QuiesceSetId, QuiesceSet>;
       Sets sets;
@@ -281,7 +288,7 @@ class QuiesceDbManager {
     std::unordered_map<RequestContext*, int> done_requests;
 
     void* quiesce_db_thread_main();
-    bool db_thread_has_work() const;
+    virtual bool db_thread_has_work() const;
 
     using IsMemberBool = bool;
     using ShouldExitBool = bool;

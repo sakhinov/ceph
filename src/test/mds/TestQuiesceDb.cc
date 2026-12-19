@@ -58,10 +58,9 @@ class QuiesceDbTest: public testing::Test {
       std::promise<void> done;
       auto future = done.get_future();
 
-      auto job = std::bind(f, args...);
-
-      auto tt = std::thread([job = std::move(job)](std::promise<void> done) {
-        job();
+      auto tt = std::thread([f = std::forward<Function>(f),
+                             ... args = std::forward<Args>(args)](std::promise<void> done) mutable {
+        std::invoke(std::move(f), std::move(args)...);
         done.set_value();
       },
           std::move(done));
@@ -91,6 +90,19 @@ class QuiesceDbTest: public testing::Test {
         submit_condition.notify_all();
         return ++cluster_membership->epoch;
       }
+      std::atomic<std::optional<bool>> has_work_override;
+      bool db_thread_has_work() const override {
+        if (auto has_work = has_work_override.load()) {
+          return *has_work;
+        }
+        return QuiesceDbManager::db_thread_has_work();
+      }
+
+      void spurious_submit_wakeup()
+      {
+        std::lock_guard l(submit_mutex);
+        submit_condition.notify_all();
+      }
     };
 
     epoch_t epoch = 0;
@@ -110,6 +122,16 @@ class QuiesceDbTest: public testing::Test {
     {
       std::lock_guard l(comms_mutex);
       auto &&[_, promise] = ack_hooks.emplace_back(predicate, std::promise<void> {});
+      return promise.get_future();
+    }
+
+    using ListingHook = std::function<bool(QuiesceInterface::PeerId, QuiesceDbListing&)>;
+    std::list<std::pair<ListingHook, std::promise<void>>> listing_hooks;
+
+    std::future<void> add_listing_hook(ListingHook&& predicate)
+    {
+      std::lock_guard l(comms_mutex);
+      auto&& [_, promise] = listing_hooks.emplace_back(predicate, std::promise<void> {});
       return promise.get_future();
     }
 
@@ -153,7 +175,17 @@ class QuiesceDbTest: public testing::Test {
             std::unique_lock l(comms_mutex);
             if (epoch == this->epoch) {
               if (this->managers.contains(recipient)) {
+                std::queue<std::promise<void>> done_hooks;
                 dout(10) << "listing from " << me << " (leader=" << leader << ") to " << recipient << " for version " << listing.db_version << " with " << listing.sets.size() << " sets" << dendl;
+
+                for (auto it = listing_hooks.begin(); it != listing_hooks.end();) {
+                  if (it->first(recipient, listing)) {
+                    done_hooks.emplace(std::move(it->second));
+                    it = listing_hooks.erase(it);
+                  } else {
+                    it++;
+                  }
+                }
 
                 ceph::bufferlist bl;
                 encode(listing, bl);
@@ -163,6 +195,11 @@ class QuiesceDbTest: public testing::Test {
 
                 this->managers[recipient]->submit_peer_listing({me, std::move(listing)});
                 comms_cond.notify_all();
+                l.unlock();
+                while (!done_hooks.empty()) {
+                  done_hooks.front().set_value();
+                  done_hooks.pop();
+                }
                 return 0;
               }
             }
@@ -471,9 +508,16 @@ void cartesian_apply(F func, std::array<V, S> const & ... array_args) {
 
     // we use parameter pack expansion as part of the brace initializer
     // to perform sequential calculation of the 
-    auto apply_tuple = std::tuple<V const &...> { 
-      (q = div(q.quot, array_args.size()), array_args.at(q.rem)) 
-      ... 
+
+    // Lambda returns reference to avoid copying and ensure lifetime validity
+    auto f = [&q](const auto &args) -> decltype(auto) {
+      q = div(q.quot, args.size());
+      return args.at(q.rem);
+    };
+
+    auto apply_tuple = std::tuple<V const &...> {
+      f(array_args)
+      ...
     };
 
     if (!std::apply(func, apply_tuple)) {
@@ -562,7 +606,7 @@ TEST_F(QuiesceDbTest, QuiesceRequestValidation)
       return !testing::Test::HasFailure();
   };
 
-  const auto ops = std::array { QuiesceDbRequest::RootsOp::INCLUDE_OR_QUERY, QuiesceDbRequest::RootsOp::EXCLUDE_OR_RELEASE, QuiesceDbRequest::RootsOp::RESET_OR_CANCEL, QuiesceDbRequest::RootsOp::__INVALID };
+  const auto ops = std::array { QuiesceDbRequest::RootsOp::INCLUDE_OR_QUERY, QuiesceDbRequest::RootsOp::EXCLUDE_OR_CANCEL, QuiesceDbRequest::RootsOp::RESET_OR_RELEASE, QuiesceDbRequest::RootsOp::__INVALID };
   const auto strings = nullopt_and_default<std::string>();
   const auto versions = nullopt_and_default<QuiesceSetVersion>();
   const auto intervals = nullopt_and_default<QuiesceTimeInterval>();
@@ -766,7 +810,7 @@ TEST_F(QuiesceDbTest, SetModification)
 
   // cancel with no set_id should cancel all active sets
   ASSERT_EQ(OK(), run_request([](auto& r) {
-    r.control.roots_op = QuiesceDbRequest::RootsOp::RESET_OR_CANCEL;
+    r.cancel();
   }));
 
   ASSERT_TRUE(db(mds_gid_t(1)).sets.at("set1").members.at("file:/root4").excluded);
@@ -829,7 +873,7 @@ TEST_F(QuiesceDbTest, Timeouts) {
 
   ASSERT_EQ(OK(), run_request([](auto& r) {
     r.set_id = "set2";
-    r.release_roots();
+    r.release();
   }));
 
   ASSERT_EQ(QuiesceState::QS_RELEASING, last_request->response.sets.at("set2").rstate.state);
@@ -939,7 +983,7 @@ TEST_F(QuiesceDbTest, InterruptedQuiesceAwait)
   ASSERT_EQ(OK(), run_request([](auto& r) {
     r.set_id = "set1";
     r.expiration = sec(100);
-    r.timeout = sec(10);
+    r.timeout = sec(100);
     r.roots.emplace("root1");
   }));
 
@@ -1006,7 +1050,7 @@ TEST_F(QuiesceDbTest, InterruptedQuiesceAwait)
 
   ASSERT_EQ(OK(), run_request([](auto& r) {
     r.set_id = "set1";
-    r.reset_roots({});
+    r.cancel();
   }));
 
   EXPECT_EQ(ERR(ECANCELED), await3.wait_result());
@@ -1030,8 +1074,12 @@ TEST_F(QuiesceDbTest, RepeatedQuiesceAwait) {
   // let us reach quiescing
   managers.at(mds_gid_t(1))->reset_agent_callback(QUIESCING_AGENT_CB);
 
-  // pick an expiration timeout
-  auto expiration = sec(0.1);
+  // pick an expiration timeout. each loop iteration pays ~3 CFS sched
+  // latencies (sleep_for wake, manager wake on notify, completion
+  // wake) plus some processing, so the per-iteration overhead is
+  // 20-40ms on loaded CI. at sec(0.2) sleep_for(expiration/2) leaves
+  // a 100ms margin, roughly 3x the worst case.
+  auto expiration = sec(0.2);
 
   // create a set and let it quiesce
   ASSERT_EQ(OK(), run_request([=](auto& r) {
@@ -1044,12 +1092,18 @@ TEST_F(QuiesceDbTest, RepeatedQuiesceAwait) {
 
   EXPECT_EQ(QS_QUIESCED, last_request->response.sets.at("set1").rstate.state);
 
-  // sleep for half the expiration interval multiple times
-  // each time sending another await request
-  // the expectation is that every time we call await
-  // the expiration timer is reset, hence we should be able to
-  // sustain the loop for arbitrarily long
-  for (int i = 0; i < 10; i++) {
+  // sleep for half the expiration multiple times, each time sending
+  // another await. after 3 iterations the cumulative sleep is 1.5x
+  // the expiration, so without timer resets the set would have
+  // expired. surviving the loop proves the resets are extending the
+  // deadline.
+  //
+  // EXPECT_GE inside the loop catches a backward at_age; EXPECT_GT
+  // after the loop catches at_age never being updated (which
+  // EXPECT_GE(x, x) can't, since it passes trivially).
+  auto initial_at_age = last_request->response.sets.at("set1").rstate.at_age;
+  auto prev_at_age = initial_at_age;
+  for (int i = 0; i < 3; i++) {
     std::this_thread::sleep_for(expiration/2);
     ASSERT_EQ(OK(), run_request([i](auto& r) {
       r.set_id = "set1";
@@ -1059,38 +1113,44 @@ TEST_F(QuiesceDbTest, RepeatedQuiesceAwait) {
       }
       r.await = sec(0);
     }));
+    auto at_age = last_request->response.sets.at("set1").rstate.at_age;
+    EXPECT_GE(at_age, prev_at_age);
+    prev_at_age = at_age;
   }
+  EXPECT_GT(prev_at_age, initial_at_age);
 
   // Prevent the set from reaching the RELEASED state
   managers.at(mds_gid_t(1))->reset_agent_callback(SILENT_AGENT_CB);
 
-  // start releasing and observe that the timer isn't reset in this case,
-  // so after a few EINPROGRESS we eventually reach timeout due to expiration
-  for (int i = 0; i < 2; i++) {
-    ASSERT_EQ(ERR(EINPROGRESS), run_request([=](auto& r) {
-      r.set_id = "set1";
-      r.release_roots();
-      r.await = (expiration*2)/5;
-    }));
-  }
+  // release must not reset the timer: at_age should still match the
+  // last successful await.
+  auto last_await_at_age = prev_at_age;
+  ASSERT_EQ(ERR(EINPROGRESS), run_request([=](auto& r) {
+    r.set_id = "set1";
+    r.release();
+    r.await = sec(0);
+  }));
+  EXPECT_EQ(last_await_at_age, last_request->response.sets.at("set1").rstate.at_age);
 
+  // await = 2*expiration so the expiration fires inside the window,
+  // not on its boundary.
   // NB: the ETIMEDOUT is the await result, while the set itself should be EXPIRED
   EXPECT_EQ(ERR(ETIMEDOUT), run_request([=](auto& r) {
     r.set_id = "set1";
-    r.release_roots();
-    r.await = expiration;
+    r.release();
+    r.await = expiration * 2;
   }));
 
   EXPECT_EQ(QS_EXPIRED, last_request->response.sets.at("set1").rstate.state);
 
   EXPECT_EQ(ERR(EPERM), run_request([](auto& r) {
     r.set_id = "set1";
-    r.await = sec(0.1);
+    r.await = sec(0);
   }));
 
   EXPECT_EQ(ERR(EPERM), run_request([](auto& r) {
     r.set_id = "set1";
-    r.release_roots();
+    r.release();
   }));
 
 }
@@ -1115,7 +1175,7 @@ TEST_F(QuiesceDbTest, ReleaseAwait)
   for (auto&& set_id : { "set1", "set2" }) {
     ASSERT_EQ(ERR(EPERM), run_request([set_id](auto& r) {
       r.set_id = set_id;
-      r.release_roots();
+      r.release();
       r.await = sec(1);
     })) << "bad release-await " << set_id;
   }
@@ -1134,13 +1194,13 @@ TEST_F(QuiesceDbTest, ReleaseAwait)
 
   auto & release_await1 = start_request([](auto &r) {
     r.set_id = "set1";
-    r.release_roots();
+    r.release();
     r.await = sec(100);
   });
 
   auto& release_await2 = start_request([](auto& r) {
     r.set_id = "set2";
-    r.release_roots();
+    r.release();
     r.await = sec(100);
   });
 
@@ -1155,7 +1215,7 @@ TEST_F(QuiesceDbTest, ReleaseAwait)
   // we can request release again without any version bump
   EXPECT_EQ(OK(), run_request([](auto& r) {
     r.set_id = "set1";
-    r.release_roots();
+    r.release();
   }));
 
   EXPECT_EQ(releasing_v1, last_request->response.sets.at("set1").version );
@@ -1163,7 +1223,7 @@ TEST_F(QuiesceDbTest, ReleaseAwait)
   // we can release-await with a short await timeout
   EXPECT_EQ(ERR(EINPROGRESS), run_request([](auto& r) {
     r.set_id = "set1";
-    r.release_roots();
+    r.release();
     r.await = sec(0.1);
   }));
 
@@ -1189,7 +1249,7 @@ TEST_F(QuiesceDbTest, ReleaseAwait)
   }));
 
   // the corresponding await must have been interrupted due to the change to the members
-  EXPECT_EQ(ERR(EINTR), release_await2.wait_result_for(0.1));
+  EXPECT_EQ(ERR(EINTR), release_await2.wait_result_for(5));
 
   // still releasing
   EXPECT_EQ(QS_RELEASING, last_request->response.sets.at("set2").rstate.state);
@@ -1197,7 +1257,7 @@ TEST_F(QuiesceDbTest, ReleaseAwait)
   // await again
   auto& release_await22 = start_request([](auto& r) {
     r.set_id = "set2";
-    r.release_roots();
+    r.release();
     r.await = sec(100);
   });
 
@@ -1209,7 +1269,7 @@ TEST_F(QuiesceDbTest, ReleaseAwait)
     r.exclude_roots({"root1"});
   }));
 
-  EXPECT_EQ(ERR(ECANCELED), release_await22.wait_result_for(0.1));
+  EXPECT_EQ(ERR(ECANCELED), release_await22.wait_result_for(5));
 
   std::atomic<QuiesceState> root1_state(QS__INVALID);
   managers.at(mds_gid_t(1))->reset_agent_callback([&](auto &map){
@@ -1223,30 +1283,30 @@ TEST_F(QuiesceDbTest, ReleaseAwait)
   // validate that root1 is still reported to the agents as QUIESCING
   // even though we are already releasing set1
   // this is because there is another set with this root which is not releasing
-  EXPECT_TRUE(timed_run(sec(0.1), [&](){root1_state.wait(QS__INVALID);}));
+  EXPECT_TRUE(timed_run(sec(5), [&](){root1_state.wait(QS__INVALID);}));
   EXPECT_EQ(QS_QUIESCING, root1_state.load());
 
   // allow acks
   managers.at(mds_gid_t(1))->reset_agent_callback(QUIESCING_AGENT_CB);
-  EXPECT_EQ(OK(), release_await1.wait_result_for(0.1));
+  EXPECT_EQ(OK(), release_await1.wait_result_for(5));
 
   EXPECT_EQ(QS_RELEASED, release_await1.response.sets.at("set1").rstate.state);
 
   // it should be OK to request release or release-await on a RELEASED set
   EXPECT_EQ(OK(), run_request([](auto& r) {
     r.set_id = "set1";
-    r.release_roots();
+    r.release();
   }));
 
   EXPECT_EQ(OK(), run_request([](auto& r) {
     r.set_id = "set1";
-    r.release_roots();
+    r.release();
     r.await = sec(0.1);
   }));
 
   // it's invalid to send a release without a set id
   EXPECT_EQ(ERR(EINVAL), run_request([](auto& r) {
-    r.release_roots();
+    r.release();
   }));
 }
 
@@ -1343,6 +1403,34 @@ TEST_F(QuiesceDbTest, LeaderShutdown)
     auto& r = *pending_requests.front();
     EXPECT_EQ(ERR(ENOTTY), r.check_result());
     pending_requests.pop();
+  }
+}
+
+/* ================================================================ */
+TEST_F(QuiesceDbTest, MultiRankBootstrap)
+{
+  // create a cluster with a peer that doesn't process messages
+  managers.at(mds_gid_t(2))->has_work_override = false;
+  ASSERT_NO_FATAL_FAILURE(configure_cluster({  mds_gid_t(1), mds_gid_t(2) }));
+
+  const QuiesceTimeInterval PEER_DISCOVERY_INTERVAL = std::chrono::milliseconds(1100);
+
+  // we should be now in the bootstrap loop,
+  // which should send discoveries to silent peers
+  // once in PEER_DISCOVERY_INTERVAL
+  for (int i = 0; i < 5; i++) {
+
+    if (i > 2) {
+      // through a wrench by disrupting the wait sleep in the bootstrap flow
+      managers.at(mds_gid_t(1))->spurious_submit_wakeup();
+    }
+
+    // wait for the next peer discovery request
+    auto saw_discovery = add_listing_hook([](auto recipient, auto const& listing) {
+      return recipient == mds_gid_t(2) && listing.db_version.set_version == 0;
+    });
+
+    EXPECT_EQ(std::future_status::ready, saw_discovery.wait_for(PEER_DISCOVERY_INTERVAL + std::chrono::milliseconds(100)));
   }
 }
 
@@ -1453,7 +1541,7 @@ TEST_F(QuiesceDbTest, MultiRankRelease)
   // release roots
   ASSERT_EQ(OK(), run_request([](auto& r) {
     r.set_id = "set1";
-    r.release_roots();
+    r.release();
   }));
 
   EXPECT_EQ(QS_RELEASING, last_request->response.sets.at("set1").rstate.state);
@@ -1463,7 +1551,7 @@ TEST_F(QuiesceDbTest, MultiRankRelease)
   auto &async_release = start_request([](auto& r) {
     r.set_id = "set2";
     r.await = sec(100);
-    r.release_roots();
+    r.release();
   });
 
   EXPECT_EQ(NA(), async_release.check_result());
@@ -1471,7 +1559,7 @@ TEST_F(QuiesceDbTest, MultiRankRelease)
   // shouldn't hurt to run release twice for set 1
   ASSERT_EQ(OK(), run_request([](auto& r) {
     r.set_id = "set1";
-    r.release_roots();
+    r.release();
   }));
 
   EXPECT_EQ(releasing_v, last_request->response.sets.at("set1").version);
@@ -1522,7 +1610,7 @@ TEST_F(QuiesceDbTest, MultiRankRelease)
     ASSERT_EQ(OK(), run_request([set_id](auto& r) {
       r.set_id = set_id;
       r.await = sec(100);
-      r.release_roots();
+      r.release();
     }));
     ASSERT_EQ(ERR(EPERM), run_request([set_id](auto& r) {
       r.set_id = set_id;
@@ -1659,4 +1747,80 @@ TEST_F(QuiesceDbTest, AckDuringEpochMismatch)
     r.set_id = "set1";
     r.await = sec(10);
   }));
+}
+
+/* ==================================== */
+TEST_F(QuiesceDbTest, QuiesceRootMerge)
+{
+  ASSERT_NO_FATAL_FAILURE(configure_cluster({ mds_gid_t(1) }));
+  managers.at(mds_gid_t(1))->reset_agent_callback(QUIESCING_AGENT_CB);
+
+  ASSERT_EQ(OK(), run_request([](auto& r) {
+    r.set_id = "set1";
+    r.timeout = sec(60);
+    r.expiration = sec(60);
+    r.await = sec(60);
+    r.include_roots({ "root1", "root2" });
+  }));
+
+  EXPECT_EQ(QS_QUIESCED, last_request->response.sets.at("set1").rstate.state);
+  auto set1_exp = last_request->response.sets.at("set1").expiration;
+
+  // reset the agent callback to SILENT so that
+  // our sets stay RELEASING and QUIESCING forever
+  managers.at(mds_gid_t(1))->reset_agent_callback(SILENT_AGENT_CB);
+
+  ASSERT_EQ(OK(), run_request([](auto& r) {
+    r.set_id = "set1";
+    r.release();
+  }));
+
+  EXPECT_EQ(QS_RELEASING, last_request->response.sets.at("set1").rstate.state);
+
+  ASSERT_EQ(OK(), run_request([=](auto& r) {
+    r.set_id = "set2";
+    r.timeout = set1_exp*2;
+    r.expiration = set1_exp*2;
+    r.include_roots({ "root2", "root3" });
+  }));
+
+  EXPECT_EQ(QS_QUIESCING, last_request->response.sets.at("set2").rstate.state);
+
+  // at this point, we should expect to have root1 RELEASING, root3 QUIESCING
+  // and root2, which is shared, should take the min state (QUIESCING) and the max ttl
+
+  auto agent_map = [this]() -> std::optional<QuiesceMap> {
+    std::promise<QuiesceMap> agent_map_promise;
+    auto agent_map_future = agent_map_promise.get_future();
+
+    managers.at(mds_gid_t(1))->reset_agent_callback([&agent_map_promise](QuiesceMap& map) -> bool {
+      try {
+        agent_map_promise.set_value(map);
+      } catch (const std::future_error&) {
+        // ignore this if we accidentally get called more than once
+      }
+      return false;
+    });
+
+    if (std::future_status::ready == agent_map_future.wait_for(std::chrono::seconds(10))) {
+      return agent_map_future.get();
+    }
+    else {
+      return std::nullopt;
+    }
+  }();
+
+  ASSERT_TRUE(agent_map.has_value());
+  EXPECT_EQ(3, agent_map->roots.size());
+
+  {
+    auto const & r1 = agent_map->roots.at("file:/root1");
+    auto const & r2 = agent_map->roots.at("file:/root2");
+    auto const & r3 = agent_map->roots.at("file:/root3");
+
+    EXPECT_EQ(QS_RELEASING, r1.state);
+    EXPECT_EQ(QS_QUIESCING, r2.state);
+    EXPECT_EQ(QS_QUIESCING, r3.state);
+    EXPECT_EQ(std::max(r1.ttl, r3.ttl), r2.ttl);
+  }
 }

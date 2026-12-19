@@ -4,6 +4,10 @@
 Using pg-upmap
 =======================================
 
+.. meta::
+   :description: Balance PGs across OSDs with pg-upmap entries, through the balancer module or offline with the osdmaptool optimizer, once the cluster requires Luminous or newer clients.
+   :ceph-page-type: procedure
+
 In Luminous v12.2.z and later releases, there is a *pg-upmap* exception table
 in the OSDMap that allows the cluster to explicitly map specific PGs to
 specific OSDs. This allows the cluster to fine-tune the data distribution to,
@@ -44,6 +48,10 @@ command:
 
    ceph features
 
+See :ref:`require_min_compat_client` for what the
+``set-require-min-compat-client`` command does and how to choose an
+appropriate release argument.
+
 Balancer Module
 ---------------
 
@@ -66,9 +74,9 @@ Upmap entries are updated with an offline optimizer that is built into the
 
    .. prompt:: bash $
 
-      osdmaptool om --upmap out.txt [--upmap-pool <pool>] \ 
-      [--upmap-max <max-optimizations>] \ 
-      [--upmap-deviation <max-deviation>] \ 
+      osdmaptool om --upmap out.txt [--upmap-pool <pool>] \
+      [--upmap-max <max-optimizations>] \
+      [--upmap-deviation <max-deviation>] \
       [--upmap-active]
 
    It is highly recommended that optimization be done for each pool

@@ -1,5 +1,5 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #include "librbd/api/Pool.h"
 #include "include/rados/librados.hpp"
@@ -150,7 +150,7 @@ private:
 
     auto it = m_out_bl.cbegin();
     for ([[maybe_unused]] auto snap_seq : m_snapc.snaps) {
-      uint64_t size;
+      uint64_t size = 0;
       if (r == 0) {
         uint8_t order;
         r = cls_client::get_size_finish(&it, &size, &order);

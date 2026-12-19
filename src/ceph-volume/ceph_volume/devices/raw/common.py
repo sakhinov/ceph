@@ -1,7 +1,7 @@
 import argparse
 from ceph_volume.util import arg_validators
 
-def create_parser(prog, description):
+def create_parser(prog: str, description: str) -> argparse.ArgumentParser:
     """
     Both prepare and create share the same parser, those are defined here to
     avoid duplication
@@ -59,9 +59,47 @@ def create_parser(prog, description):
         help='Enable device encryption via dm-crypt',
     )
     parser.add_argument(
+        '--with-tpm',
+        dest='with_tpm',
+        help='Whether encrypted OSDs should be enrolled with TPM.',
+        action='store_true'
+    ),
+    parser.add_argument(
+        '--tpm2-pcrs',
+        dest='tpm2_pcrs',
+        help=('PCRs for systemd-cryptenroll --tpm2-pcrs when using --with-tpm '
+              '(default binds to Secure Boot policy, see systemd-cryptenroll(1)).'),
+        default='7',
+        type=str,
+    ),
+    parser.add_argument(
         '--osd-id',
         help='Reuse an existing OSD id',
         default=None,
         type=arg_validators.valid_osd_id,
+    )
+    parser.add_argument(
+        '--osd-fsid',
+        help='Reuse an existing OSD fsid',
+        default=None,
+    )
+    parser.add_argument(
+        '--osd-type',
+        dest='osd_type',
+        help='The Ceph OSD type to use.',
+        default='classic',
+        choices=['classic', 'crimson'],
+        type=str,
+    )
+    parser.add_argument(
+        '--report',
+        action='store_true',
+        help='Only report on the OSD that would be created and exit',
+    )
+    parser.add_argument(
+        '--format',
+        help='output format, defaults to "pretty"',
+        default='pretty',
+        choices=['json', 'json-pretty', 'pretty'],
     )
     return parser

@@ -1,11 +1,12 @@
 from io import StringIO
 
 from tasks.cephfs.fuse_mount import FuseMount
-from tasks.cephfs.cephfs_test_case import CephFSTestCase
+from tasks.cephfs.cephfs_test_case import CephFSTestCase, classhook
 from teuthology.exceptions import CommandFailedError
 from textwrap import dedent
 from threading import Thread
 import errno
+import signal
 import platform
 import time
 import json
@@ -52,6 +53,20 @@ class TestMisc(CephFSTestCase):
         else:
             self.fail("Expected EBUSY")
 
+    def test_client_dump_subvolume_metrics_aggr(self):
+        """
+        That the dump_subvolume_metrics_aggr client command does not abort
+        the client.
+        """
+
+        if not isinstance(self.mount_a, FuseMount):
+            self.skipTest("Require FUSE client")
+
+        metrics = self.mount_a.admin_socket(['dump_subvolume_metrics_aggr'])
+        self.assertIn('current_metrics', metrics)
+        self.assertIn('last_metrics', metrics)
+        self.mount_a.run_shell(["touch", "dump_subvolume_metrics_aggr"])
+
     def test_getattr_caps(self):
         """
         Check if MDS recognizes the 'mask' parameter of open request.
@@ -75,6 +90,19 @@ class TestMisc(CephFSTestCase):
         # this triggers a lookup request and an open request. The debug
         # code will check if lookup/open reply contains xattrs
         self.mount_b.run_shell(["cat", "testfile"])
+
+    def test_client_kick_stale_sessions(self):
+        """
+        That the kick_stale_sessions client command returns while the client
+        has an open session, and that the client keeps working.
+        """
+
+        if not isinstance(self.mount_a, FuseMount):
+            self.skipTest("Require FUSE client")
+
+        self.mount_a.run_shell(["touch", "kick_stale_sessions"])
+        self.mount_a.admin_socket(['kick_stale_sessions'])
+        self.mount_a.run_shell(["stat", "kick_stale_sessions"])
 
     def test_root_rctime(self):
         """
@@ -521,7 +549,162 @@ class TestMisc(CephFSTestCase):
 
     def test_client_ls(self):
         self._session_client_ls(['client', 'ls'])
-        
+
+    def test_ceph_tell_for_unknown_cephname_type(self):
+        with self.assertRaises(CommandFailedError) as ce:
+            self.run_ceph_cmd('tell', 'cephfs.c', 'something')
+        self.assertEqual(ce.exception.exitstatus, 1)
+
+    def test_ctime_bump_on_matching_atime(self):
+        """
+        Ensure ctime is advanced during a setattr(atime) operation
+        even if the requested atime matches the file's current atime value under
+        multi-client SHARED capability scenarios.
+        """
+        test_dir = "test_ctime_noop_dir"
+        test_file = f"{test_dir}/target.bin"
+
+        # Use Client 1 (mount_a) to create the base test file
+        self.mount_a.run_shell(["mkdir", "-p", test_dir])
+        self.mount_a.touch(test_file)
+
+        # Force Client 1 to downgrade from EXCL to SHARED caps by reading from Client 2
+        log.info("Opening file on client_b to force cap downgrade on client_a")
+        proc_b = self.mount_b.run_shell(["cat", test_file], wait=False)
+
+        # Fetch the absolute remote path on the node
+        remote_path = f"{self.mount_a.mountpoint}/{test_file}"
+
+        # Gather the baseline ctime down to the exact nanosecond integer natively
+        log.info("Gathering high-precision baseline ctime natively on client_a")
+        initial_ctime = self.mount_a.run_shell([
+            "python3", "-c",
+            f"import os; print(os.stat('{remote_path}').st_ctime_ns)"
+        ]).stdout.getvalue().strip()
+
+        # Trigger a native explicit setattr (atime) using an absolute nanosecond
+        # value-equality match. This copies the current exact VFS nanosecond
+        # values directly into os.utime, guaranteeing a perfect identity match
+        # to validate the Client.cc changes.
+        log.info("Executing value-equality setattr using native Python system calls")
+        self.mount_a.run_shell([
+            "python3", "-c",
+            f"import os; st = os.stat('{remote_path}'); "
+            f"os.utime('{remote_path}', ns=(st.st_atime_ns, st.st_mtime_ns))"
+        ])
+
+        # Allow the MDS a small window (up to 5 seconds) to asynchronously
+        # propagate the metadata change over the network to Client 1's SHARED cap layer.
+        log.info("Waiting for ctime update to propagate from MDS...")
+        post_ctime = initial_ctime
+        for _ in range(50):  # Retry up to 50 times (5 seconds max)
+            current_check = self.mount_a.run_shell([
+                "python3", "-c",
+                f"import os; print(os.stat('{remote_path}').st_ctime_ns)"
+            ]).stdout.getvalue().strip()
+
+            if current_check != initial_ctime:
+                post_ctime = current_check
+                break
+            time.sleep(0.1)
+
+        # Clean up background process contexts safely with a maximum 30-second timeout
+        try:
+            proc_b.wait(timeout=30)
+        except Exception as e:
+            log.warning(f"Background proc_b did not exit cleanly within timeout: {e}")
+        self.mount_a.run_shell(["rm", "-rf", test_dir])
+
+        # Final Assertion Checklist
+        log.info(f"Initial ctime (ns): {initial_ctime} | Post ctime (ns): {post_ctime}")
+
+        self.assertNotEqual(initial_ctime, post_ctime,
+            "REGRESSION DETECTED: "
+            "The client stripped CEPH_SETATTR_ATIME from the mask, "
+            "causing the MDS to skip advancing ctime during value-equality matches.")
+
+@classhook('_add_session_client_evictions')
+class TestSessionClientEvict(CephFSTestCase):
+    CLIENTS_REQUIRED = 3
+
+    def _evict_without_filter(self, cmd):
+        info_initial = self.fs.rank_asok(cmd + ['ls'])
+        # without any filter or flags
+        with self.assertRaises(CommandFailedError) as ce:
+            self.fs.rank_asok(cmd + ['evict'])
+        self.assertEqual(ce.exception.exitstatus, errno.EINVAL)
+        # without any filter but with existing flag
+        with self.assertRaises(CommandFailedError) as ce:
+            self.fs.rank_asok(cmd + ['evict', '--help'])
+        self.assertEqual(ce.exception.exitstatus, errno.EINVAL)
+        info = self.fs.rank_asok(cmd + ['ls'])
+        self.assertEqual(len(info), len(info_initial))
+        # without any filter but with non-existing flag
+        with self.assertRaises(CommandFailedError) as ce:
+            self.fs.rank_asok(cmd + ['evict', '--foo'])
+        self.assertEqual(ce.exception.exitstatus, errno.EINVAL)
+        info = self.fs.rank_asok(cmd + ['ls'])
+        self.assertEqual(len(info), len(info_initial))
+
+    def _evict_with_id_zero(self, cmd):
+        # with id=0
+        with self.assertRaises(CommandFailedError) as ce:
+            self.fs.rank_tell(cmd + ['evict', 'id=0'])
+        self.assertEqual(ce.exception.exitstatus, errno.EINVAL)
+        with self.assertRaises(CommandFailedError) as ce:
+            self.fs.rank_tell(cmd + ['evict', 'id=000'])
+        self.assertEqual(ce.exception.exitstatus, errno.EINVAL)
+
+    def _evict_with_invalid_id(self, cmd):
+        info_initial = self.fs.rank_asok(cmd + ['ls'])
+        # with invalid id
+        self.fs.rank_tell(cmd + ['evict', 'id=1'])
+        info = self.fs.rank_asok(cmd + ['ls'])
+        self.assertEqual(len(info), len(info_initial)) # session list is status-quo
+
+    def _evict_with_negative_id(self, cmd):
+        info_initial = self.fs.rank_asok(cmd + ['ls'])
+        # with negative id
+        self.fs.rank_tell(cmd + ['evict', 'id=-9'])
+        info = self.fs.rank_asok(cmd + ['ls'])
+        self.assertEqual(len(info), len(info_initial)) # session list is status-quo
+
+    def _evict_with_valid_id(self, cmd):
+        info_initial = self.fs.rank_asok(cmd + ['ls'])
+        mount_a_client_id = self.mount_a.get_global_id()
+        # with a valid id
+        self.fs.rank_asok(cmd + ['evict', f'id={mount_a_client_id}'])
+        info = self.fs.rank_asok(cmd + ['ls'])
+        self.assertEqual(len(info), len(info_initial) - 1) # client with id provided is evicted
+        self.assertNotIn(mount_a_client_id, [val['id'] for val in info])
+
+    def _evict_all_clients(self, cmd):
+        # with id=* to evict all clients
+        info = self.fs.rank_asok(cmd + ['ls'])
+        self.assertGreater(len(info), 0)
+        self.fs.rank_asok(cmd + ['evict', 'id=*'])
+        info = self.fs.rank_asok(cmd + ['ls'])
+        self.assertEqual(len(info), 0) # multiple clients are evicted
+    
+    @classmethod
+    def _add_session_client_evictions(cls):
+        tests = [
+            "_evict_without_filter",
+            "_evict_with_id_zero",
+            "_evict_with_invalid_id",
+            "_evict_with_negative_id",
+            "_evict_with_valid_id",
+            "_evict_all_clients",
+        ]
+        def create_test(t, cmd):
+            def test(self):
+                getattr(self, t)(cmd)
+            return test
+        for t in tests:
+            setattr(cls, 'test_session' + t, create_test(t, ['session']))
+            setattr(cls, 'test_client' + t, create_test(t, ['client']))
+
+
 class TestCacheDrop(CephFSTestCase):
     CLIENTS_REQUIRED = 1
 
@@ -612,6 +795,81 @@ class TestCacheDrop(CephFSTestCase):
         # MDS to wait wait for cap revoke.
         self.mount_a.resume_netns()
 
+class TestDirPrefetchCacheFull(CephFSTestCase):
+    """
+    A lookup that misses a dentry loads the whole dirfrag with
+    mds_dir_prefetch, unless the MDS cache has no room for the dirfrag.
+
+    See: https://tracker.ceph.com/issues/82988
+    """
+    MDSS_REQUIRED = 1
+    CLIENTS_REQUIRED = 1
+    NFILES = 1000
+
+    def setUp(self):
+        super().setUp()
+        # some suites run with keyed fetches (qa/cephfs/overrides/dir_prefetch)
+        self.config_set('mds', 'mds_dir_prefetch', True)
+        self.mount_a.create_n_files("dir/file", self.NFILES, sync=True)
+
+    def _fetches(self):
+        p = self.fs.rank_tell(["perf", "dump"])['mds']
+        return p['dir_fetch_complete'], p['dir_fetch_keys']
+
+    def _drop_dirfrag(self):
+        # Without the client's caps, "cache drop" trims the dirfrag's
+        # entries, so that the next lookup in it misses.
+        self.mount_a.umount_wait()
+        self.fs.rank_tell(["flush", "journal"])
+        self.fs.rank_tell(["cache", "drop"])
+        self.mount_a.mount_wait()
+
+    def _stat(self, nfiles, path="dir"):
+        self.mount_a.run_shell_payload(
+            f"for i in $(seq 0 {nfiles - 1}); do stat {path}/file_$i > /dev/null; done")
+
+    def test_lookup_prefetches_dirfrag(self):
+        """
+        With room in the cache, a lookup that misses loads the whole dirfrag.
+        """
+        self._drop_dirfrag()
+        # the client's caps keep the root's entries, so only "dir" is fetched below
+        self.mount_a.run_shell(["stat", "dir"])
+        complete, keys = self._fetches()
+        self._stat(10)
+        complete2, keys2 = self._fetches()
+        log.info(f"complete fetches {complete} -> {complete2}, keyed {keys} -> {keys2}")
+        self.assertGreater(complete2, complete)
+        self.assertEqual(keys2, keys)
+
+    def test_lookup_fetches_key_when_cache_full(self):
+        """
+        With the cache at its trim target, a lookup that misses loads only
+        the wanted dentry: the rest of the dirfrag would be trimmed again
+        before it is used.
+        """
+        self.mount_a.create_n_files("fill/file", 5000)
+        self._drop_dirfrag()
+        # fill the cache up to its trim target with entries of another
+        # directory; "dir" alone would take about 3 MiB
+        self.config_set('mds', 'mds_cache_memory_limit', 8 << 20)
+        self._stat(5000, path="fill")
+        # the client's caps keep the root's entries, so only "dir" is fetched below
+        self.mount_a.run_shell(["stat", "dir"])
+        log.info(f"cache status: {self.fs.rank_tell(['cache', 'status'])}")
+        complete, keys = self._fetches()
+        self._stat(10)
+        complete2, keys2 = self._fetches()
+        log.info(f"complete fetches {complete} -> {complete2}, keyed {keys} -> {keys2}")
+        self.assertEqual(complete2, complete)
+        self.assertGreaterEqual(keys2 - keys, 10)
+
+        # readdir still loads the whole dirfrag
+        out = self.mount_a.run_shell_payload("ls dir | wc -l", stdout=StringIO())
+        self.assertEqual(int(out.stdout.getvalue().strip()), self.NFILES)
+        self._stat(self.NFILES)
+
+
 class TestSkipReplayInoTable(CephFSTestCase):
     MDSS_REQUIRED = 1
     CLIENTS_REQUIRED = 1
@@ -656,6 +914,120 @@ class TestSkipReplayInoTable(CephFSTestCase):
         self.assertEqual(ls_out, set({"dir1", "dir2"}))
 
 
+class TestReplayClosedSession(CephFSTestCase):
+    MDSS_REQUIRED = 1
+    CLIENTS_REQUIRED = 1
+
+    def test_unsafe_replay_closed_session(self):
+        """
+        With mds_replay_unsafe_with_closed_session, a replayed unsafe
+        request of a session that was closed in reconnect is executed in
+        clientreplay.  An open of an existing file then must not issue caps
+        to the closed session (the MDS used to crash in
+        CInode::get_xlocker_mask() on the missing session).
+        """
+        self.mount_a.run_shell(["mkdir", "closed_replay"])
+        self.mount_a.run_shell(["sync"])
+
+        rank0 = self.fs.get_rank(rank=0)
+        self.fs.set_ceph_conf('mds', 'mds_replay_unsafe_with_closed_session', True)
+        self.fs.set_ceph_conf('mds', 'mds_deny_all_reconnect', True)
+
+        # The MDS dies once the create is journaled, so the client keeps it
+        # as an unsafe request and replays it to the restarted MDS, which
+        # closes the session in reconnect.
+        self.fs.mds_asok(['config', 'set', 'mds_kill_after_journal_logs_flushed', "true"])
+        self.mount_a.run_shell(["touch", "closed_replay/f"], wait=False)
+        time.sleep(10)
+
+        self.fs.mds_restart()
+        time.sleep(5)
+        self.fs.wait_for_daemons()
+        self.delete_mds_coredump(rank0['name'])
+
+        # The MDS must have gone through clientreplay without crashing.
+        time.sleep(10)
+        self.fs.wait_for_daemons(timeout=60)
+        rank0_now = self.fs.get_rank(rank=0)
+        self.assertEqual(rank0_now['state'], 'up:active')
+
+        # The open of the closed session must have skipped the caps.
+        perf = self.fs.rank_asok(['perf', 'dump', 'mds'], rank=0)
+        self.assertGreater(perf['mds']['closed_session_caps_skipped'], 0)
+
+        self.fs.set_ceph_conf('mds', 'mds_deny_all_reconnect', False)
+        self.fs.set_ceph_conf('mds', 'mds_replay_unsafe_with_closed_session', False)
+        self.mount_a.umount_wait(force=True)
+        self.mount_a.mount_wait()
+        self.assertIn("f", self.mount_a.ls("closed_replay"))
+
+    def test_unsafe_replay_evicted_session(self):
+        """
+        With mds_replay_unsafe_with_closed_session, a session that
+        reconnected the caps of its unsafe creates and was then evicted
+        before clientreplay must not get the reconnected caps back when its
+        replayed creates run (the MDS used to crash in
+        CInode::get_xlocker_mask() on the missing session).
+        """
+        nfiles = 4
+        self.mount_a.run_shell(["mkdir", "evicted_replay"])
+        self.mount_a.run_shell(["sync"])
+
+        self.fs.set_ceph_conf('mds', 'mds_replay_unsafe_with_closed_session', True)
+        self.addCleanup(self.fs.set_ceph_conf, 'mds',
+                        'mds_replay_unsafe_with_closed_session', False)
+        self.fs.mds_fail_restart()
+        self.fs.wait_for_daemons()
+        # Reconnect the client to the restarted MDS.
+        self.mount_a.run_shell(["ls", "evicted_replay"])
+
+        # Hold the next rank 0 in rejoin, after it has reopened the client's
+        # session and taken its reconnected caps, until it is evicted.
+        self.config_set('mds', 'mds_defer_rejoin_send_for_testing', True)
+        self.addCleanup(self.config_rm, 'mds', 'mds_defer_rejoin_send_for_testing')
+
+        # Pause the OSDs so the creates get unsafe replies but never reach
+        # the journal: the next MDS will not have the new inodes, and keeps
+        # the client's reconnected caps on them until the replayed creates
+        # run in clientreplay.
+        self.run_ceph_cmd("osd", "set", "pause")
+        self.addCleanup(self.run_ceph_cmd, "osd", "unset", "pause")
+        self.mount_a.run_shell(
+            ["bash", "-c",
+             f"for i in $(seq 1 {nfiles}); do touch evicted_replay/f$i; done"],
+            wait=False)
+        time.sleep(10)
+
+        rank0 = self.fs.get_rank(rank=0)
+        self.fs.mds_daemons[rank0['name']].signal(signal.SIGKILL)
+        self.fs.rank_fail(rank=0)
+        self.run_ceph_cmd("osd", "unset", "pause")
+        self.fs.mds_restart(rank0['name'])
+        self.fs.wait_for_state('up:rejoin', rank=0, timeout=120)
+
+        client_id = self.mount_a.get_global_id()
+        self.fs.rank_asok(['session', 'evict', "%s" % client_id], rank=0)
+        self.wait_until_true(
+            lambda: not any(s['id'] == client_id for s in
+                            self.fs.rank_asok(['session', 'ls'], rank=0)),
+            timeout=60)
+
+        # Release the rejoin.  The MDS must go through clientreplay without
+        # crashing, and must have dropped the reconnected caps of the
+        # evicted session.
+        rank0 = self.fs.get_rank(rank=0)
+        self.config_set('mds', 'mds_defer_rejoin_send_for_testing', False)
+        self.fs.wait_for_state('up:active', rank=0, timeout=120)
+        self.assertEqual(self.fs.get_rank(rank=0)['name'], rank0['name'])
+        perf = self.fs.rank_asok(['perf', 'dump', 'mds'], rank=0)
+        self.assertGreater(perf['mds']['closed_session_caps_skipped'], 0)
+
+        self.fs.set_ceph_conf('mds', 'mds_replay_unsafe_with_closed_session', False)
+        self.mount_a.umount_wait(force=True)
+        self.mount_a.mount_wait()
+        self.mount_a.run_shell(["ls", "-l", "evicted_replay"])
+
+
 class TestNewFSCreation(CephFSTestCase):
     MDSS_REQUIRED = 1
     TEST_FS = "test_fs"
@@ -668,7 +1040,11 @@ class TestNewFSCreation(CephFSTestCase):
         fs_ops = [["max_mds", "3"], ["refuse_client_session", "true"],
                   ["allow_new_snaps", "true", "max_file_size", "65536"],
                   ["session_timeout", "234", "session_autoclose",
-                   "100", "max_xattr_size", "150"]]
+                   "100", "max_xattr_size", "150"],
+                  ["allow_standby_replay", "true"],
+                  ["balance_automate", "true"],
+                  ["refuse_standby_for_another_fs", "true"],
+                  ["refuse_standby_for_another_fs", "false"]]
 
         for fs_ops_list in fs_ops:
             test_fs = None

@@ -1,5 +1,5 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #pragma once
 
@@ -7,6 +7,7 @@
 #include "crimson/osd/osd_operation.h"
 #include "crimson/osd/scrub/pg_scrubber.h"
 #include "osd/osd_types.h"
+#include "osd/SnapMapReaderI.h"
 #include "peering_event.h"
 
 namespace crimson::osd {
@@ -14,7 +15,9 @@ namespace crimson::osd {
 class PG;
 
 template <typename T>
-class RemoteScrubEventBaseT : public PhasedOperationT<T> {
+class RemoteScrubEventBaseT :
+    public PhasedOperationT<T>,
+    public RemoteOperation {
   T* that() {
     return static_cast<T*>(this);
   }
@@ -24,14 +27,11 @@ class RemoteScrubEventBaseT : public PhasedOperationT<T> {
 
   PipelineHandle handle;
 
-  crimson::net::ConnectionRef l_conn;
-  crimson::net::ConnectionXcoreRef r_conn;
-
-  epoch_t epoch;
   spg_t pgid;
 
 protected:
   using interruptor = InterruptibleOperation::interruptor;
+  epoch_t epoch;
 
   template <typename U=void>
   using ifut = InterruptibleOperation::interruptible_future<U>;
@@ -40,40 +40,13 @@ protected:
 public:
   RemoteScrubEventBaseT(
     crimson::net::ConnectionRef conn, epoch_t epoch, spg_t pgid)
-    : l_conn(std::move(conn)), epoch(epoch), pgid(pgid) {}
+    : RemoteOperation(std::move(conn)), pgid(pgid), epoch(epoch) {}
 
   PGPeeringPipeline &get_peering_pipeline(PG &pg);
 
   ConnectionPipeline &get_connection_pipeline();
 
   PerShardPipeline &get_pershard_pipeline(ShardServices &);
-
-  crimson::net::Connection &get_local_connection() {
-    assert(l_conn);
-    assert(!r_conn);
-    return *l_conn;
-  };
-
-  crimson::net::Connection &get_foreign_connection() {
-    assert(r_conn);
-    assert(!l_conn);
-    return *r_conn;
-  };
-
-  crimson::net::ConnectionFFRef prepare_remote_submission() {
-    assert(l_conn);
-    assert(!r_conn);
-    auto ret = seastar::make_foreign(std::move(l_conn));
-    l_conn.reset();
-    return ret;
-  }
-
-  void finish_remote_submission(crimson::net::ConnectionFFRef conn) {
-    assert(conn);
-    assert(!l_conn);
-    assert(!r_conn);
-    r_conn = make_local_shared_foreign(std::move(conn));
-  }
 
   static constexpr bool can_create() { return false; }
 
@@ -106,6 +79,7 @@ public:
 
 class ScrubRequested final : public RemoteScrubEventBaseT<ScrubRequested> {
   bool deep = false;
+  bool repair = false;
 protected:
   ifut<> handle_event(PG &pg) final;
 
@@ -113,15 +87,20 @@ public:
   static constexpr OperationTypeCode type = OperationTypeCode::scrub_requested;
 
   template <typename... Args>
-  ScrubRequested(bool deep, Args&&... base_args)
+  ScrubRequested(bool deep, bool repair, Args&&... base_args)
     : RemoteScrubEventBaseT<ScrubRequested>(std::forward<Args>(base_args)...),
-      deep(deep) {}
+      deep(deep), repair(repair) {}
+
+  epoch_t get_epoch_sent_at() const {
+    return epoch;
+  }
 
   void print(std::ostream &out) const final {
-    out << "(deep=" << deep << ")";
+    out << "(deep=" << deep << ", repair=" << repair << ")";
   }
   void dump_detail(ceph::Formatter *f) const final {
     f->dump_bool("deep", deep);
+    f->dump_bool("repair", repair);
   }
 
 };
@@ -141,6 +120,10 @@ public:
     ceph_assert(scrub::PGScrubber::is_scrub_message(*m));
   }
 
+  epoch_t get_epoch_sent_at() const {
+    return epoch;
+  }
+
   void print(std::ostream &out) const final {
     out << "(m=" << *m << ")";
   }
@@ -153,13 +136,14 @@ public:
 template <typename T>
 class ScrubAsyncOpT : public TrackableOperationT<T> {
   Ref<PG> pg;
+  const bool scheduled;
 
 public:
   using interruptor = InterruptibleOperation::interruptor;
   template <typename U=void>
   using ifut = InterruptibleOperation::interruptible_future<U>;
 
-  ScrubAsyncOpT(Ref<PG> pg);
+  ScrubAsyncOpT(Ref<PG> pg, bool scheduled = true);
 
   ifut<> start();
 
@@ -200,9 +184,8 @@ public:
   static constexpr OperationTypeCode type =
     OperationTypeCode::scrub_reserve_range;
 
-  template <typename... Args>
-  ScrubReserveRange(const hobject_t &begin, const hobject_t &end, Args&&... args)
-    : ScrubAsyncOpT(std::forward<Args>(args)...), begin(begin), end(end) {}
+  ScrubReserveRange(const hobject_t &begin, const hobject_t &end, Ref<PG> pg)
+    : ScrubAsyncOpT(pg, false), begin(begin), end(end) {}
 
   void print(std::ostream &out) const final {
     out << "(begin=" << begin << ", end=" << end << ")";
@@ -260,6 +243,97 @@ protected:
   ifut<> run(PG &pg) final;
 };
 
+class ScrubSleep : public ScrubAsyncOpT<ScrubSleep> {
+public:
+  static constexpr OperationTypeCode type = OperationTypeCode::scrub_sleep;
+
+  ScrubSleep(Ref<PG> pg)
+    : ScrubAsyncOpT(pg, false) {}
+
+  void print(std::ostream &out) const final {
+    out << "()";
+  }
+  void dump_detail(ceph::Formatter *f) const final {
+  }
+
+protected:
+  ifut<> run(PG &pg) final;
+};
+
+class ScrubDigestUpdate : public ScrubAsyncOpT<ScrubDigestUpdate> {
+  hobject_t oid;
+  std::optional<uint32_t> data_digest;
+  std::optional<uint32_t> omap_digest;
+  uint64_t generation;
+
+public:
+  static constexpr OperationTypeCode type = OperationTypeCode::scrub_digest_update;
+
+  ScrubDigestUpdate(
+    Ref<PG> pg,
+    const hobject_t &oid,
+    std::optional<uint32_t> data_digest,
+    std::optional<uint32_t> omap_digest,
+    uint64_t generation)
+    : ScrubAsyncOpT(pg), oid(oid),
+      data_digest(data_digest), omap_digest(omap_digest),
+      generation(generation) {}
+
+  void print(std::ostream &out) const final {
+    out << "(oid=" << oid << ")";
+  }
+  void dump_detail(ceph::Formatter *f) const final {
+    f->dump_stream("oid") << oid;
+  }
+
+protected:
+  ifut<> run(PG &pg) final;
+};
+
+/**
+ * ScrubSnapMapperRepair
+ *
+ * Background operation that validates and repairs a single clone's snap mapper
+ * entry.  Spawned by PGScrubber::scan_snaps() for each clone found in the
+ * scrub map.  All blocking KV reads and writes happen inside interruptor::async
+ * so they never run on the Seastar reactor thread.
+ */
+class ScrubSnapMapperRepair : public ScrubAsyncOpT<ScrubSnapMapperRepair> {
+  hobject_t hoid;
+  std::set<snapid_t> expected_snaps;  ///< canonical snaps from snapset SS_ATTR
+
+public:
+  static constexpr OperationTypeCode type =
+    OperationTypeCode::scrub_snap_mapper_repair;
+
+  ScrubSnapMapperRepair(
+    Ref<PG> pg,
+    const hobject_t &hoid,
+    const std::set<snapid_t> &expected_snaps)
+    : ScrubAsyncOpT(pg), hoid(hoid), expected_snaps(expected_snaps) {}
+
+  void print(std::ostream &out) const final {
+    out << "(hoid=" << hoid << ")";
+  }
+  void dump_detail(ceph::Formatter *f) const final {
+    f->dump_stream("hoid") << hoid;
+  }
+
+protected:
+  ifut<> run(PG &pg) final;
+};
+
+struct obj_scrub_progress_t {
+  // nullopt once complete
+  std::optional<uint64_t> offset = 0;
+  ceph::buffer::hash data_hash{std::numeric_limits<uint32_t>::max()};
+
+  bool header_done = false;
+  std::optional<std::string> next_key;
+  bool keys_done = false;
+  ceph::buffer::hash omap_hash{std::numeric_limits<uint32_t>::max()};
+};
+
 }
 
 namespace crimson {
@@ -278,7 +352,39 @@ struct EventBackendRegistry<osd::ScrubMessage> {
   }
 };
 
+template <>
+struct EventBackendRegistry<osd::ScrubDigestUpdate> {
+  static std::tuple<> get_backends() {
+    return {};
+  }
+};
+
+template <>
+struct EventBackendRegistry<osd::ScrubSnapMapperRepair> {
+  static std::tuple<> get_backends() {
+    return {};
+  }
+};
+
 }
+
+template <>
+struct fmt::formatter<crimson::osd::obj_scrub_progress_t> {
+  constexpr auto parse(format_parse_context& ctx) { return ctx.begin(); }
+  template <typename FormatContext>
+  auto format(const crimson::osd::obj_scrub_progress_t &progress,
+	      FormatContext& ctx) const
+  {
+    return fmt::format_to(
+      ctx.out(),
+      "obj_scrub_progress_t(offset: {}, "
+      "header_done: {}, next_key: {}, keys_done: {})",
+      progress.offset.has_value() ? *progress.offset : 0,
+      progress.header_done,
+      progress.next_key.has_value() ? *progress.next_key : "",
+      progress.keys_done);
+  }
+};
 
 #if FMT_VERSION >= 90000
 template <> struct fmt::formatter<crimson::osd::ScrubRequested>
@@ -298,6 +404,15 @@ template <> struct fmt::formatter<crimson::osd::ScrubReserveRange>
   : fmt::ostream_formatter {};
 
 template <> struct fmt::formatter<crimson::osd::ScrubScan>
+  : fmt::ostream_formatter {};
+
+template <> struct fmt::formatter<crimson::osd::ScrubSleep>
+  : fmt::ostream_formatter {};
+
+template <> struct fmt::formatter<crimson::osd::ScrubDigestUpdate>
+  : fmt::ostream_formatter {};
+
+template <> struct fmt::formatter<crimson::osd::ScrubSnapMapperRepair>
   : fmt::ostream_formatter {};
 
 #endif

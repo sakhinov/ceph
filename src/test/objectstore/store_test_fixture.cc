@@ -10,6 +10,7 @@
 
 #if defined(WITH_BLUESTORE)
 #include "os/bluestore/BlueStore.h"
+#include "os/bluestore/BlueStore_objects.h"
 #endif
 #include "store_test_fixture.h"
 
@@ -34,14 +35,17 @@ static void rm_r(const string& path)
 
 void StoreTestFixture::SetUp()
 {
-
-  int r = ::mkdir(data_dir.c_str(), 0777);
-  if (r < 0) {
-    r = -errno;
-    cerr << __func__ << ": unable to create " << data_dir << ": " << cpp_strerror(r) << std::endl;
+  // Create a unique temporary directory for this fixture instance so that
+  // tests can safely run in parallel without colliding on the same path.
+  std::string tmpl = type + ".test_temp_dir.XXXXXX";
+  char* tmp = ::mkdtemp(tmpl.data());
+  if (!tmp) {
+    int r = -errno;
+    cerr << __func__ << ": mkdtemp(" << tmpl << ") failed: " << cpp_strerror(r) << std::endl;
+    ASSERT_TRUE(tmp);
   }
-  ASSERT_EQ(0, r);
-
+  data_dir = tmp;
+  store.reset(nullptr);
   store = ObjectStore::create(g_ceph_context,
                               type,
                               data_dir,
@@ -128,4 +132,8 @@ void StoreTestFixture::CloseAndReopen() {
 #endif
   ASSERT_EQ(0, store->mount());
   g_conf().set_safe_to_start_threads();
+}
+
+void StoreTestFixture::RemoveTestObjectStore() {
+  rm_r(data_dir);
 }

@@ -6,12 +6,10 @@ import { Icons } from '~/app/shared/enum/icons.enum';
 import { CdTableAction } from '~/app/shared/models/cd-table-action';
 import { CdTableColumn } from '~/app/shared/models/cd-table-column';
 import { CdTableSelection } from '~/app/shared/models/cd-table-selection';
-import { ModalService } from '~/app/shared/services/modal.service';
-import { MultiClusterFormComponent } from '../multi-cluster-form/multi-cluster-form.component';
 import { TableComponent } from '~/app/shared/datatable/table/table.component';
 import { AuthStorageService } from '~/app/shared/services/auth-storage.service';
 import { Permissions } from '~/app/shared/models/permissions';
-import { CriticalConfirmationModalComponent } from '~/app/shared/components/critical-confirmation-modal/critical-confirmation-modal.component';
+import { DeleteConfirmationModalComponent } from '~/app/shared/components/delete-confirmation-modal/delete-confirmation-modal.component';
 import { NotificationService } from '~/app/shared/services/notification.service';
 import { NotificationType } from '~/app/shared/enum/notification-type.enum';
 import { CellTemplate } from '~/app/shared/enum/cell-template.enum';
@@ -20,13 +18,19 @@ import { Router } from '@angular/router';
 import { CookiesService } from '~/app/shared/services/cookie.service';
 import { Observable, Subscription } from 'rxjs';
 import { SettingsService } from '~/app/shared/api/settings.service';
+import { ModalCdsService } from '~/app/shared/services/modal-cds.service';
+import { ListWithDetails } from '~/app/shared/classes/list-with-details.class';
+import { URLBuilderService } from '~/app/shared/services/url-builder.service';
+const BASE_URL = 'multi-cluster/manage-clusters';
 
 @Component({
   selector: 'cd-multi-cluster-list',
   templateUrl: './multi-cluster-list.component.html',
-  styleUrls: ['./multi-cluster-list.component.scss']
+  styleUrls: ['./multi-cluster-list.component.scss'],
+  standalone: false,
+  providers: [{ provide: URLBuilderService, useValue: new URLBuilderService(BASE_URL) }]
 })
-export class MultiClusterListComponent implements OnInit, OnDestroy {
+export class MultiClusterListComponent extends ListWithDetails implements OnInit, OnDestroy {
   @ViewChild(TableComponent)
   table: TableComponent;
   @ViewChild('urlTpl', { static: true })
@@ -36,7 +40,7 @@ export class MultiClusterListComponent implements OnInit, OnDestroy {
   private subs = new Subscription();
   permissions: Permissions;
   tableActions: CdTableAction[];
-  clusterTokenStatus: object = {};
+  clusterTokenStatus: { [key: string]: any } = {};
   columns: Array<CdTableColumn> = [];
   data: any;
   selection = new CdTableSelection();
@@ -48,6 +52,7 @@ export class MultiClusterListComponent implements OnInit, OnDestroy {
   currentUrl: string;
   icons = Icons;
   managedByConfig$: Observable<any>;
+  prometheusConnectionError: any[] = [];
 
   constructor(
     private multiClusterService: MultiClusterService,
@@ -55,31 +60,33 @@ export class MultiClusterListComponent implements OnInit, OnDestroy {
     public actionLabels: ActionLabelsI18n,
     private notificationService: NotificationService,
     private authStorageService: AuthStorageService,
-    private modalService: ModalService,
     private cookieService: CookiesService,
-    private settingsService: SettingsService
+    private settingsService: SettingsService,
+    private cdsModalService: ModalCdsService,
+    private urlBuilder: URLBuilderService
   ) {
+    super();
     this.tableActions = [
       {
         permission: 'create',
         icon: Icons.add,
         name: this.actionLabels.CONNECT,
-        disable: (selection: CdTableSelection) => this.getDisable('connect', selection),
-        click: () => this.openRemoteClusterInfoModal('connect')
+        disable: (selection: CdTableSelection) => this.getDisable('Connect', selection),
+        routerLink: () => this.urlBuilder.getConnect()
       },
       {
         permission: 'update',
         icon: Icons.edit,
         name: this.actionLabels.EDIT,
         disable: (selection: CdTableSelection) => this.getDisable('edit', selection),
-        click: () => this.openRemoteClusterInfoModal('edit')
+        routerLink: () => this.urlBuilder.getEdit(this.selection.first().name)
       },
       {
         permission: 'update',
         icon: Icons.refresh,
         name: this.actionLabels.RECONNECT,
         disable: (selection: CdTableSelection) => this.getDisable('reconnect', selection),
-        click: () => this.openRemoteClusterInfoModal('reconnect')
+        routerLink: () => this.urlBuilder.getReconnect(this.selection.first().name)
       },
       {
         permission: 'delete',
@@ -94,7 +101,7 @@ export class MultiClusterListComponent implements OnInit, OnDestroy {
 
   ngOnInit(): void {
     this.subs.add(
-      this.multiClusterService.subscribe((resp: object) => {
+      this.multiClusterService.subscribe((resp: any) => {
         if (resp && resp['config']) {
           this.hubUrl = resp['hub_url'];
           this.currentUrl = resp['current_url'];
@@ -109,6 +116,7 @@ export class MultiClusterListComponent implements OnInit, OnDestroy {
                 cluster['ttl']
               );
               cluster['remainingDays'] = this.getRemainingDays(cluster['ttl']);
+              cluster['expiryDate'] = new Date(Date.now() + cluster['ttl']).toLocaleString();
             }
           });
         }
@@ -125,12 +133,12 @@ export class MultiClusterListComponent implements OnInit, OnDestroy {
         prop: 'cluster_connection_status',
         name: $localize`Connection`,
         flexGrow: 2,
-        cellTransformation: CellTemplate.badge,
+        cellTransformation: CellTemplate.tag,
         customTemplateConfig: {
           map: {
-            1: { value: 'DISCONNECTED', class: 'badge-danger' },
-            0: { value: 'CONNECTED', class: 'badge-success' },
-            2: { value: 'CHECKING..', class: 'badge-info' }
+            1: { value: 'DISCONNECTED', class: 'tag-danger' },
+            0: { value: 'CONNECTED', class: 'tag-success' },
+            2: { value: 'CHECKING..', class: 'tag-info' }
           }
         }
       },
@@ -204,30 +212,9 @@ export class MultiClusterListComponent implements OnInit, OnDestroy {
     }
   }
 
-  openRemoteClusterInfoModal(action: string) {
-    const initialState = {
-      clustersData: this.data,
-      action: action,
-      cluster: this.selection.first()
-    };
-    this.bsModalRef = this.modalService.show(MultiClusterFormComponent, initialState, {
-      size: 'xl'
-    });
-    this.bsModalRef.componentInstance.submitAction.subscribe(() => {
-      const currentRoute = this.router.url.split('?')[0];
-      this.multiClusterService.refreshMultiCluster(currentRoute);
-      this.checkClusterConnectionStatus();
-      this.multiClusterService.isClusterAdded(true);
-    });
-  }
-
-  updateSelection(selection: CdTableSelection) {
-    this.selection = selection;
-  }
-
   openDeleteClusterModal() {
     const cluster = this.selection.first();
-    this.modalRef = this.modalService.show(CriticalConfirmationModalComponent, {
+    this.modalRef = this.cdsModalService.show(DeleteConfirmationModalComponent, {
       infoMessage: $localize`Please note that the data for the disconnected cluster will be visible for a duration of ~ 5 minutes. After this period, it will be automatically removed.`,
       actionDescription: $localize`Disconnect`,
       itemDescription: $localize`Cluster`,
@@ -236,7 +223,7 @@ export class MultiClusterListComponent implements OnInit, OnDestroy {
         this.multiClusterService.deleteCluster(cluster['name'], cluster['user']).subscribe(() => {
           this.cookieService.deleteToken(`${cluster['name']}-${cluster['user']}`);
           this.multiClusterService.showPrometheusDelayMessage(true);
-          this.modalRef.close();
+          this.cdsModalService.dismissAll();
           this.notificationService.show(
             NotificationType.success,
             $localize`Disconnected cluster '${cluster['cluster_alias']}'`
@@ -251,15 +238,27 @@ export class MultiClusterListComponent implements OnInit, OnDestroy {
     if (this.hubUrl !== this.currentUrl) {
       return $localize`Please switch to the local-cluster to ${action} a remote cluster`;
     }
-    if (!selection.hasSelection && action !== 'connect') {
+    if (!selection.hasSelection && action !== 'Connect') {
       return $localize`Please select one or more clusters to ${action}`;
     }
     if (selection.hasSingleSelection) {
       const cluster = selection.first();
-      if (cluster['cluster_alias'] === 'local-cluster' && action !== 'connect') {
+      if (cluster['cluster_alias'] === 'local-cluster' && action !== 'Connect') {
         return $localize`Cannot ${action} local cluster`;
       }
     }
     return false;
+  }
+
+  updateSelection(selection: CdTableSelection) {
+    this.selection = selection;
+  }
+
+  setExpandedRow(expandedRow: any) {
+    super.setExpandedRow(expandedRow);
+  }
+
+  refresh() {
+    this.multiClusterService.refresh();
   }
 }

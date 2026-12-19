@@ -1,9 +1,8 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #include "ClusterWatcher.h"
 #include "include/stringify.h"
-#include "common/ceph_json.h"
 #include "common/debug.h"
 #include "common/errno.h"
 #include "cls/rbd/cls_rbd_client.h"
@@ -205,9 +204,8 @@ int ClusterWatcher::resolve_peer_site_config_keys(int64_t pool_id,
         "/" + peer->uuid + "\""
     "}";
 
-  bufferlist in_bl;
   bufferlist out_bl;
-  int r = m_cluster->mon_command(cmd, in_bl, &out_bl, nullptr);
+  int r = m_cluster->mon_command(std::move(cmd), {}, &out_bl, nullptr);
   if (r == -ENOENT || out_bl.length() == 0) {
     return 0;
   } else if (r < 0) {

@@ -1,10 +1,13 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*- 
-// vim: ts=8 sw=2 smarttab ft=cpp
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*- 
+// vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
 #pragma once
 
+#include <optional>
 #include <string>
+#include <vector>
 #include "common/ceph_time.h"
+#include "include/utime.h"
 #include "include/common_fwd.h"
 #include "rgw_notify_event_type.h"
 #include "common/async/yield_context.h"
@@ -47,17 +50,19 @@ struct reservation_t {
   struct topic_t {
     topic_t(const std::string& _configurationId, const rgw_pubsub_topic& _cfg,
             cls_2pc_reservation::id_t _res_id,
-            rgw::notify::EventType _event_type)
+            rgw::notify::EventType _event_type, uint64_t shard_id)
         : configurationId(_configurationId),
           cfg(_cfg),
           res_id(_res_id),
-          event_type(_event_type) {}
+          event_type(_event_type),
+          shard_id(shard_id){}
 
     const std::string configurationId;
     const rgw_pubsub_topic cfg;
     // res_id is reset after topic is committed/aborted
     cls_2pc_reservation::id_t res_id;
     rgw::notify::EventType event_type;
+    uint64_t shard_id; 
   };
 
   const DoutPrefixProvider* const dpp;
@@ -104,10 +109,26 @@ struct reservation_t {
 
 
 
+// the gateway holding a queue shard's lock
+struct rgw_topic_shard_lock {
+  std::string owner;      // the daemon name kept in the lock. empty if the
+                          // lock is held by a gateway old enough not to store
+                          // it, which can happen while an upgrade is ongoing
+  std::string owner_addr;
+  utime_t expiration;
+};
+
+// ownership of a single queue shard, taken from the shard's lock
+struct rgw_topic_shard_owner {
+  std::string shard_name;
+  std::optional<rgw_topic_shard_lock> lock; // unset if no gateway owns it
+};
+
 struct rgw_topic_stats {
   std::size_t queue_reservations; // number of reservations
   uint64_t queue_size;            // in bytes
   uint32_t queue_entries;         // number of entries
+  std::vector<rgw_topic_shard_owner> shard_owners;
 
   void dump(Formatter *f) const;
 };
@@ -132,7 +153,7 @@ int publish_commit(rgw::sal::Object* obj,
 int publish_abort(reservation_t& reservation);
 
 int get_persistent_queue_stats(const DoutPrefixProvider *dpp, librados::IoCtx &rados_ioctx,
-                               const std::string &queue_name, rgw_topic_stats &stats, optional_yield y);
+                               ShardNamesView shards, rgw_topic_stats &stats, optional_yield y);
 
 }
 

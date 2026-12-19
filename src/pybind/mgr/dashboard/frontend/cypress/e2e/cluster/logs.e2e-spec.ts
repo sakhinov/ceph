@@ -39,14 +39,14 @@ describe('Logs page', () => {
     });
 
     it('should show daemon logs as a third tab', () => {
-      logs.getTabText(2).should('eq', 'Daemon Logs');
+      logs.getTabText(2).should('eq', 'Service instance logs');
     });
   });
 
   describe('audit logs respond to pool creation and deletion test', () => {
     it('should create pool and check audit logs reacted', () => {
       pools.navigateTo('create');
-      pools.create(poolname, 8);
+      pools.create(poolname, 8, ['rbd']);
       pools.navigateTo();
       pools.existTableCell(poolname, true);
       logs.checkAuditForPoolFunction(poolname, 'create', hour, minute);
@@ -54,7 +54,7 @@ describe('Logs page', () => {
 
     it('should delete pool and check audit logs reacted', () => {
       pools.navigateTo();
-      pools.delete(poolname);
+      pools.delete(poolname, null, null, true, false, false, true);
       logs.checkAuditForPoolFunction(poolname, 'delete', hour, minute);
     });
   });

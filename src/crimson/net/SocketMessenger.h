@@ -1,5 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
 /*
  * Ceph - scalable distributed file system
  *
@@ -37,7 +38,8 @@ public:
   SocketMessenger(const entity_name_t& myname,
                   const std::string& logic_name,
                   uint32_t nonce,
-                  bool dispatch_only_on_this_shard);
+                  bool dispatch_only_on_this_shard,
+                  bool listen_on_primary_only = false);
 
   ~SocketMessenger() override;
 
@@ -61,6 +63,11 @@ public:
   void set_auth_server(crimson::auth::AuthServer *as) override {
     assert(seastar::this_shard_id() == sid);
     auth_server = as;
+  }
+
+  void set_auth_shard(seastar::shard_id shard) override {
+    assert(seastar::this_shard_id() == sid);
+    auth_shard = shard;
   }
 
   bind_ertr::future<> bind(const entity_addrvec_t& addr) override;
@@ -121,6 +128,11 @@ public:
     return auth_server;
   }
 
+  seastar::shard_id get_auth_shard() const {
+    assert(seastar::this_shard_id() == sid);
+    return auth_shard;
+  }
+
   uint32_t get_global_seq(uint32_t old=0);
 
   void learned_addr(const entity_addr_t &peer_addr_for_me,
@@ -152,6 +164,20 @@ public:
   Interceptor *interceptor = nullptr;
 #endif
 
+  seastar::future<> mark_down(const entity_addr_t& a) final {
+    auto conn = lookup_conn(a);
+    if (conn) {
+      return seastar::smp::submit_to(
+	conn->get_shard_id(),
+	[conn=conn.get()] {
+	conn->mark_down();
+	return seastar::now();
+      }).then([conn] { return seastar::now(); });
+    }
+    return seastar::now();
+  }
+
+  seastar::future<> mark_down_all_ports(const entity_addr_t& a) final;
 private:
   seastar::future<> accept(SocketFRef &&, const entity_addr_t &);
 
@@ -166,11 +192,16 @@ private:
   const std::string logic_name;
   const uint32_t nonce;
   const bool dispatch_only_on_sid;
+  // Bind only on this messenger's shard. Per-reactor messengers must not
+  // listen on every shard: those binds take the same port and the scan
+  // runs out of ms_bind_port_min..max.
+  const bool listen_on_primary_only;
 
   entity_name_t my_name;
   entity_addrvec_t my_addrs;
   crimson::auth::AuthClient* auth_client = nullptr;
   crimson::auth::AuthServer* auth_server = nullptr;
+  seastar::shard_id auth_shard = seastar::this_shard_id();
 
   ShardedServerSocket *listener = nullptr;
   ChainedDispatchers dispatchers;

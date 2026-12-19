@@ -1,11 +1,11 @@
 /* tslint:disable*/
-import { CreateClusterWizardHelper } from '../../cluster/create-cluster.po';
+import { OnboardingHelper } from '../../cluster/create-cluster.po';
 import { HostsPageHelper } from '../../cluster/hosts.po';
 import { ServicesPageHelper } from '../../cluster/services.po';
 /* tslint:enable*/
 
 describe('when cluster creation is completed', () => {
-  const createCluster = new CreateClusterWizardHelper();
+  const onboarding = new OnboardingHelper();
   const services = new ServicesPageHelper();
   const hosts = new HostsPageHelper();
 
@@ -15,18 +15,18 @@ describe('when cluster creation is completed', () => {
     cy.login();
   });
 
-  it('should redirect to dashboard landing page after cluster creation', () => {
-    createCluster.navigateTo();
-    createCluster.createCluster();
+  it('should redirect to overview landing page after adding storage', () => {
+    onboarding.navigateTo();
+    onboarding.onboarding();
 
     // Explicitly skip OSD Creation Step so that it prevents from
     // deploying OSDs to the hosts automatically.
-    cy.get('.nav-link').contains('Create OSDs').click();
-    cy.get('button[aria-label="Skip this step"]').click();
+    onboarding.selectStep('Create OSDs');
+    cy.get('#skipStepBtn').click();
 
-    cy.get('.nav-link').contains('Review').click();
-    cy.get('button[aria-label="Next"]').click();
-    cy.get('cd-dashboard').should('exist');
+    onboarding.selectStep('Review');
+    onboarding.submitStorage();
+    cy.get('cd-overview').should('exist');
   });
 
   describe('Hosts page', () => {
@@ -42,9 +42,9 @@ describe('when cluster creation is completed', () => {
 
     it('should check if monitoring stacks are running on the root host', { retries: 2 }, () => {
       const monitoringStack = ['alertmanager', 'grafana', 'node-exporter', 'prometheus'];
-      hosts.clickTab('cd-host-details', 'ceph-node-00', 'Daemons');
+      hosts.clickHostTab('ceph-node-00', 'Service instances');
       for (const daemon of monitoringStack) {
-        cy.get('cd-host-details').within(() => {
+        cy.get('cd-host-resource-page').within(() => {
           services.checkServiceStatus(daemon);
         });
       }
@@ -57,23 +57,23 @@ describe('when cluster creation is completed', () => {
     });
 
     it('should display inventory', () => {
-      hosts.clickTab('cd-host-details', hostnames[1], 'Physical Disks');
-      cy.get('cd-host-details').within(() => {
+      hosts.clickHostTab(hostnames[1], 'Storage Devices');
+      cy.get('cd-host-resource-page cd-inventory').within(() => {
         hosts.getTableCount('total').should('be.gte', 0);
       });
     });
 
     it('should display daemons', () => {
-      hosts.clickTab('cd-host-details', hostnames[1], 'Daemons');
-      cy.get('cd-host-details').within(() => {
+      hosts.clickHostTab(hostnames[1], 'Service instances');
+      cy.get('cd-host-resource-page cd-service-daemon-list').within(() => {
         hosts.getTableCount('total').should('be.gte', 0);
       });
     });
 
     it('should check if mon daemon is running on all hosts', () => {
       for (const hostname of hostnames) {
-        hosts.clickTab('cd-host-details', hostname, 'Daemons');
-        cy.get('cd-host-details').within(() => {
+        hosts.clickHostTab(hostname, 'Service instances');
+        cy.get('cd-host-resource-page').within(() => {
           services.checkServiceStatus('mon');
         });
       }

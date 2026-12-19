@@ -1,5 +1,5 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*- 
-// vim: ts=8 sw=2 smarttab ft=cpp
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*- 
+// vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
 /*
  * Ceph - scalable distributed file system
@@ -15,6 +15,7 @@
 
 #include "common/ceph_json.h"
 #include "common/strtol.h"
+#include "rgw/async_utils.h"
 #include "rgw_rest.h"
 #include "rgw_op.h"
 #include "rgw_rest_s3.h"
@@ -109,9 +110,9 @@ void RGWOp_MDLog_List::send_response() {
   s->formatter->dump_bool("truncated", truncated);
   {
     s->formatter->open_array_section("entries");
-    for (list<cls_log_entry>::iterator iter = entries.begin();
+    for (auto iter = entries.begin();
 	 iter != entries.end(); ++iter) {
-      cls_log_entry& entry = *iter;
+      auto& entry = *iter;
       static_cast<rgw::sal::RadosStore*>(driver)->ctl()->meta.mgr->dump_log_entry(entry, s->formatter);
       flusher.flush();
     }
@@ -451,7 +452,7 @@ void RGWOp_BILog_List::execute(optional_yield y) {
   send_response();
   do {
     list<rgw_bi_log_entry> entries;
-    int ret = static_cast<rgw::sal::RadosStore*>(driver)->svc()->bilog_rados->log_list(s, bucket->get_info(), log_layout, shard_id,
+    int ret = static_cast<rgw::sal::RadosStore*>(driver)->svc()->bilog_rados->log_list(s, y, bucket->get_info(), log_layout, shard_id,
                                                marker, max_entries - count,
                                                entries, &truncated);
     if (ret < 0) {
@@ -507,7 +508,10 @@ void RGWOp_BILog_List::send_response_end() {
     if (next_log_layout) {
       s->formatter->open_object_section("next_log");
       encode_json("generation", next_log_layout->gen, s->formatter);
-      encode_json("num_shards", rgw::num_shards(next_log_layout->layout.in_index.layout), s->formatter);
+      uint32_t next_num = (next_log_layout->layout.type == rgw::BucketLogType::FIFO)
+          ? rgw::num_shards(next_log_layout->layout.fifo)
+          : rgw::num_shards(next_log_layout->layout.in_index.layout);
+      encode_json("num_shards", next_num, s->formatter);
       s->formatter->close_section(); // next_log
     }
 
@@ -555,20 +559,67 @@ void RGWOp_BILog_Info::execute(optional_yield y) {
   }
 
   map<RGWObjCategory, RGWStorageStats> stats;
-  const auto& index = log_to_index_layout(logs.back());
+  const auto& last_log = logs.back();
 
-  int ret =  bucket->read_stats(s, index, shard_id, &bucket_ver, &master_ver, stats, &max_marker, &syncstopped);
-  if (ret < 0 && ret != -ENOENT) {
-    op_ret = ret;
-    return;
+  if (last_log.layout.type == rgw::BucketLogType::FIFO) {
+    const auto& current_index = bucket->get_info().layout.current_index;
+    ldpp_dout(s, 20) << __func__ << ": FIFO bucket, reading stats from"
+                     << " current_index gen=" << current_index.gen
+                     << " num_shards=" << current_index.layout.normal.num_shards
+                     << dendl;
+    int ret = bucket->read_stats(s, y, current_index, shard_id,
+                                 &bucket_ver, &master_ver, stats,
+                                 &max_marker, &syncstopped);
+    if (ret < 0 && ret != -ENOENT) {
+      op_ret = ret;
+      return;
+    }
+
+    auto rados_store = static_cast<rgw::sal::RadosStore*>(driver);
+    std::map<int, std::string> fifo_markers;
+    ret = rados_store->svc()->bilog_rados->get_log_status(
+        s, bucket->get_info(), last_log, shard_id, &fifo_markers, y);
+    if (ret < 0 && ret != -ENOENT) {
+      op_ret = ret;
+      return;
+    }
+    if (shard_id >= 0) {
+      auto it = fifo_markers.find(shard_id);
+      max_marker = (it != fifo_markers.end()) ? it->second : "";
+    } else {
+      BucketIndexShardsManager mgr;
+      const int n = rgw::num_shards(last_log.layout.fifo);
+      for (int sid = 0; sid < n; ++sid) {
+        auto it = fifo_markers.find(sid);
+        mgr.add(sid, it != fifo_markers.end() ? it->second : "");
+      }
+      mgr.to_string(&max_marker);
+    }
+    // syncstopped reflects whether bucket sync disable is active.
+    syncstopped = !bucket->get_info().datasync_flag_enabled();
+  } else {
+    const auto& index = log_to_index_layout(last_log);
+    ldpp_dout(s, 20) << __func__ << ": InIndex bucket, reading stats from"
+                     << " index gen=" << index.gen
+                     << " num_shards=" << index.layout.normal.num_shards
+                     << dendl;
+    int ret = bucket->read_stats(s, y, index, shard_id,
+                                 &bucket_ver, &master_ver, stats,
+                                 &max_marker, &syncstopped);
+    if (ret < 0 && ret != -ENOENT) {
+      op_ret = ret;
+      return;
+    }
   }
 
   oldest_gen = logs.front().gen;
   latest_gen = logs.back().gen;
 
   for (auto& log : logs) {
-      uint32_t num_shards = rgw::num_shards(log.layout.in_index.layout);
-      generations.push_back({log.gen, num_shards});
+    uint32_t num_shards = (log.layout.type == rgw::BucketLogType::FIFO)
+        ? rgw::num_shards(log.layout.fifo)
+        : rgw::num_shards(log.layout.in_index.layout);
+    generations.push_back({log.gen, num_shards});
   }
 }
 
@@ -641,7 +692,7 @@ void RGWOp_BILog_Delete::execute(optional_yield y) {
     return;
   }
 
-  op_ret = bilog_trim(this, static_cast<rgw::sal::RadosStore*>(driver),
+  op_ret = bilog_trim(this, y, static_cast<rgw::sal::RadosStore*>(driver),
 		      bucket->get_info(), gen, shard_id,
 		      start_marker, end_marker);
   if (op_ret < 0) {
@@ -688,9 +739,24 @@ void RGWOp_DATALog_List::execute(optional_yield y) {
 
   // Note that last_marker is updated to be the marker of the last
   // entry listed
-  op_ret = static_cast<rgw::sal::RadosStore*>(driver)->svc()->
-    datalog_rados->list_entries(this, shard_id, max_entries, entries,
-				marker, &last_marker, &truncated, y);
+  auto store = static_cast<rgw::sal::RadosStore*>(driver);
+  op_ret = rgw::run_coro(
+    this,
+    store->get_io_context(),
+    store->svc()->datalog_rados->list_entries(this, shard_id,
+					      max_entries, marker),
+    std::tie(entries, last_marker, truncated),
+    "RGWDataChangesLog::list_entries", y);
+
+
+  RGWDataChangesLogInfo info;
+  op_ret = rgw::run_coro(
+    this,
+    store->get_io_context(),
+    store->svc()->datalog_rados->get_info(this, shard_id),
+    info, "RGWDataChangesLog::get_info", y);
+
+  last_update = info.last_update;
 }
 
 void RGWOp_DATALog_List::send_response() {
@@ -703,6 +769,8 @@ void RGWOp_DATALog_List::send_response() {
 
   s->formatter->open_object_section("log_entries");
   s->formatter->dump_string("marker", last_marker);
+  utime_t lu(last_update);
+  encode_json("last_update", lu, s->formatter);
   s->formatter->dump_bool("truncated", truncated);
   {
     s->formatter->open_array_section("entries");
@@ -748,8 +816,10 @@ void RGWOp_DATALog_ShardInfo::execute(optional_yield y) {
     return;
   }
 
-  op_ret = static_cast<rgw::sal::RadosStore*>(driver)->svc()->
-    datalog_rados->get_info(this, shard_id, &info, y);
+  auto store = static_cast<rgw::sal::RadosStore*>(driver);
+  op_ret = rgw::run_coro(this, store->get_io_context(),
+			 store->svc()->datalog_rados->get_info(this, shard_id),
+			 info, "RGWDataChangesLog::get_info", y);
 }
 
 void RGWOp_DATALog_ShardInfo::send_response() {
@@ -898,8 +968,11 @@ void RGWOp_DATALog_Delete::execute(optional_yield y) {
     return;
   }
 
-  op_ret = static_cast<rgw::sal::RadosStore*>(driver)->svc()->
-    datalog_rados->trim_entries(this, shard_id, marker, y);
+  auto store = static_cast<rgw::sal::RadosStore*>(driver);
+  op_ret = rgw::run_coro(
+    this, store->get_io_context(),
+    store->svc()->datalog_rados->trim_entries(this, shard_id, marker),
+    "RGWDataChangesLog::trim_entries", y);
 }
 
 // not in header to avoid pulling in rgw_sync.h
@@ -1061,7 +1134,7 @@ void RGWOp_BILog_Status::execute(optional_yield y)
 
     if (!pipe.dest.bucket) {
       /* Uh oh, something went wrong */
-      ldpp_dout(this, 20) << "ERROR: RGWOp_BILog_Status::execute(optional_yield y): BUG: pipe.dest.bucket was not initialized" << pipe << dendl;
+      ldpp_dout(this, 0) << "ERROR: RGWOp_BILog_Status::execute(optional_yield y): BUG: pipe.dest.bucket was not initialized" << pipe << dendl;
       op_ret = -EIO;
       return;
     }

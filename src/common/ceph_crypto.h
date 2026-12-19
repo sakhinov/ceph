@@ -1,4 +1,4 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 #ifndef CEPH_CRYPTO_H
 #define CEPH_CRYPTO_H
 
@@ -7,6 +7,7 @@
 
 #include "include/common_fwd.h"
 #include "include/buffer.h"
+#include "include/sha_digest.h"
 #include "include/types.h"
 
 #define CEPH_CRYPTO_MD5_DIGESTSIZE 16
@@ -16,6 +17,7 @@
 #define CEPH_CRYPTO_SHA256_DIGESTSIZE 32
 #define CEPH_CRYPTO_HMACSHA512_DIGESTSIZE 64
 #define CEPH_CRYPTO_SHA512_DIGESTSIZE 64
+#define CEPH_CRYPTO_HMACSHA512_DIGESTSIZE 64
 
 #include <openssl/evp.h>
 #include <openssl/ossl_typ.h>
@@ -90,7 +92,6 @@ namespace TOPNSPC::crypto {
         static constexpr size_t digest_size = CEPH_CRYPTO_SHA512_DIGESTSIZE;
         SHA512 () : OpenSSLDigest(EVP_sha512()) { }
     };
-
 
 # if OPENSSL_VERSION_NUMBER < 0x10100000L
   class HMAC {
@@ -202,6 +203,7 @@ namespace TOPNSPC::crypto {
   using ssl::SHA1;
   using ssl::SHA512;
 
+  using ssl::HMACSHA512;
   using ssl::HMACSHA256;
   using ssl::HMACSHA1;
   using ssl::HMACSHA512;

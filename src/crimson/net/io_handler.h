@@ -1,10 +1,13 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #pragma once
 
+#include <atomic>
 #include <vector>
 
+#include <seastar/core/lowres_clock.hh>
+#include <seastar/core/timer.hh>
 #include <seastar/util/later.hh>
 
 #include "crimson/common/gated.h"
@@ -124,7 +127,7 @@ public:
  */
 public:
   seastar::shard_id get_shard_id() const final {
-    return shard_states->get_shard_id();
+    return current_sid;
   }
 
   bool is_connected() const final {
@@ -200,7 +203,6 @@ public:
    * io behavior accordingly.
    */
   enum class io_state_t : uint8_t {
-    none,    // no IO is possible as the connection is not available to the user yet.
     delay,   // IO is delayed until open.
     open,    // Dispatch In and Out concurrently.
     drop,    // Drop IO as the connection is closed.
@@ -255,7 +257,7 @@ public:
   class shard_states_t {
   public:
     shard_states_t(seastar::shard_id _sid, io_state_t state)
-      : sid{_sid}, io_state{state} {}
+      : sid{_sid}, io_state{state}, gate{_sid} {}
 
     seastar::shard_id get_shard_id() const {
       return sid;
@@ -277,8 +279,22 @@ public:
           ceph_assert_always(!out_exit_dispatching.has_value());
           out_exit_dispatching = seastar::promise<>();
         }
+        ack_timer.cancel();
       }
       io_state = new_state;
+    }
+
+    // Armed only while open, so the timer is idle by the time these states
+    // are replaced (to_new_sid()) or closed. A no-op if already armed: the
+    // callback re-arms if the ack became owed later than it expected.
+    template <typename Func>
+    void arm_ack_timer(seastar::lowres_clock::time_point when, Func &&func) {
+      assert(seastar::this_shard_id() == sid);
+      assert(io_state == io_state_t::open);
+      if (!ack_timer.armed()) {
+        ack_timer.set_callback(std::forward<Func>(func));
+        ack_timer.arm(when);
+      }
     }
 
     seastar::future<> wait_state_change() {
@@ -309,7 +325,7 @@ public:
       in_exit_dispatching = std::nullopt;
     }
 
-    bool try_enter_out_dispatching() {
+    bool try_enter_out_dispatching(SocketConnection &conn) {
       assert(seastar::this_shard_id() == sid);
       if (out_dispatching) {
         // already dispatching out
@@ -327,9 +343,15 @@ public:
         // do not dispatch out
         return false;
       default:
-        ceph_abort("impossible");
+        abort_wrong_io_state(conn);
       }
     }
+
+    // defined out of line: logging io_state_t here, inside IOHandler, would
+    // instantiate fmt::formatter<io_state_t> before it is declared (it can
+    // only be declared after IOHandler). only this impossible-state path
+    // formats it, so keep the hot switch inline and move the abort out.
+    [[noreturn]] void abort_wrong_io_state(SocketConnection &conn);
 
     void notify_out_dispatching_stopped(
         const char *what, SocketConnection &conn);
@@ -347,6 +369,7 @@ public:
     seastar::future<> close() {
       assert(seastar::this_shard_id() == sid);
       assert(!gate.is_closed());
+      ack_timer.cancel();
       return gate.close();
     }
 
@@ -381,6 +404,7 @@ public:
     bool out_dispatching = false;
     std::optional<seastar::promise<>> out_exit_dispatching;
     std::optional<seastar::promise<>> in_exit_dispatching;
+    seastar::timer<seastar::lowres_clock> ack_timer;
   };
 
   void do_set_io_state(
@@ -419,7 +443,7 @@ public:
 
   bool is_out_queued() const {
     return (!out_pending_msgs.empty() ||
-            ack_left > 0 ||
+            ack_due ||
             need_keepalive ||
             next_keepalive_ack.has_value());
   }
@@ -445,6 +469,14 @@ public:
 #else
   ceph::bufferlist
 #endif
+  /**
+   * Encode and drain pending outgoing messages into a single bufferlist
+   * for a batched socket write. Stops early when the accumulated number
+   * of buffer fragments reaches crimson_osd_max_send_buffers to prevent
+   * overflowing seastar's uint16_t packet fragment
+   * counter. Un-swept messages remain in the queue and are picked up
+   * by the next do_out_dispatch() iteration.
+   */
   sweep_out_pending_msgs_to_sent(
       bool require_keepalive,
       std::optional<utime_t> maybe_keepalive_ack,
@@ -455,6 +487,16 @@ public:
   void notify_out_dispatch();
 
   void ack_out_sent(seq_num_t seq);
+
+  // a message was read: defer its ack, or make an ack frame due
+  void note_ack_owed(std::size_t msg_size);
+
+  void on_ack_timer();
+
+  void set_ack_due();
+
+  // the ack was written, or is no longer needed
+  void clear_ack_owed();
 
   seastar::future<> read_message(
       shard_states_t &ctx,
@@ -467,6 +509,9 @@ public:
 
 private:
   shard_states_ref_t shard_states;
+
+  // the shard of shard_states, which can be read from any core
+  std::atomic<seastar::shard_id> current_sid;
 
   proto_crosscore_ordering_t proto_crosscore;
 
@@ -510,7 +555,19 @@ private:
 
   std::optional<utime_t> next_keepalive_ack = std::nullopt;
 
+  // Every outgoing message carries the ack in its header (ack_seq), so the
+  // messages read since the last write are acked by whatever is written
+  // next. A standalone ack frame becomes due only if nothing is written for
+  // ack_delay, or the unacked messages or bytes reach their limits.
   uint64_t ack_left = 0;
+  uint64_t ack_left_bytes = 0;
+  bool ack_due = false;
+  // when ack_left last became non-zero
+  seastar::lowres_clock::time_point ack_owed_since;
+  // crimson_msgr_ack_*, read when the connection is created
+  const std::chrono::milliseconds ack_delay;
+  const uint64_t ack_max_pending_msgs;
+  const uint64_t ack_max_pending_bytes;
 
   bool need_notify_out = false;
 
@@ -541,7 +598,7 @@ struct fmt::formatter<crimson::net::io_handler_state> {
   }
 
   template <typename FormatContext>
-  auto format(crimson::net::io_handler_state state, FormatContext& ctx) {
+  auto format(crimson::net::io_handler_state state, FormatContext& ctx) const {
     return fmt::format_to(
         ctx.out(),
         "io(in_seq={}, is_out_queued={}, has_out_sent={})",
@@ -555,13 +612,10 @@ template <>
 struct fmt::formatter<crimson::net::IOHandler::io_state_t>
   : fmt::formatter<std::string_view> {
   template <typename FormatContext>
-  auto format(crimson::net::IOHandler::io_state_t state, FormatContext& ctx) {
+  auto format(crimson::net::IOHandler::io_state_t state, FormatContext& ctx) const {
     using enum crimson::net::IOHandler::io_state_t;
     std::string_view name;
     switch (state) {
-    case none:
-      name = "none";
-      break;
     case delay:
       name = "delay";
       break;
@@ -574,6 +628,8 @@ struct fmt::formatter<crimson::net::IOHandler::io_state_t>
     case switched:
       name = "switched";
       break;
+    default:
+      name = "undefined";
     }
     return formatter<string_view>::format(name, ctx);
   }

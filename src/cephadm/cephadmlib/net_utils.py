@@ -3,14 +3,16 @@
 import errno
 import fcntl
 import ipaddress
+import json
 import logging
 import os
 import re
 import socket
 import struct
 
-from typing import Dict, Tuple, List
+from typing import Dict, List, Optional, Tuple
 
+from .call_wrappers import call, CallVerbosity
 from .context import CephadmContext
 from .exceptions import Error, PortOccupiedError
 from .file_utils import read_file
@@ -22,14 +24,24 @@ class EndPoint:
     """EndPoint representing an ip:port format"""
 
     def __init__(self, ip: str, port: int) -> None:
-        self.ip = ip
+        self.ip = ip.strip('[]')  # normalize: always store bare IP
         self.port = port
+        self.is_ipv4 = True
+        try:
+            if self.ip and ipaddress.ip_network(self.ip).version == 6:
+                self.is_ipv4 = False
+        except Exception:
+            logger.exception('Failed to check ip address version')
 
     def __str__(self) -> str:
-        return f'{self.ip}:{self.port}'
+        if self.is_ipv4:
+            return f'{self.ip}:{self.port}'
+        return f'[{self.ip}]:{self.port}'
 
     def __repr__(self) -> str:
-        return f'{self.ip}:{self.port}'
+        if self.is_ipv4:
+            return f'{self.ip}:{self.port}'
+        return f'[{self.ip}]:{self.port}'
 
 
 def attempt_bind(ctx, s, address, port):
@@ -297,7 +309,61 @@ def build_addrv_params(addrv: List[EndPoint]) -> str:
         else:
             ver = 'v2'  # default mon protocol version if port is not provided
             logger.warning(f'Using msgr2 protocol for unrecognized port {ep}')
-        addr_arg_list.append(f'{ver}:{ep.ip}:{ep.port}')
+        ip = wrap_ipv6(ep.ip) if is_ipv6(ep.ip) else ep.ip
+        addr_arg_list.append(f'{ver}:{ip}:{ep.port}')
 
     addr_arg = '[{0}]'.format(','.join(addr_arg_list))
     return addr_arg
+
+
+def get_route_interface(
+    ctx: CephadmContext, addr: str, ipv6: bool
+) -> Tuple[str, Optional[int]]:
+    """Determine the outgoing network interface and optional route MTU for a target address."""
+    cmd = (
+        ['ip', '-6', '-j', 'route', 'get', addr]
+        if ipv6
+        else ['ip', '-j', 'route', 'get', addr]
+    )
+    out, err, code = call(
+        ctx, cmd, verbosity=CallVerbosity.QUIET_UNLESS_ERROR
+    )
+    if code:
+        raise Error(
+            f'Unable to determine source interface to reach {addr}: '
+            f'ip route command failed: {err or out}'
+        )
+    try:
+        routes = json.loads(out)
+    except (json.JSONDecodeError, TypeError) as e:
+        raise Error(
+            f'Unable to determine source interface to reach {addr}: '
+            f'invalid JSON from ip route: {e}'
+        )
+    if not isinstance(routes, list) or not routes:
+        raise Error(
+            f'Unable to determine source interface to reach {addr}: '
+            'no route was returned'
+        )
+    if not isinstance(routes[0], dict):
+        raise Error(
+            f'Unable to determine source interface to reach {addr}: '
+            'unexpected route data'
+        )
+    route = routes[0]
+    dev = route.get('dev')
+    if not dev:
+        raise Error(
+            f'Unable to determine source interface to reach {addr}: '
+            'route does not contain a network interface'
+        )
+    if route.get('type') == 'local' or dev == 'lo':
+        return 'lo', None
+    # ip -j route get reports a route-level mtu when one is set explicitly or a
+    # PMTU has been cached; surface it so callers can prefer it over the NIC MTU.
+    route_mtu = route.get('mtu')
+    try:
+        route_mtu = int(route_mtu) if route_mtu is not None else None
+    except (TypeError, ValueError):
+        route_mtu = None
+    return dev, route_mtu

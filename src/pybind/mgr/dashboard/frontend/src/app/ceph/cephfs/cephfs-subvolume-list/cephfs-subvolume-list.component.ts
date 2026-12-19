@@ -18,7 +18,6 @@ import { CdTableColumn } from '~/app/shared/models/cd-table-column';
 import { CdTableFetchDataContext } from '~/app/shared/models/cd-table-fetch-data-context';
 import { CdTableSelection } from '~/app/shared/models/cd-table-selection';
 import { CephfsSubvolume } from '~/app/shared/models/cephfs-subvolume.model';
-import { ModalService } from '~/app/shared/services/modal.service';
 import { CephfsSubvolumeFormComponent } from '../cephfs-subvolume-form/cephfs-subvolume-form.component';
 import { AuthStorageService } from '~/app/shared/services/auth-storage.service';
 import { Permissions } from '~/app/shared/models/permissions';
@@ -28,16 +27,27 @@ import { NgbModalRef } from '@ng-bootstrap/ng-bootstrap';
 import { FormControl } from '@angular/forms';
 import { CdFormGroup } from '~/app/shared/forms/cd-form-group';
 import { CdForm } from '~/app/shared/forms/cd-form';
-import { CriticalConfirmationModalComponent } from '~/app/shared/components/critical-confirmation-modal/critical-confirmation-modal.component';
+import { DeleteConfirmationModalComponent } from '~/app/shared/components/delete-confirmation-modal/delete-confirmation-modal.component';
 import { CephfsSubvolumeGroupService } from '~/app/shared/api/cephfs-subvolume-group.service';
 import { CephfsSubvolumeGroup } from '~/app/shared/models/cephfs-subvolume-group.model';
 import { CephfsMountDetailsComponent } from '../cephfs-mount-details/cephfs-mount-details.component';
 import { HealthService } from '~/app/shared/api/health.service';
+import _ from 'lodash';
+import { ModalCdsService } from '~/app/shared/services/modal-cds.service';
+import { DEFAULT_SUBVOLUME_GROUP } from '~/app/shared/constants/cephfs.constant';
+import { DeletionImpact } from '~/app/shared/enum/delete-confirmation-modal-impact.enum';
+import {
+  createRecreateAction,
+  getUnmanagedDisable,
+  UNMANAGED_STATE,
+  unmanagedRecreateHint
+} from '../cephfs-utils';
 
 @Component({
   selector: 'cd-cephfs-subvolume-list',
   templateUrl: './cephfs-subvolume-list.component.html',
-  styleUrls: ['./cephfs-subvolume-list.component.scss']
+  styleUrls: ['./cephfs-subvolume-list.component.scss'],
+  standalone: false
 })
 export class CephfsSubvolumeListComponent extends CdForm implements OnInit, OnChanges {
   @ViewChild('quotaUsageTpl', { static: true })
@@ -82,10 +92,13 @@ export class CephfsSubvolumeListComponent extends CdForm implements OnInit, OnCh
 
   activeGroupName: string = '';
 
+  unmanagedState = UNMANAGED_STATE;
+  unmanagedHint = unmanagedRecreateHint($localize`subvolume`);
+
   constructor(
     private cephfsSubVolumeService: CephfsSubvolumeService,
     private actionLabels: ActionLabelsI18n,
-    private modalService: ModalService,
+    private modalService: ModalCdsService,
     private authStorageService: AuthStorageService,
     private taskWrapper: TaskWrapperService,
     private cephfsSubvolumeGroupService: CephfsSubvolumeGroupService,
@@ -107,9 +120,9 @@ export class CephfsSubvolumeListComponent extends CdForm implements OnInit, OnCh
         name: $localize`Data Pool`,
         prop: 'info.data_pool',
         flexGrow: 0.7,
-        cellTransformation: CellTemplate.badge,
+        cellTransformation: CellTemplate.tag,
         customTemplateConfig: {
-          class: 'badge-background-primary'
+          class: 'tag-background-primary'
         }
       },
       {
@@ -146,24 +159,43 @@ export class CephfsSubvolumeListComponent extends CdForm implements OnInit, OnCh
         icon: Icons.add,
         click: () => this.openModal()
       },
+      createRecreateAction(this.actionLabels, () => this.openModal(false, true)),
       {
         name: this.actionLabels.EDIT,
         permission: 'update',
         icon: Icons.edit,
-        click: () => this.openModal(true)
+        click: () => this.openModal(true),
+        disable: (selection: CdTableSelection) =>
+          getUnmanagedDisable(selection, $localize`subvolume`)
       },
       {
         name: this.actionLabels.ATTACH,
         permission: 'read',
         icon: Icons.bars,
-        disable: () => !this.selection?.hasSelection,
+        disable: (selection: CdTableSelection) =>
+          getUnmanagedDisable(selection, $localize`subvolume`),
         click: () => this.showAttachInfo()
+      },
+      {
+        name: this.actionLabels.NFS_EXPORT,
+        permission: 'create',
+        icon: Icons.nfsExport,
+        routerLink: () => [
+          '/cephfs/nfs/create',
+          this.fsName,
+          _.isEmpty(this.activeGroupName) ? DEFAULT_SUBVOLUME_GROUP : this.activeGroupName,
+          { subvolume: this.selection?.first()?.name }
+        ],
+        disable: (selection: CdTableSelection) =>
+          getUnmanagedDisable(selection, $localize`subvolume`)
       },
       {
         name: this.actionLabels.REMOVE,
         permission: 'delete',
         icon: Icons.destroy,
-        click: () => this.removeSubVolumeModal()
+        click: () => this.removeSubVolumeModal(),
+        disable: (selection: CdTableSelection) =>
+          getUnmanagedDisable(selection, $localize`subvolume`)
       }
     ];
 
@@ -206,27 +238,24 @@ export class CephfsSubvolumeListComponent extends CdForm implements OnInit, OnCh
         this.modalRef = this.modalService.show(CephfsMountDetailsComponent, {
           onSubmit: () => this.modalRef.close(),
           mountData: {
-            fsId: clusterId,
+            clusterFSID: clusterId,
             fsName: this.fsName,
-            rootPath: selectedSubVolume.info.path
+            path: selectedSubVolume.info.path
           }
         });
       }
     });
   }
 
-  openModal(edit = false) {
-    this.modalService.show(
-      CephfsSubvolumeFormComponent,
-      {
-        fsName: this.fsName,
-        subVolumeName: this.selection?.first()?.name,
-        subVolumeGroupName: this.activeGroupName,
-        pools: this.pools,
-        isEdit: edit
-      },
-      { size: 'lg' }
-    );
+  openModal(edit = false, recreate = false) {
+    this.modalService.show(CephfsSubvolumeFormComponent, {
+      fsName: this.fsName,
+      subVolumeName: this.selection?.first()?.name,
+      subVolumeGroupName: this.activeGroupName,
+      pools: this.pools,
+      isEdit: edit,
+      isRecreate: recreate
+    });
   }
 
   removeSubVolumeModal() {
@@ -235,8 +264,9 @@ export class CephfsSubvolumeListComponent extends CdForm implements OnInit, OnCh
     });
     this.errorMessage = '';
     this.selectedName = this.selection.first().name;
-    this.modalRef = this.modalService.show(CriticalConfirmationModalComponent, {
-      actionDescription: 'Remove',
+    this.modalService.show(DeleteConfirmationModalComponent, {
+      impact: DeletionImpact.high,
+      actionDescription: 'remove',
       itemNames: [this.selectedName],
       itemDescription: 'Subvolume',
       childFormGroup: this.removeForm,
@@ -253,7 +283,7 @@ export class CephfsSubvolumeListComponent extends CdForm implements OnInit, OnCh
             )
           })
           .subscribe({
-            complete: () => this.modalRef.close(),
+            complete: () => this.modalService.dismissAll(),
             error: (error) => {
               this.modalRef.componentInstance.stopLoadingSpinner();
               this.errorMessage = error.error.detail;

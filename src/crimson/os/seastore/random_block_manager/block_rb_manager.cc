@@ -1,5 +1,5 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #include <sys/mman.h>
 #include <string.h>
@@ -16,34 +16,29 @@ SET_SUBSYS(seastore_device);
 
 namespace crimson::os::seastore {
 
-device_config_t get_rbm_ephemeral_device_config(
-    std::size_t index, std::size_t num_devices)
+device_spec_t get_rbm_ephemeral_device_spec(
+  device_id_t id)
 {
-  assert(num_devices > index);
   magic_t magic = 0xfffa;
-  auto type = device_type_t::RANDOM_BLOCK_EPHEMERAL;
-  bool is_major_device;
-  secondary_device_set_t secondary_devices;
-  if (index == 0) {
-    is_major_device = true;
-    for (std::size_t secondary_index = index + 1;
-         secondary_index < num_devices;
-         ++secondary_index) {
-      device_id_t secondary_id = static_cast<device_id_t>(secondary_index);
-      secondary_devices.insert({
-        secondary_index, device_spec_t{magic, type, secondary_id}
-      });
-    }
-  } else { // index > 0
-    is_major_device = false;
-  }
+  return device_spec_t{
+    magic,
+    device_type_t::EPHEMERAL_MAIN,
+    backend_type_t::RANDOM_BLOCK,
+    id};
+}
 
-  device_id_t id = static_cast<device_id_t>(DEVICE_ID_RANDOM_BLOCK_MIN + index);
+device_config_t get_rbm_ephemeral_device_config(
+  device_id_t id,
+  device_set_t cache_devices,
+  device_set_t data_devices,
+  bool is_major_device)
+{
   seastore_meta_t meta = {};
   return {is_major_device,
-          device_spec_t{magic, type, id},
+          get_rbm_ephemeral_device_spec(id),
           meta,
-          secondary_devices};
+          cache_devices,
+          data_devices};
 }
 
 paddr_t BlockRBManager::alloc_extent(size_t size)
@@ -66,11 +61,13 @@ paddr_t BlockRBManager::alloc_extent(size_t size)
 }
 
 BlockRBManager::allocate_ret_bare
-BlockRBManager::alloc_extents(size_t size)
+BlockRBManager::alloc_extents(size_t size, paddr_t hint)
 {
   LOG_PREFIX(BlockRBManager::alloc_extents);
   assert(allocator);
-  auto alloc = allocator->alloc_extents(size);
+  rbm_abs_addr rbm_hint =
+    (hint == P_ADDR_NULL ? 0 : convert_paddr_to_abs_addr(hint));
+  auto alloc = allocator->alloc_extents(size, rbm_hint);
   if (!alloc) {
     return {};
   }
@@ -115,42 +112,46 @@ BlockRBManager::open_ertr::future<> BlockRBManager::open()
   return open_ertr::now();
 }
 
-BlockRBManager::write_ertr::future<> BlockRBManager::write(
-  paddr_t paddr,
-  bufferptr &bptr)
-{
-  LOG_PREFIX(BlockRBManager::write);
-  ceph_assert(device);
-  rbm_abs_addr addr = convert_paddr_to_abs_addr(paddr);
+bool BlockRBManager::check_valid_range(rbm_abs_addr addr, bufferptr &bptr) {
+  LOG_PREFIX(BlockRBManager::check_valid_range);
   rbm_abs_addr start = device->get_shard_start();
   rbm_abs_addr end = device->get_shard_end();
   if (addr < start || addr + bptr.length() > end) {
     ERROR("out of range: start {}, end {}, addr {}, length {}",
       start, end, addr, bptr.length());
-    return crimson::ct_error::erange::make();
+    return false;
   }
-  bufferptr bp = bufferptr(ceph::buffer::create_page_aligned(bptr.length()));
-  bp.copy_in(0, bptr.length(), bptr.c_str());
-  return device->write(
+  return true;
+}
+
+BlockRBManager::write_ertr::future<> BlockRBManager::write(
+  paddr_t paddr,
+  bufferptr bptr)
+{
+  ceph_assert(device);
+  ceph_assert(bptr.is_page_aligned());
+  rbm_abs_addr addr = convert_paddr_to_abs_addr(paddr);
+  if (!check_valid_range(addr, bptr)) {
+    co_return co_await write_ertr::future<>(
+      crimson::ct_error::erange::make());
+  }
+  co_return co_await device->write(
     addr,
-    std::move(bp));
+    std::move(bptr));
 }
 
 BlockRBManager::read_ertr::future<> BlockRBManager::read(
   paddr_t paddr,
   bufferptr &bptr)
 {
-  LOG_PREFIX(BlockRBManager::read);
   ceph_assert(device);
+  ceph_assert(bptr.is_page_aligned());
   rbm_abs_addr addr = convert_paddr_to_abs_addr(paddr);
-  rbm_abs_addr start = device->get_shard_start();
-  rbm_abs_addr end = device->get_shard_end();
-  if (addr < start || addr + bptr.length() > end) {
-    ERROR("out of range: start {}, end {}, addr {}, length {}",
-      start, end, addr, bptr.length());
-    return crimson::ct_error::erange::make();
+  if (!check_valid_range(addr, bptr)) {
+    co_return co_await read_ertr::future<>(
+      crimson::ct_error::erange::make());
   }
-  return device->read(
+  co_return co_await device->read(
     addr,
     bptr);
 }
@@ -159,7 +160,7 @@ BlockRBManager::close_ertr::future<> BlockRBManager::close()
 {
   ceph_assert(device);
   allocator->close();
-  return device->close();
+  co_return co_await device->close();
 }
 
 BlockRBManager::write_ertr::future<> BlockRBManager::write(
@@ -170,14 +171,14 @@ BlockRBManager::write_ertr::future<> BlockRBManager::write(
   ceph_assert(device);
   bufferptr bptr;
   try {
-    bptr = bufferptr(ceph::buffer::create_page_aligned(bl.length()));
+    bptr = bufferptr(device->alloc_io_buffer(bl.length()));
     auto iter = bl.cbegin();
     iter.copy(bl.length(), bptr.c_str());
   } catch (const std::exception &e) {
     DEBUG("write: exception creating aligned buffer {}", e);
     ceph_assert(0 == "unhandled exception");
   }
-  return device->write(
+  co_return co_await device->write(
     addr,
     std::move(bptr));
 }
@@ -186,10 +187,10 @@ BlockRBManager::write_ertr::future<> BlockRBManager::write(
 void BlockRBManager::prefill_fragmented_device()
 {
   LOG_PREFIX(BlockRBManager::prefill_fragmented_device);
-  // the first 2 blocks must be allocated to lba root
+  // the first 3 blocks must be allocated to lba root
   // and backref root during mkfs
-  for (size_t block = get_block_size() * 2;
-      block <= get_size() - get_block_size() * 2;
+  for (size_t block = get_block_size() * 3;
+      block <= get_size() - get_block_size() * 3;
       block += get_block_size() * 2) {
     DEBUG("marking {}~{} used",
       get_start_rbm_addr() + block,
@@ -200,27 +201,5 @@ void BlockRBManager::prefill_fragmented_device()
   }
 }
 #endif
-
-std::ostream &operator<<(std::ostream &out, const rbm_metadata_header_t &header)
-{
-  out << " rbm_metadata_header_t(size=" << header.size
-       << ", block_size=" << header.block_size
-       << ", feature=" << header.feature
-       << ", journal_size=" << header.journal_size
-       << ", crc=" << header.crc
-       << ", config=" << header.config
-       << ", shard_num=" << header.shard_num;
-  for (auto p : header.shard_infos) {
-    out << p;
-  }
-  return out << ")";
-}
-
-std::ostream &operator<<(std::ostream &out, const rbm_shard_info_t &shard)
-{
-  out << " rbm_shard_info_t(size=" << shard.size
-      << ", start_offset=" << shard.start_offset;
-  return out << ")";
-}
 
 }

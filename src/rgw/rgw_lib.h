@@ -1,5 +1,5 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab ft=cpp
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
 #pragma once
 
@@ -40,8 +40,8 @@ namespace rgw {
 
     void set_fe(RGWLibFrontend* fe);
 
-    int init();
-    int init(std::vector<const char *>& args);
+    int init(ProtocolType protocol_type);
+    int init(std::vector<const char *>& args, ProtocolType protocol_type);
     int stop();
   };
 

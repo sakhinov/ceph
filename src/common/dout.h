@@ -1,5 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
 /*
  * Ceph - scalable distributed file system
  *
@@ -16,20 +17,26 @@
 #ifndef CEPH_DOUT_H
 #define CEPH_DOUT_H
 
+#include <fmt/core.h> // for FMT_VERSION
+#if FMT_VERSION >= 90000
+#include <fmt/ostream.h>
+#endif
+
+#include <ostream>
 #include <type_traits>
 
+#include "common/CanHasPrint.h"
 #include "include/ceph_assert.h"
 #include "include/common_fwd.h"
-#if defined(WITH_SEASTAR) && !defined(WITH_ALIEN)
+#ifdef WITH_CRIMSON
 #include <seastar/util/log.hh>
 #include "crimson/common/log.h"
 #include "crimson/common/config_proxy.h"
+#include <sstream>
 #else
 #include "global/global_context.h"
 #include "common/ceph_context.h"
 #include "common/config.h"
-#include "common/likely.h"
-#include "common/Clock.h"
 #include "log/Log.h"
 #endif
 
@@ -41,18 +48,6 @@ class _bad_endl_use_dendl_t { public: _bad_endl_use_dendl_t(int) {} };
 static const _bad_endl_use_dendl_t endl = 0;
 inline std::ostream& operator<<(std::ostream& out, _bad_endl_use_dendl_t) {
   ceph_abort_msg("you are using the wrong endl.. use std::endl or dendl");
-  return out;
-}
-
-template<typename T>
-concept HasPrint = requires(T t, std::ostream& u) {
-  { t.print(u) } -> std::same_as<void>;
-};
-
-template<typename T> requires HasPrint<T>
-static inline std::ostream& operator<<(std::ostream& out, T&& t)
-{
-  t.print(out);
   return out;
 }
 
@@ -139,7 +134,7 @@ struct is_dynamic<dynamic_marker_t<T>> : public std::true_type {};
 // generic macros
 #define dout_prefix *_dout
 
-#if defined(WITH_SEASTAR) && !defined(WITH_ALIEN)
+#ifdef WITH_CRIMSON
 #define dout_impl(cct, sub, v)                                          \
   do {                                                                  \
     if (crimson::common::local_conf()->subsys.should_gather(sub, v)) {  \
@@ -190,7 +185,7 @@ struct is_dynamic<dynamic_marker_t<T>> : public std::true_type {};
     _dout_cct->_log->submit_entry(std::move(_dout_e));                  \
   }                                                                     \
   } while (0)
-#endif	// WITH_SEASTAR
+#endif	// WITH_CRIMSON
 
 #define lsubdout(cct, sub, v)  dout_impl(cct, ceph_subsys_##sub, v) dout_prefix
 #define ldout(cct, v)  dout_impl(cct, dout_subsys, v) dout_prefix

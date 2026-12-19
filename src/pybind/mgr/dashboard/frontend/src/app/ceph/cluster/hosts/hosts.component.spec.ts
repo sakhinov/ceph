@@ -4,7 +4,6 @@ import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { BrowserAnimationsModule } from '@angular/platform-browser/animations';
 import { RouterTestingModule } from '@angular/router/testing';
 
-import { ToastrModule } from 'ngx-toastr';
 import { of } from 'rxjs';
 
 import { CephModule } from '~/app/ceph/ceph.module';
@@ -12,6 +11,7 @@ import { CephSharedModule } from '~/app/ceph/shared/ceph-shared.module';
 import { CoreModule } from '~/app/core/core.module';
 import { HostService } from '~/app/shared/api/host.service';
 import { OrchestratorService } from '~/app/shared/api/orchestrator.service';
+import { ModalCdsService } from '~/app/shared/services/modal-cds.service';
 import { TableActionsComponent } from '~/app/shared/datatable/table-actions/table-actions.component';
 import { CdTableFetchDataContext } from '~/app/shared/models/cd-table-fetch-data-context';
 import { CdTableSelection } from '~/app/shared/models/cd-table-selection';
@@ -25,6 +25,7 @@ import {
   TableActionHelper
 } from '~/testing/unit-test-helper';
 import { HostsComponent } from './hosts.component';
+import { TagModule } from 'carbon-components-angular';
 
 class MockShowForceMaintenanceModal {
   showModal = false;
@@ -61,9 +62,9 @@ describe('HostsComponent', () => {
       SharedModule,
       HttpClientTestingModule,
       RouterTestingModule,
-      ToastrModule.forRoot(),
       CephModule,
-      CoreModule
+      CoreModule,
+      TagModule
     ],
     providers: [
       { provide: AuthStorageService, useValue: fakeAuthStorageService },
@@ -82,6 +83,14 @@ describe('HostsComponent', () => {
 
   it('should create', () => {
     expect(component).toBeTruthy();
+  });
+
+  it('should format Total Memory and Raw Capacity with dimlessBinary precision 2', () => {
+    fixture.detectChanges();
+    const memoryColumn = component.columns.find((col) => col.prop === 'memory_total_bytes');
+    const capacityColumn = component.columns.find((col) => col.prop === 'raw_capacity');
+    expect(memoryColumn?.cellTemplate).toBe(component.hostDimlessTmpl);
+    expect(capacityColumn?.cellTemplate).toBe(component.hostDimlessTmpl);
   });
 
   it('should render hosts list even with not permission mapped services', () => {
@@ -117,49 +126,9 @@ describe('HostsComponent', () => {
     fixture.detectChanges();
 
     const spans = fixture.debugElement.nativeElement.querySelectorAll(
-      '.datatable-body-cell-label span'
+      'table > tbody > tr > td > span'
     );
     expect(spans[0].textContent.trim()).toBe(hostname);
-  });
-
-  it('should show the exact count of the repeating daemons', () => {
-    const hostname = 'ceph.dev';
-    const payload = [
-      {
-        service_instances: [
-          {
-            type: 'mgr',
-            count: 2
-          },
-          {
-            type: 'osd',
-            count: 3
-          },
-          {
-            type: 'rgw',
-            count: 1
-          }
-        ],
-        hostname: hostname,
-        labels: ['foo', 'bar'],
-        headers: headers
-      }
-    ];
-
-    OrchestratorHelper.mockStatus(false);
-    fixture.detectChanges();
-    hostListSpy.and.callFake(() => of(payload));
-    fixture.detectChanges();
-
-    component.getHosts(new CdTableFetchDataContext(() => undefined));
-    fixture.detectChanges();
-
-    const spans = fixture.debugElement.nativeElement.querySelectorAll(
-      '.datatable-body-cell-label span span.badge.badge-background-primary'
-    );
-    expect(spans[0].textContent).toContain('mgr: 2');
-    expect(spans[1].textContent).toContain('osd: 3');
-    expect(spans[2].textContent).toContain('rgw: 1');
   });
 
   it('should test if host facts are transformed correctly if orch available', () => {
@@ -221,10 +190,8 @@ describe('HostsComponent', () => {
     component.getHosts(new CdTableFetchDataContext(() => undefined));
     fixture.detectChanges();
 
-    const spans = fixture.debugElement.nativeElement.querySelectorAll(
-      '.datatable-body-cell-label span'
-    );
-    expect(spans[7].textContent).toBe('-');
+    const spans = fixture.debugElement.nativeElement.querySelectorAll('[cdstabledata] span');
+    expect(spans[8].textContent).toBe('-');
   });
 
   it('should test if host facts are unavailable if get_facts orch feature is not available', () => {
@@ -248,10 +215,8 @@ describe('HostsComponent', () => {
     component.getHosts(new CdTableFetchDataContext(() => undefined));
     fixture.detectChanges();
 
-    const spans = fixture.debugElement.nativeElement.querySelectorAll(
-      '.datatable-body-cell-label span'
-    );
-    expect(spans[7].textContent).toBe('-');
+    const spans = fixture.debugElement.nativeElement.querySelectorAll('[cdstabledata] span');
+    expect(spans[8].textContent).toBe('-');
   });
 
   it('should test if memory/raw capacity columns shows N/A if facts are available but in fetching state', () => {
@@ -283,8 +248,8 @@ describe('HostsComponent', () => {
     fixture.detectChanges();
 
     component.getHosts(new CdTableFetchDataContext(() => undefined));
-    expect(component.hosts[0]['memory_total_bytes']).toEqual('N/A');
-    expect(component.hosts[0]['raw_capacity']).toEqual('N/A');
+    expect(component.hosts[0]['memory_total_bytes']).toEqual('-');
+    expect(component.hosts[0]['raw_capacity']).toEqual('-');
   });
 
   it('should show force maintenance modal when it is safe to stop host', () => {
@@ -318,6 +283,61 @@ describe('HostsComponent', () => {
     expect(showForceMaintenanceModal.showModal).toBeFalsy();
   });
 
+  it('should set host edit modal submit label to Save changes', () => {
+    const hostService = TestBed.inject(HostService);
+    const modalService = TestBed.inject(ModalCdsService);
+    spyOn(hostService, 'getLabels').and.returnValue(of([]));
+    const showSpy = spyOn(modalService, 'show').and.stub();
+
+    component.selection = new CdTableSelection();
+    component.selection.selected = [{ hostname: 'host-test', labels: [] }];
+
+    component.editAction();
+
+    expect(showSpy).toHaveBeenCalled();
+    expect(showSpy.calls.mostRecent().args[1].submitButtonText).toBe('Save changes');
+  });
+
+  describe('service instances column', () => {
+    beforeEach(() => {
+      OrchestratorHelper.mockStatus(false);
+      fixture.detectChanges();
+      hostListSpy.and.callFake(() => of([]));
+    });
+
+    it('should be hidden by default', () => {
+      const col = component.columns.find((c: any) => c.prop === 'service_instances');
+      expect(col).toBeDefined();
+      expect(col.isHidden).toBe(true);
+    });
+
+    it('should not request service instances while the column is hidden', () => {
+      const context = new CdTableFetchDataContext(() => undefined);
+      context.visibleColumns = ['hostname', 'labels'];
+      component.getHosts(context);
+      expect(hostListSpy).toHaveBeenCalledWith(jasmine.anything(), jasmine.any(String), false);
+    });
+
+    it('should request service instances once the column is visible', () => {
+      const context = new CdTableFetchDataContext(() => undefined);
+      context.visibleColumns = ['hostname', 'service_instances', 'labels'];
+      component.getHosts(context);
+      expect(hostListSpy).toHaveBeenCalledWith(jasmine.anything(), jasmine.any(String), true);
+    });
+
+    it('should refresh the table when the service instances column is toggled', () => {
+      const refreshSpy = spyOn(component.table, 'refreshBtn');
+      component.onColumnVisibilityChange({ prop: 'service_instances' });
+      expect(refreshSpy).toHaveBeenCalled();
+    });
+
+    it('should not refresh the table when another column is toggled', () => {
+      const refreshSpy = spyOn(component.table, 'refreshBtn');
+      component.onColumnVisibilityChange({ prop: 'labels' });
+      expect(refreshSpy).not.toHaveBeenCalled();
+    });
+  });
+
   describe('table actions', () => {
     const fakeHosts = require('./fixtures/host_list_response.json');
 
@@ -338,6 +358,7 @@ describe('HostsComponent', () => {
       await fixture.whenStable();
 
       component.getHosts(new CdTableFetchDataContext(() => undefined));
+      fixture.detectChanges();
       hostListSpy.and.callFake(() => of(fakeHosts));
       fixture.detectChanges();
       for (const test of tests) {

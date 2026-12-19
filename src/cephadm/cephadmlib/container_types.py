@@ -9,7 +9,13 @@ from typing import Dict, List, Optional, Any, Union, Tuple, Iterable, cast
 
 from .call_wrappers import call, call_throws, CallVerbosity
 from .constants import DEFAULT_TIMEOUT
-from .container_engines import Docker, Podman
+from ceph.cephadm.images import DefaultImages
+from .container_engines import (
+    ContainerInfo,
+    Docker,
+    Podman,
+    parsed_container_stats,
+)
 from .context import CephadmContext
 from .daemon_identity import DaemonIdentity, DaemonSubIdentity
 from .exceptions import Error
@@ -248,6 +254,7 @@ class CephContainer(BasicContainer):
         self.remove = True
         self.ipc = 'host'
         self.network = 'host' if self.host_network else ''
+        self.success_exit_status: Optional[List[int]] = None
 
     @classmethod
     def for_daemon(
@@ -493,6 +500,10 @@ class InitContainer(BasicContainer):
 
 
 class SidecarContainer(BasicContainer):
+    """Sidecar systemd script may inject optional host shell before container run."""
+
+    pre_start_shell: str = ''
+
     @classmethod
     def from_primary_and_values(
         cls,
@@ -504,6 +515,7 @@ class SidecarContainer(BasicContainer):
         entrypoint: str = '',
         args: Optional[List[str]] = None,
         init: Optional[bool] = None,
+        pre_start_shell: str = '',
     ) -> 'SidecarContainer':
         assert primary.identity
         identity = DaemonSubIdentity.from_parent(
@@ -521,6 +533,7 @@ class SidecarContainer(BasicContainer):
             ctr.args = args
         if init is not None:
             ctr.init = init
+        ctr.pre_start_shell = pre_start_shell
         return ctr
 
     def build_engine_run_args(self) -> List[str]:
@@ -660,3 +673,24 @@ def enable_shared_namespaces(
     cc = f'container:{name}'
     for n in ns:
         _replace_container_arg(args, n.to_option(cc))
+
+
+def get_mgr_images() -> dict:
+    """Return dict of default mgr images"""
+    mgr_prefix = 'mgr/cephadm/'
+    mgr_images = {
+        f'{mgr_prefix}{image.key}': image.image_ref for image in DefaultImages
+    }
+    return mgr_images
+
+
+def get_container_stats(
+    ctx: CephadmContext, identity: DaemonIdentity, *, container_path: str = ''
+) -> Optional[ContainerInfo]:
+    """returns container id, image name, image id, created time, and ceph version if available"""
+    c = CephContainer.for_daemon(ctx, identity, 'bash')
+    for name in (c.cname, c.old_cname):
+        ci = parsed_container_stats(ctx, name, container_path=container_path)
+        if ci is not None:
+            return ci
+    return None

@@ -1,5 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*- 
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*- 
+// vim: ts=8 sw=2 sts=2 expandtab
+
 /*
  * Ceph - scalable distributed file system
  *
@@ -15,16 +16,12 @@
 #ifndef CEPH_PG_H
 #define CEPH_PG_H
 
-#include <boost/scoped_ptr.hpp>
-#include <boost/container/flat_set.hpp>
-#include "include/mempool.h"
-
-// re-include our assert to clobber boost's
+#include "common/admin_finisher.h" // for asok_finisher
+#include "common/Formatter.h"
 #include "include/ceph_assert.h" 
 #include "include/common_fwd.h"
 
 #include "include/types.h"
-#include "include/stringify.h"
 #include "osd_types.h"
 #include "include/xlist.h"
 #include "SnapMapper.h"
@@ -48,6 +45,7 @@
 #include <memory>
 #include <string>
 #include <tuple>
+#include <vector>
 
 //#define DEBUG_RECOVERY_OIDS   // track std::set of recovering oids explicitly, to find counting bugs
 //#define PG_DEBUG_REFS    // track provenance of pg refs, helpful for finding leaks
@@ -77,6 +75,7 @@ namespace Scrub {
   void put_with_id(PG *pg, uint64_t id);
   typedef TrackedIntPtr<PG> PGRef;
 #else
+#include <boost/intrusive_ptr.hpp>
   typedef boost::intrusive_ptr<PG> PGRef;
 #endif
 
@@ -178,13 +177,6 @@ public:
   /// and be removed only in the PrimaryLogPG destructor.
   std::unique_ptr<ScrubPgIF> m_scrubber;
 
-  /// flags detailing scheduling/operation characteristics of the next scrub 
-  requested_scrub_t m_planned_scrub;
-
-  const requested_scrub_t& get_planned_scrub() const {
-    return m_planned_scrub;
-  }
-
   /// scrubbing state for both Primary & replicas
   bool is_scrub_active() const { return m_scrubber->is_scrub_active(); }
 
@@ -254,6 +246,20 @@ public:
   bool is_waiting_for_unreadable_object() const final
   {
     return !waiting_for_unreadable_object.empty();
+  }
+
+  bool get_is_nonprimary_shard(const pg_shard_t &shard) const final
+  {
+    return get_pgbackend()->get_is_nonprimary_shard(shard.shard);
+  }
+
+  bool get_is_hinfo_required() const final
+  {
+    return get_pgbackend()->get_is_hinfo_required();
+  }
+
+  bool get_is_ec_optimized() const final {
+    return get_pgbackend()->get_is_ec_optimized();
   }
 
   static void set_last_scrub_stamp(
@@ -362,6 +368,9 @@ public:
   const std::set<pg_shard_t> &get_acting_recovery_backfill() const {
     return recovery_state.get_acting_recovery_backfill();
   }
+  const shard_id_set &get_acting_recovery_backfill_shard_id_set() const {
+    return recovery_state.get_acting_recovery_backfill_shard_id_set();
+  }
   bool is_acting(pg_shard_t osd) const {
     return recovery_state.is_acting(osd);
   }
@@ -422,19 +431,6 @@ public:
   {
     // a new scrub
     forward_scrub_event(&ScrubPgIF::initiate_regular_scrub, queued, "StartScrub");
-  }
-
-  /**
-   *  a special version of PG::scrub(), which:
-   *  - is initiated after repair, and
-   * (not true anymore:)
-   *  - is not required to allocate local/remote OSD scrub resources
-   */
-  void recovery_scrub(epoch_t queued, ThreadPool::TPHandle& handle)
-  {
-    // a new scrub
-    forward_scrub_event(&ScrubPgIF::initiate_scrub_after_repair, queued,
-			"AfterRepairScrub");
   }
 
   void replica_scrub(epoch_t queued,
@@ -509,6 +505,8 @@ public:
 
   void queue_want_pg_temp(const std::vector<int> &wanted) override;
   void clear_want_pg_temp() override;
+
+  void send_pg_migrated_pool() override;
 
   void on_new_interval() override;
 
@@ -615,16 +613,17 @@ public:
 
   void on_replica_activate() override;
 
-  void on_activate_committed() override;
-
   void on_active_actmap() override;
   void on_active_advmap(const OSDMapRef &osdmap) override;
 
   void queue_snap_retrim(snapid_t snap);
 
   void on_backfill_reserved() override;
-  void on_backfill_canceled() override;
+  void on_backfill_suspended() override;
+  void on_recovery_cancelled() override {}
   void on_recovery_reserved() override;
+  void on_pool_migration_source_suspended() override;
+  void on_pool_migration_source_reserved() override;
 
   bool is_forced_recovery_or_backfill() const {
     return recovery_state.is_forced_recovery_or_backfill();
@@ -697,10 +696,9 @@ public:
   void shutdown();
   virtual void on_shutdown() = 0;
 
-  bool get_must_scrub() const;
-
   Scrub::schedule_result_t start_scrubbing(
-      Scrub::OSDRestrictions osd_restrictions);
+    const Scrub::SchedEntry& candidate,
+    Scrub::OSDRestrictions osd_restrictions);
 
   unsigned int scrub_requeue_priority(
       Scrub::scrub_prio_t with_priority,
@@ -709,38 +707,6 @@ public:
   unsigned int scrub_requeue_priority(Scrub::scrub_prio_t with_priority) const;
 
 private:
-  // auxiliaries used by sched_scrub():
-  double next_deepscrub_interval() const;
-
-  /// should we perform deep scrub?
-  bool is_time_for_deep(bool allow_deep_scrub,
-                        bool allow_shallow_scrub,
-                        bool has_deep_errors,
-                        const requested_scrub_t& planned) const;
-
-  /**
-   * Validate the various 'next scrub' flags in m_planned_scrub against configuration
-   * and scrub-related timestamps.
-   *
-   * @returns an updated copy of the m_planned_flags (or nothing if no scrubbing)
-   */
-  std::optional<requested_scrub_t> validate_scrub_mode() const;
-
-  std::optional<requested_scrub_t> validate_periodic_mode(
-    bool allow_deep_scrub,
-    bool try_to_auto_repair,
-    bool allow_shallow_scrub,
-    bool time_for_deep,
-    bool has_deep_errors,
-    const requested_scrub_t& planned) const;
-
-  std::optional<requested_scrub_t> validate_initiated_scrub(
-    bool allow_deep_scrub,
-    bool try_to_auto_repair,
-    bool time_for_deep,
-    bool has_deep_errors,
-    const requested_scrub_t& planned) const;
-
   using ScrubAPI = void (ScrubPgIF::*)(epoch_t epoch_queued);
   void forward_scrub_event(ScrubAPI fn, epoch_t epoch_queued, std::string_view desc);
   // and for events that carry a meaningful 'activation token'
@@ -764,7 +730,7 @@ public:
     std::string_view prefix,
     const cmdmap_t& cmdmap,
     const ceph::buffer::list& idata,
-    std::function<void(int,const std::string&,ceph::buffer::list&)> on_finish) = 0;
+    asok_finisher on_finish) = 0;
 
   virtual bool agent_work(int max) = 0;
   virtual bool agent_work(int max, int agent_flush_quota) = 0;
@@ -915,15 +881,24 @@ protected:
   std::set<int> probe_targets;
 
 protected:
-  BackfillInterval backfill_info;
-  std::map<pg_shard_t, BackfillInterval> peer_backfill_info;
+  PrimaryBackfillInterval backfill_info;
+  std::map<pg_shard_t, ReplicaBackfillInterval> peer_backfill_info;
   bool backfill_reserving;
 
-  // The primary's num_bytes and local num_bytes for this pg, only valid
-  // during backfill for non-primary shards.
+  PoolMigrationInterval pool_migration_info;
+
+  // The size this PG's shard will reach and its current size, while space
+  // is reserved for incoming data: on a backfill target (never the primary)
+  // and on every shard of a pool migration target, primary included.
   // Both of these are adjusted for EC to reflect the on-disk bytes
   std::atomic<int64_t> primary_num_bytes = 0;
   std::atomic<int64_t> local_num_bytes = 0;
+  // The reservation is for pool migration rather than backfill
+  std::atomic<bool> pool_migration_reserved = false;
+
+  // The on-disk bytes of this PG's shard for num_bytes and num_objects of
+  // logical data
+  int64_t shard_num_bytes(int64_t num_bytes, int64_t num_objects);
 
 public:
   // Space reserved for backfill is primary_num_bytes - local_num_bytes
@@ -937,12 +912,18 @@ public:
       return 0;
   }
 
+  // Backfill only: pool migration data arrives as ordinary writes, not
+  // pushes, and is tracked by update_pool_migration_local_bytes()
   bool is_remote_backfilling() {
-    return primary_num_bytes.load() > 0;
+    return primary_num_bytes.load() > 0 && !pool_migration_reserved.load();
   }
 
-  bool try_reserve_recovery_space(int64_t primary, int64_t local) override;
+  bool try_reserve_recovery_space(int64_t primary,
+				  int64_t local,
+				  int64_t num_objects,
+				  bool pool_migration) override;
   void unreserve_recovery_space() override;
+  void update_pool_migration_local_bytes();
 
   // If num_bytes are inconsistent and local_num- goes negative
   // it's ok, because it would then be ignored.
@@ -1065,6 +1046,9 @@ protected:
    *  - waiting_for_readable
    *    - now > readable_until
    *    - unblocks when we get fresh(er) osd_pings
+   *  - waiting_for_coro_op
+   *    - coro_op_in_flight
+   *    - may start or stop blocking at any time
    *  - waiting_for_scrub
    *    - starts and stops blocking for varying intervals during scrub
    *  - waiting_for_unreadable_object
@@ -1094,6 +1078,29 @@ protected:
    * encounter an unexpected error.  FIXME.
    */
 
+  /**
+   * Waiting lists along the request processing pipeline, in pipeline order.
+   * Used by requeue_op/requeue_ops to decide whether a requeued op should
+   * be pushed to the front or back of a waiting list to maintain op ordering.
+   */
+  enum class OpWaitingList : uint8_t {
+    MAP, // First waiting list
+    PEERED,
+    FLUSH,
+    ACTIVE,
+    READABLE,
+    CORO,
+    SCRUB,
+    UNREADABLE_OBJECT,
+    DEGRADED_OBJECT,
+    BLOCKED_OBJECT,
+    POOL_MIGRATION_COMMIT,
+    CACHE_NOT_FULL,
+    OBJECT_LOCK,
+    PRIMARY_REPAIR, // Last waiting list
+    IN_PROGRESS, // Not on a waiting list. Op was being processed
+  };
+
   // ops with newer maps than our (or blocked behind them)
   // track these by client, since inter-request ordering doesn't otherwise
   // matter.
@@ -1104,6 +1111,10 @@ protected:
 
   /// ops waiting on readble
   std::list<OpRequestRef>            waiting_for_readable;
+
+  /// ops waiting for the in-flight EC coroutine op to complete
+  std::list<OpRequestRef>            waiting_for_coro_op;
+  bool coro_op_in_flight = false;
 
   // ops waiting on active (require peered as well)
   std::list<OpRequestRef>            waiting_for_active;
@@ -1129,9 +1140,14 @@ protected:
 	std::tuple<OpRequestRef, version_t, int,
 		   std::vector<pg_log_op_return_item_t>>>> waiting_for_ondisk;
 
-  void requeue_object_waiters(std::map<hobject_t, std::list<OpRequestRef>>& m);
-  void requeue_op(OpRequestRef op);
-  void requeue_ops(std::list<OpRequestRef> &l);
+  void requeue_object_waiters(
+    std::map<hobject_t, std::list<OpRequestRef>>& m,
+    OpWaitingList prev_queue);
+  void requeue_op(
+    OpRequestRef op, OpWaitingList prev_queue);
+  void requeue_ops(
+    std::list<OpRequestRef> &l,
+    OpWaitingList prev_queue);
 
   // stats that persist lazily
   object_stat_collection_t unstable_stats;
@@ -1149,6 +1165,9 @@ protected:
   }
   bool needs_backfill() const {
     return recovery_state.needs_backfill();
+  }
+  bool needs_pool_migration() const {
+    return recovery_state.needs_pool_migration();
   }
 
   bool all_unfound_are_queried_or_lost(const OSDMapRef osdmap) const;
@@ -1174,6 +1193,14 @@ protected:
     }
     void trim(const pg_log_entry_t &entry) override {
       pg->get_pgbackend()->trim(entry, t);
+    }
+    void trim_after_remove(const pg_log_entry_t &entry) override {
+      pg->get_pgbackend()->trim_after_remove(entry, t);
+    }
+    void partial_write(pg_info_t *info, eversion_t previous_version,
+                       const pg_log_entry_t &entry
+      ) override {
+      pg->get_pgbackend()->partial_write(info, previous_version, entry);
     }
   };
 
@@ -1246,14 +1273,20 @@ public:
 
   // -- scrub --
 protected:
-  bool scrub_after_recovery;
-
   int active_pushes;
 
   [[nodiscard]] bool ops_blocked_by_scrub() const;
   [[nodiscard]] Scrub::scrub_prio_t is_scrub_blocking_ops() const;
 
-  void _scan_rollback_obs(const std::vector<ghobject_t> &rollback_obs);
+
+  /**
+   * Scan the given list of rollback objects for obsolete entries.
+   * If found - the obsolete entries are removed.
+   *
+   * @return 'true' if a transaction was issued.
+   */
+  bool _scan_rollback_obs(const std::vector<ghobject_t> &rollback_obs);
+
   /**
    * returns true if [begin, end) is good to scrub at this time
    * a false return value obliges the implementer to requeue scrub when the
@@ -1291,6 +1324,7 @@ protected:
 
 public:
   int pg_stat_adjust(osd_stat_t *new_stat);
+  bool is_degraded() const { return recovery_state.is_degraded(); }
 protected:
   bool delete_needs_sleep = false;
 
@@ -1312,9 +1346,9 @@ protected:
   bool is_down() const { return recovery_state.is_down(); }
   bool is_recovery_unfound() const { return recovery_state.is_recovery_unfound(); }
   bool is_backfill_unfound() const { return recovery_state.is_backfill_unfound(); }
+  bool is_migration_unfound() const { return recovery_state.is_migration_unfound(); }
   bool is_incomplete() const { return recovery_state.is_incomplete(); }
   bool is_clean() const { return recovery_state.is_clean(); }
-  bool is_degraded() const { return recovery_state.is_degraded(); }
   bool is_undersized() const { return recovery_state.is_undersized(); }
   bool is_scrubbing() const { return state_test(PG_STATE_SCRUBBING); } // Primary only
   bool is_remapped() const { return recovery_state.is_remapped(); }
@@ -1381,7 +1415,6 @@ protected:
   virtual void snap_trimmer_scrub_complete() = 0;
 
   void queue_recovery();
-  void queue_scrub_after_repair();
   unsigned int get_scrub_priority();
 
   bool try_flush_or_schedule_async() override;
@@ -1432,11 +1465,6 @@ public:
 
  OSDService* get_pg_osd(ScrubberPasskey) const { return osd; }
 
- requested_scrub_t& get_planned_scrub(ScrubberPasskey)
- {
-   return m_planned_scrub;
- }
-
  void force_object_missing(ScrubberPasskey,
                            const std::set<pg_shard_t>& peer,
                            const hobject_t& oid,
@@ -1445,9 +1473,32 @@ public:
    recovery_state.force_object_missing(peer, oid, version);
  }
 
- uint64_t logical_to_ondisk_size(uint64_t logical_size) const final
- {
-   return get_pgbackend()->be_get_ondisk_size(logical_size);
+ uint64_t logical_to_ondisk_size(uint64_t logical_size,
+                                 shard_id_t shard_id,
+                                 bool object_is_legacy_ec) const final {
+   return get_pgbackend()->be_get_ondisk_size(logical_size, shard_id_t(shard_id), object_is_legacy_ec);
+ }
+
+ bool ec_can_decode(const shard_id_set &available_shards) const final {
+   return get_pgbackend()->ec_can_decode(available_shards);
+ }
+
+ shard_id_map<bufferlist> ec_encode_acting_set(
+     const bufferlist &in_bl) const final {
+   return get_pgbackend()->ec_encode_acting_set(in_bl);
+ }
+
+ shard_id_map<bufferlist> ec_decode_acting_set(
+     const shard_id_map<bufferlist> &shard_map, int chunk_size) const final {
+   return get_pgbackend()->ec_decode_acting_set(shard_map, chunk_size);
+ }
+
+ bool get_ec_supports_crc_encode_decode() const final {
+   return get_pgbackend()->get_ec_supports_crc_encode_decode();
+ }
+
+ ECUtil::stripe_info_t get_ec_sinfo() const final {
+   return get_pgbackend()->ec_get_sinfo();
  }
 };
 

@@ -1,5 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
 /*
  * Ceph - scalable distributed file system
  *
@@ -15,7 +16,7 @@
 #ifndef ASYNC_RESERVER_H
 #define ASYNC_RESERVER_H
 
-#include "common/Formatter.h"
+#include "common/JSONFormatter.h"
 #include "common/ceph_context.h"
 #include "common/ceph_mutex.h"
 #include "include/Context.h"
@@ -113,13 +114,18 @@ class AsyncReserver {
       if (it->second.empty()) {
 	queues.erase(it);
       }
-      if (p.grant) {
-	f->queue(p.grant);
-	p.grant = nullptr;
-      }
+      // Publish the reservation before handing the grant to the finisher, so
+      // that a callback which inspects in_progress sees it.  Detach the grant
+      // first: the copy stored in in_progress must not retain a pointer to a
+      // Context the finisher is about to run and delete.
+      Context *grant = p.grant;
+      p.grant = nullptr;
       in_progress[p.item] = p;
       if (p.preempt) {
 	preempt_by_prio.insert(std::make_pair(p.prio, p.item));
+      }
+      if (grant) {
+	f->queue(grant);
       }
     }
   }

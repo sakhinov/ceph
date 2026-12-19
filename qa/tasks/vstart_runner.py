@@ -233,6 +233,11 @@ class LocalRemoteProcess(object):
         else:
             self.stderr.write(err)
 
+    def _handle_subprocess_output(self, output, stream):
+        if isinstance(stream, StringIO):
+            return rm_nonascii_chars(output)
+        return output
+
     def wait(self, timeout=None):
         # Null subproc.stdin so communicate() does not try flushing/closing it
         # again.
@@ -250,7 +255,8 @@ class LocalRemoteProcess(object):
                 return
 
         out, err = self.subproc.communicate(timeout=timeout)
-        out, err = rm_nonascii_chars(out), rm_nonascii_chars(err)
+        out = self._handle_subprocess_output(out, self.stdout)
+        err = self._handle_subprocess_output(err, self.stderr)
         self._write_stdout(out)
         self._write_stderr(err)
 
@@ -348,10 +354,20 @@ class LocalRemote(RemoteShell):
             self._hostname = 'localhost'
         return self._hostname
 
-    def get_file(self, path, sudo, dest_dir):
-        tmpfile = tempfile.NamedTemporaryFile(delete=False).name
-        shutil.copy(path, tmpfile)
-        return tmpfile
+    def get_file(self, path, sudo=False, dest_dir='/tmp'):
+        if dest_dir == '/tmp':
+            # If we're storing in /tmp, generate a unique filename
+            (_fd, local_path) = tempfile.mkstemp(dir=dest_dir)
+        else:
+            # If we are storing somewhere other than /tmp, use the original
+            # filename
+            local_path = os.path.join(dest_dir, path.split(os.path.sep)[-1])
+        try:
+            shutil.copy(path, local_path)
+        except shutil.SameFileError:
+            log.info("path and local_path refer to the same file")
+            pass
+        return local_path
 
     # XXX: This method ignores the error raised when src and dst are
     # holding same path. For teuthology, same path still represents
@@ -654,7 +670,7 @@ class LocalCephFSMount():
         d = "./asok"
         with open(self.config_path) as f:
             for line in f:
-                asok_conf = re.search("^\s*admin\s+socket\s*=\s*(.*?)[^/]+$", line)
+                asok_conf = re.search(r"^\s*admin\s+socket\s*=\s*(.*?)[^/]+$", line)
                 if asok_conf:
                     d = asok_conf.groups(1)[0]
                     break
@@ -663,12 +679,12 @@ class LocalCephFSMount():
 
     def setup_netns(self):
         if opt_use_ns:
-            super(type(self), self).setup_netns()
+            super(LocalCephFSMount, self).setup_netns()
 
     @property
     def _nsenter_args(self):
             if opt_use_ns:
-                return super(type(self), self)._nsenter_args
+                return super(LocalCephFSMount, self)._nsenter_args
             else:
                 return []
 
@@ -682,6 +698,8 @@ class LocalCephFSMount():
         log.info('Ready to start {}...'.format(type(self).__name__))
 
     def is_blocked(self):
+        if not hasattr(self, 'addr') or self.addr is None:
+            return False
         self.fs = LocalFilesystem(self.ctx, name=self.cephfs_name)
 
         output = self.fs.mon_manager.raw_cluster_cmd(args='osd blocklist ls')
@@ -756,7 +774,14 @@ class LocalFuseMount(LocalCephFSMount, tasks.cephfs.fuse_mount.FuseMountBase):
             # XXX: Passing ceph-fuse option above makes using sudo command
             # redunant. Plus, we prefer that vstart_runner.py doesn't use sudo
             # command as far as possbile.
-            mount_cmd.remove('sudo')
+            if opt_use_ns:
+                # nsenter needs root; switch back to this user inside the
+                # netns so that ceph-fuse and its admin socket stay ours
+                i = mount_cmd.index('nsenter') + 2
+                mount_cmd[i:i] = ['setpriv', f'--reuid={os.getuid()}',
+                                  f'--regid={os.getgid()}', '--init-groups']
+            else:
+                mount_cmd.remove('sudo')
 
         return mount_cmd
 
@@ -779,7 +804,7 @@ class LocalFuseMount(LocalCephFSMount, tasks.cephfs.fuse_mount.FuseMountBase):
                     except (RuntimeError, CommandFailedError):
                         continue
 
-                    self.fuse_daemon.fuse_pid = int(re.match(".*\.(\d+)\.asok$",
+                    self.fuse_daemon.fuse_pid = int(re.match(r".*\.(\d+)\.asok$",
                                                              sock).group(1))
                     break
         except MaxWhileTries:
@@ -819,6 +844,8 @@ class LocalCephManager(CephManager):
         self.rook = False
         self.testdir = None
         self.RADOS_CMD = [RADOS_CMD]
+
+        self.save_conf_epoch()
 
     def get_ceph_cmd(self, **kwargs):
         return [CEPH_CMD]
@@ -884,13 +911,13 @@ class LocalCephCluster(tasks.cephfs.filesystem.CephClusterBase):
                 log.debug("Searching for existing instance {0}/{1}".format(
                     key, subsys
                 ))
-                existing_section = re.search("^\[{0}\]$([\n]|[^\[])+".format(
+                existing_section = re.search(r"^\[{0}\]$([\n]|[^\[])+".format(
                     subsys
                 ), existing_str, re.MULTILINE)
 
                 if existing_section:
                     section_str = existing_str[existing_section.start():existing_section.end()]
-                    existing_val = re.search("^\s*[^#]({0}) =".format(key), section_str, re.MULTILINE)
+                    existing_val = re.search(r"^\s*[^#]({0}) =".format(key), section_str, re.MULTILINE)
                     if existing_val:
                         start = existing_section.start() + existing_val.start(1)
                         log.debug("Found string to replace at {0}".format(
@@ -1032,6 +1059,7 @@ class LocalContext(object):
         cluster_namespace = Namespace()
         cluster_namespace.fsid = FSID
         cluster_namespace.thrashers = []
+        cluster_namespace.watched_processes = []
         self.ceph = {cluster_name: cluster_namespace}
         self.teuthology_config = teuth_config
         self.cluster = LocalCluster()
@@ -1050,7 +1078,7 @@ class LocalContext(object):
                 prefixed_type = "ceph." + svc_type
                 if prefixed_type not in self.daemons.daemons:
                     self.daemons.daemons[prefixed_type] = {}
-                match = re.match("^\[{0}\.(.+)\]$".format(svc_type), conf_line)
+                match = re.match(r"^\[{0}\.(.+)\]$".format(svc_type), conf_line)
                 if match:
                     svc_id = match.group(1)
                     self.daemons.daemons[prefixed_type][svc_id] = LocalDaemon(svc_type, svc_id)
@@ -1058,8 +1086,17 @@ class LocalContext(object):
     def __del__(self):
         test_path = self.teuthology_config['test_path']
         # opt_create_cluster_only does not create the test path
-        if test_path:
-            shutil.rmtree(test_path)
+        if not test_path:
+            return
+        # A context can be collected while a test still has its file system
+        # mounted under test_path, and rmtree would then empty that file
+        # system in the middle of the test.
+        with open('/proc/self/mounts') as f:
+            mounts = [l.split()[1] for l in f]
+        prefix = os.path.realpath(test_path) + os.sep
+        if any(m.startswith(prefix) for m in mounts):
+            return
+        shutil.rmtree(test_path)
 
 
 #########################################
@@ -1163,7 +1200,7 @@ class LogStream(object):
         if self.omit_result_lines:
             self.buffer = re.sub('-'*70+'\nran [0-9]* test in [0-9.]*s\n*',
                                  '', self.buffer, flags=re.I)
-        self.buffer = re.sub('failed \(failures=[0-9]*\)\n', '', self.buffer,
+        self.buffer = re.sub(r'failed \(failures=[0-9]*\)\n', '', self.buffer,
                              flags=re.I)
         self.buffer = self.buffer.replace('OK\n', '')
 
@@ -1188,7 +1225,10 @@ class LogStream(object):
         pass
 
     def __del__(self):
-        self._write()
+        try:
+            self._write()
+        except Exception:
+            pass
 
 
 class InteractiveFailureResult(unittest.TextTestResult):
@@ -1220,13 +1260,13 @@ class LoggingResultTemplate(object):
 
     def startTest(self, test):
         log.info("Starting test: {0}".format(self.getDescription(test)))
-        test.started_at = datetime.datetime.utcnow()
+        test.started_at = datetime.datetime.now(datetime.timezone.utc)
         return super(LoggingResultTemplate, self).startTest(test)
 
     def stopTest(self, test):
         log.info("Stopped test: {0} in {1}s".format(
             self.getDescription(test),
-            (datetime.datetime.utcnow() - test.started_at).total_seconds()
+            (datetime.datetime.now(datetime.timezone.utc) - test.started_at).total_seconds()
         ))
 
     def addSkip(self, test, reason):
@@ -1259,7 +1299,7 @@ def launch_individually(overall_suite):
     if opt_rotate_logs:
         logrotate = LogRotate()
 
-    started_at = datetime.datetime.utcnow()
+    started_at = datetime.datetime.now(datetime.timezone.utc)
     for suite_, case in enumerate_methods(overall_suite):
         # don't run logrotate beforehand since some ceph daemons might be
         # down and pre/post-rotate scripts in logrotate.conf might fail.
@@ -1277,7 +1317,7 @@ def launch_individually(overall_suite):
                 no_of_tests_failed += 1
 
         no_of_tests_execed += 1
-    time_elapsed = (datetime.datetime.utcnow() - started_at).total_seconds()
+    time_elapsed = (datetime.datetime.now(datetime.timezone.utc) - started_at).total_seconds()
 
     if result.wasSuccessful():
         log.info('')

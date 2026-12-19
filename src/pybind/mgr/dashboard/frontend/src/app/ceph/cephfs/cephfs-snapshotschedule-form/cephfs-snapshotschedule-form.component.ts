@@ -1,7 +1,17 @@
-import { ChangeDetectorRef, Component, OnInit } from '@angular/core';
+import {
+  ChangeDetectorRef,
+  Component,
+  Inject,
+  Input,
+  OnChanges,
+  OnInit,
+  Optional,
+  SimpleChanges
+} from '@angular/core';
 import { AbstractControl, FormArray, FormControl, FormGroup, Validators } from '@angular/forms';
-import { NgbActiveModal, NgbDateStruct, NgbTimeStruct } from '@ng-bootstrap/ng-bootstrap';
+import { NgbDateStruct, NgbTimeStruct } from '@ng-bootstrap/ng-bootstrap';
 import { padStart, uniq } from 'lodash';
+import moment from 'moment';
 import { Observable, OperatorFunction, of, timer } from 'rxjs';
 import {
   catchError,
@@ -18,6 +28,7 @@ import { CephfsSnapshotScheduleService } from '~/app/shared/api/cephfs-snapshot-
 import { CephfsSubvolumeService } from '~/app/shared/api/cephfs-subvolume.service';
 import { DirectoryStoreService } from '~/app/shared/api/directory-store.service';
 import { ActionLabelsI18n, URLVerbs } from '~/app/shared/constants/app.constants';
+import { DEFAULT_SUBVOLUME_GROUP } from '~/app/shared/constants/cephfs.constant';
 import { Icons } from '~/app/shared/enum/icons.enum';
 import { RepeatFrequency } from '~/app/shared/enum/repeat-frequency.enum';
 import { RetentionFrequency } from '~/app/shared/enum/retention-frequency.enum';
@@ -31,27 +42,50 @@ import {
   SnapshotScheduleFormValue
 } from '~/app/shared/models/snapshot-schedule';
 import { TaskWrapperService } from '~/app/shared/services/task-wrapper.service';
+import { TearsheetStep } from '~/app/shared/models/tearsheet-step';
 
 const VALIDATON_TIMER = 300;
 const DEBOUNCE_TIMER = 300;
-const DEFAULT_SUBVOLUME_GROUP = '_nogroup';
 
 @Component({
   selector: 'cd-cephfs-snapshotschedule-form',
   templateUrl: './cephfs-snapshotschedule-form.component.html',
-  styleUrls: ['./cephfs-snapshotschedule-form.component.scss']
+  styleUrls: ['./cephfs-snapshotschedule-form.component.scss'],
+  standalone: false
 })
-export class CephfsSnapshotscheduleFormComponent extends CdForm implements OnInit {
-  fsName!: string;
-  path!: string;
-  schedule!: string;
-  retention!: string;
-  start!: string;
-  status!: string;
+export class CephfsSnapshotscheduleFormComponent
+  extends CdForm
+  implements OnInit, OnChanges, TearsheetStep
+{
+  @Input() embedded = false;
+  @Input() hideDirectory = false;
+
+  @Input()
+  set fsIdInput(value: number) {
+    if (value) {
+      this.id = value;
+    }
+  }
+
+  @Input()
+  set fsNameInput(value: string) {
+    if (value) {
+      this.fsName = value;
+    }
+  }
+
+  @Input()
+  set schedulePath(value: string) {
+    if (value) {
+      this.path = value;
+      if (this.snapScheduleForm && this.hideDirectory) {
+        this.applyDirectoryPath(value);
+      }
+    }
+  }
+
   subvol!: string;
   group!: string;
-  id!: number;
-  isEdit = false;
   icons = Icons;
   repeatFrequencies = Object.entries(RepeatFrequency);
   retentionFrequencies = Object.entries(RetentionFrequency);
@@ -61,10 +95,13 @@ export class CephfsSnapshotscheduleFormComponent extends CdForm implements OnIni
   subvolume!: string;
   isSubvolume = false;
 
-  currentTime!: NgbTimeStruct;
-  minDate!: NgbDateStruct;
+  minDate!: string;
 
   snapScheduleForm!: CdFormGroup;
+
+  get formGroup(): CdFormGroup {
+    return this.snapScheduleForm;
+  }
 
   action!: string;
   resource!: string;
@@ -72,40 +109,52 @@ export class CephfsSnapshotscheduleFormComponent extends CdForm implements OnIni
   columns!: CdTableColumn[];
 
   constructor(
-    public activeModal: NgbActiveModal,
     private actionLabels: ActionLabelsI18n,
     private snapScheduleService: CephfsSnapshotScheduleService,
     private taskWrapper: TaskWrapperService,
     private cd: ChangeDetectorRef,
     public directoryStore: DirectoryStoreService,
-    private subvolumeService: CephfsSubvolumeService
+    private subvolumeService: CephfsSubvolumeService,
+
+    @Optional() @Inject('fsName') public fsName: string,
+    @Optional() @Inject('id') public id: number,
+    @Optional() @Inject('path') public path: string,
+    @Optional() @Inject('schedule') public schedule: string,
+    @Optional() @Inject('retention') public retention: string,
+    @Optional() @Inject('start') public start: string,
+    @Optional() @Inject('status') public status: string,
+    @Optional() @Inject('isEdit') public isEdit = false
   ) {
     super();
     this.resource = $localize`Snapshot schedule`;
 
     const currentDatetime = new Date();
-    this.minDate = {
-      year: currentDatetime.getUTCFullYear(),
-      month: currentDatetime.getUTCMonth() + 1,
-      day: currentDatetime.getUTCDate()
-    };
-    this.currentTime = {
-      hour: currentDatetime.getUTCHours(),
-      minute: currentDatetime.getUTCMinutes(),
-      second: currentDatetime.getUTCSeconds()
-    };
+    this.minDate = `${currentDatetime.getUTCFullYear()}-${
+      currentDatetime.getUTCMonth() + 1
+    }-${currentDatetime.getUTCDate()}`;
+  }
+
+  ngOnChanges(changes: SimpleChanges): void {
+    if (changes.schedulePath && this.snapScheduleForm && this.hideDirectory && this.path) {
+      this.applyDirectoryPath(this.path);
+    }
   }
 
   ngOnInit(): void {
     this.action = this.actionLabels.CREATE;
-    this.directoryStore.loadDirectories(this.id, '/', 3);
+    if (this.id) {
+      this.directoryStore.loadDirectories(this.id, '/', 3);
+    }
     this.createForm();
+    if (this.hideDirectory && this.path) {
+      this.applyDirectoryPath(this.path);
+    }
     this.isEdit ? this.populateForm() : this.loadingReady();
 
     this.snapScheduleForm
       .get('directory')
       .valueChanges.pipe(
-        filter(() => !this.isEdit),
+        filter(() => !this.isEdit && !this.hideDirectory),
         debounceTime(DEBOUNCE_TIMER),
         tap(() => {
           this.isSubvolume = false;
@@ -173,32 +222,30 @@ export class CephfsSnapshotscheduleFormComponent extends CdForm implements OnIni
     this.action = this.actionLabels.EDIT;
     this.snapScheduleService.getSnapshotSchedule(this.path, this.fsName, false).subscribe({
       next: (response: SnapshotSchedule[]) => {
-        const first = response.find((x) => x.path === this.path);
+        const schedule = response.find((x) => x.path === this.path);
+        const offset = moment().utcOffset();
+        const startDate = moment
+          .parseZone(schedule.start)
+          .utc()
+          .utcOffset(offset)
+          .local()
+          .format('YYYY-MM-DD HH:mm:ss');
         this.snapScheduleForm.get('directory').disable();
-        this.snapScheduleForm.get('directory').setValue(first.path);
+        this.snapScheduleForm.get('directory').setValue(schedule.path);
         this.snapScheduleForm.get('startDate').disable();
-        this.snapScheduleForm.get('startDate').setValue({
-          year: new Date(first.start).getUTCFullYear(),
-          month: new Date(first.start).getUTCMonth() + 1,
-          day: new Date(first.start).getUTCDate()
-        });
-        this.snapScheduleForm.get('startTime').disable();
-        this.snapScheduleForm.get('startTime').setValue({
-          hour: new Date(first.start).getUTCHours(),
-          minute: new Date(first.start).getUTCMinutes(),
-          second: new Date(first.start).getUTCSeconds()
-        });
+        this.snapScheduleForm.get('startDate').setValue(startDate);
         this.snapScheduleForm.get('repeatInterval').disable();
-        this.snapScheduleForm.get('repeatInterval').setValue(first.schedule.split('')?.[0]);
+        this.snapScheduleForm.get('repeatInterval').setValue(schedule.schedule.split('')?.[0]);
         this.snapScheduleForm.get('repeatFrequency').disable();
-        this.snapScheduleForm.get('repeatFrequency').setValue(first.schedule.split('')?.[1]);
+        this.snapScheduleForm.get('repeatFrequency').setValue(schedule.schedule.split('')?.[1]);
 
         // retention policies
-        first.retention &&
-          Object.entries(first.retention).forEach(([frequency, interval], idx) => {
-            const freqKey = Object.keys(RetentionFrequency)[
-              Object.values(RetentionFrequency).indexOf(frequency as any)
-            ];
+        schedule.retention &&
+          Object.entries(schedule.retention).forEach(([frequency, interval], idx) => {
+            const freqKey =
+              Object.keys(RetentionFrequency)[
+                Object.values(RetentionFrequency).indexOf(frequency as any)
+              ];
             this.retentionPolicies.push(
               new FormGroup({
                 retentionInterval: new FormControl(interval),
@@ -221,9 +268,6 @@ export class CephfsSnapshotscheduleFormComponent extends CdForm implements OnIni
           validators: [Validators.required]
         }),
         startDate: new FormControl(this.minDate, {
-          validators: [Validators.required]
-        }),
-        startTime: new FormControl(this.currentTime, {
           validators: [Validators.required]
         }),
         repeatInterval: new FormControl(1, {
@@ -285,6 +329,41 @@ export class CephfsSnapshotscheduleFormComponent extends CdForm implements OnIni
       .join('|');
   }
 
+  buildCreatePayload(targetPath?: string): Record<string, unknown> {
+    const values = this.snapScheduleForm.getRawValue() as SnapshotScheduleFormValue;
+    const path = targetPath ?? values.directory;
+    const snapScheduleObj: Record<string, unknown> = {
+      fs: this.fsName,
+      path,
+      snap_schedule: this.parseSchedule(values?.repeatInterval, values?.repeatFrequency),
+      start: new Date(values?.startDate.replace(/\//g, '-').replace(' ', 'T'))
+        .toISOString()
+        .slice(0, 19)
+    };
+
+    const retentionPoliciesValues = this.parseRetentionPolicies(values?.retentionPolicies);
+    if (retentionPoliciesValues) {
+      snapScheduleObj['retention_policy'] = retentionPoliciesValues;
+    }
+
+    if (this.isSubvolume) {
+      // When targetPath is provided (multi-path mirroring), derive subvol/group
+      // from that path so we don't reuse the first path's subvolume context.
+      const subvolumeGroup = targetPath ? path?.split?.('/')?.[2] : this.subvolumeGroup;
+      const subvolume = targetPath ? path?.split?.('/')?.[3] : this.subvolume;
+      const isDefaultSubvolumeGroup = targetPath
+        ? subvolumeGroup === DEFAULT_SUBVOLUME_GROUP
+        : this.isDefaultSubvolumeGroup;
+
+      snapScheduleObj['subvol'] = subvolume;
+      if (!isDefaultSubvolumeGroup) {
+        snapScheduleObj['group'] = subvolumeGroup;
+      }
+    }
+
+    return snapScheduleObj;
+  }
+
   submit() {
     this.validateSchedule()(this.snapScheduleForm).subscribe({
       next: () => {
@@ -293,12 +372,10 @@ export class CephfsSnapshotscheduleFormComponent extends CdForm implements OnIni
           return;
         }
 
-        const values = this.snapScheduleForm.value as SnapshotScheduleFormValue;
-
         if (this.isEdit) {
-          const retentionPoliciesToAdd = (this.snapScheduleForm.get(
-            'retentionPolicies'
-          ) as FormArray).controls
+          const retentionPoliciesToAdd = (
+            this.snapScheduleForm.get('retentionPolicies') as FormArray
+          ).controls
             ?.filter(
               (ctrl) =>
                 !ctrl.get('retentionInterval').disabled && !ctrl.get('retentionFrequency').disabled
@@ -329,31 +406,11 @@ export class CephfsSnapshotscheduleFormComponent extends CdForm implements OnIni
                 this.snapScheduleForm.setErrors({ cdSubmitButton: true });
               },
               complete: () => {
-                this.activeModal.close();
+                this.closeModal();
               }
             });
         } else {
-          const snapScheduleObj = {
-            fs: this.fsName,
-            path: values.directory,
-            snap_schedule: this.parseSchedule(values?.repeatInterval, values?.repeatFrequency),
-            start: this.parseDatetime(values?.startDate, values?.startTime)
-          };
-
-          const retentionPoliciesValues = this.parseRetentionPolicies(values?.retentionPolicies);
-
-          if (retentionPoliciesValues) {
-            snapScheduleObj['retention_policy'] = retentionPoliciesValues;
-          }
-
-          if (this.isSubvolume) {
-            snapScheduleObj['subvol'] = this.subvolume;
-          }
-
-          if (this.isSubvolume && !this.isDefaultSubvolumeGroup) {
-            snapScheduleObj['group'] = this.subvolumeGroup;
-          }
-
+          const snapScheduleObj = this.buildCreatePayload();
           this.taskWrapper
             .wrapTaskAroundCall({
               task: new FinishedTask('cephfs/snapshot/schedule/' + URLVerbs.CREATE, {
@@ -366,7 +423,7 @@ export class CephfsSnapshotscheduleFormComponent extends CdForm implements OnIni
                 this.snapScheduleForm.setErrors({ cdSubmitButton: true });
               },
               complete: () => {
-                this.activeModal.close();
+                this.closeModal();
               }
             });
         }
@@ -379,6 +436,9 @@ export class CephfsSnapshotscheduleFormComponent extends CdForm implements OnIni
       const directory = frm.get('directory');
       const repeatFrequency = frm.get('repeatFrequency');
       const repeatInterval = frm.get('repeatInterval');
+      const directoryPath = this.hideDirectory
+        ? (directory?.getRawValue?.() ?? directory?.value)
+        : directory?.value;
 
       if (this.isEdit) {
         return of(null);
@@ -388,7 +448,7 @@ export class CephfsSnapshotscheduleFormComponent extends CdForm implements OnIni
         switchMap(() =>
           this.snapScheduleService
             .checkScheduleExists(
-              directory?.value,
+              directoryPath,
               this.fsName,
               repeatInterval?.value,
               repeatFrequency?.value,
@@ -414,6 +474,29 @@ export class CephfsSnapshotscheduleFormComponent extends CdForm implements OnIni
     return (frm.get(frmArrayName) as FormArray)?.controls?.[idx]?.get?.(ctrl);
   }
 
+  private applyDirectoryPath(path: string): void {
+    const directoryControl = this.snapScheduleForm.get('directory');
+    directoryControl.setValue(path);
+    directoryControl.disable();
+    this.subvolumeGroup = path?.split?.('/')?.[2];
+    this.subvolume = path?.split?.('/')?.[3];
+
+    if (!this.subvolume || !this.subvolumeGroup || !this.fsName) {
+      return;
+    }
+
+    this.subvolumeService
+      .exists(
+        this.subvolume,
+        this.fsName,
+        this.subvolumeGroup === DEFAULT_SUBVOLUME_GROUP ? '' : this.subvolumeGroup
+      )
+      .subscribe((exists: boolean) => {
+        this.isSubvolume = exists;
+        this.isDefaultSubvolumeGroup = exists && this.subvolumeGroup === DEFAULT_SUBVOLUME_GROUP;
+      });
+  }
+
   validateRetention() {
     return (frm: FormGroup) => {
       return timer(VALIDATON_TIMER).pipe(
@@ -436,7 +519,7 @@ export class CephfsSnapshotscheduleFormComponent extends CdForm implements OnIni
           }
           return this.snapScheduleService
             .checkRetentionPolicyExists(
-              frm.get('directory').value,
+              frm.get('directory').getRawValue?.() ?? frm.get('directory').value,
               this.fsName,
               retentionList,
               this.retentionPoliciesToRemove?.map?.((rp) => rp.retentionFrequency) || [],

@@ -1,5 +1,5 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
-// vim: ts=8 sw=2 smarttab
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #pragma once
 
@@ -8,6 +8,7 @@
 #include <ostream>
 
 #include "common/fmt_common.h"
+#include <fmt/ranges.h>
 #include "crimson/os/seastore/onode_manager/staged-fltree/fwd.h"
 #include "crimson/os/seastore/onode_manager/staged-fltree/node_types.h"
 #include "crimson/os/seastore/onode_manager/staged-fltree/value.h"
@@ -91,7 +92,7 @@ struct MatchHistory {
     } else if (*match == MatchKindCMP::GT) {
       return os << "GT";
     } else {
-      ceph_abort("impossble path");
+      ceph_abort_msg("impossble path");
     }
   }
 
@@ -318,7 +319,7 @@ const staged_position_t<STAGE>& cast_down(const search_position_t& pos) {
 #endif
     return pos.nxt.nxt;
   } else {
-    ceph_abort("impossible path");
+    ceph_abort_msg("impossible path");
   }
 }
 
@@ -340,7 +341,7 @@ staged_position_t<STAGE>& cast_down_fill_0(search_position_t& pos) {
     pos.nxt.index = 0;
     return pos.nxt.nxt;
   } else {
-    ceph_abort("impossible path");
+    ceph_abort_msg("impossible path");
   }
 }
 
@@ -356,7 +357,7 @@ search_position_t normalize(staged_position_t<STAGE>&& pos) {
   } else if (STAGE == STAGE_RIGHT) {
     return {0u, {0u, std::move(pos)}};
   } else {
-    ceph_abort("impossible path");
+    ceph_abort_msg("impossible path");
   }
 }
 
@@ -444,6 +445,13 @@ std::ostream& operator<<(
 
 
 namespace fmt {
+// staged_position_t has static begin()/end() factory methods unrelated to
+// iteration; fmt's range auto-detection picks them up and tries to
+// dereference the (non-dereferenceable) result, so opt out explicitly.
+template <crimson::os::seastore::onode::match_stage_t S>
+struct is_range<crimson::os::seastore::onode::staged_position_t<S>, char>
+  : std::false_type {};
+
 template <crimson::os::seastore::onode::match_stage_t S>
 struct formatter<crimson::os::seastore::onode::staged_position_t<S>> {
   constexpr auto parse(fmt::format_parse_context& ctx) { return ctx.begin(); }

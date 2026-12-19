@@ -18,9 +18,48 @@ import smb.enums
         (smb.enums.State.UPDATED, "updated"),
         (smb.enums.AuthMode.USER, "user"),
         (smb.enums.AuthMode.ACTIVE_DIRECTORY, "active-directory"),
-        (smb.enums.JoinSourceType.PASSWORD, "password"),
-        (smb.enums.UserGroupSourceType.INLINE, "inline"),
     ],
 )
 def test_stringified(value, strval):
     assert str(value) == strval
+
+
+def test_login_access_expand():
+    assert smb.enums.LoginAccess.ADMIN.expand() == smb.enums.LoginAccess.ADMIN
+    assert (
+        smb.enums.LoginAccess.READ_ONLY.expand()
+        == smb.enums.LoginAccess.READ_ONLY
+    )
+    assert (
+        smb.enums.LoginAccess.READ_ONLY_SHORT.expand()
+        == smb.enums.LoginAccess.READ_ONLY
+    )
+    assert (
+        smb.enums.LoginAccess.READ_WRITE.expand()
+        == smb.enums.LoginAccess.READ_WRITE
+    )
+    assert (
+        smb.enums.LoginAccess.READ_WRITE_SHORT.expand()
+        == smb.enums.LoginAccess.READ_WRITE
+    )
+    assert smb.enums.LoginAccess.NONE.expand() == smb.enums.LoginAccess.NONE
+
+
+def test_client_compat_enum():
+    """Test ClientSupportMode enum values and string representation."""
+    assert smb.enums.ClientSupportMode.DEFAULT == 'default'
+    assert smb.enums.ClientSupportMode.MACOS == 'macos'
+    assert str(smb.enums.ClientSupportMode.DEFAULT) == 'default'
+    assert str(smb.enums.ClientSupportMode.MACOS) == 'macos'
+
+
+def test_client_compat_values():
+    """Test that ClientSupportMode can be constructed from string values."""
+    assert (
+        smb.enums.ClientSupportMode('default')
+        == smb.enums.ClientSupportMode.DEFAULT
+    )
+    assert (
+        smb.enums.ClientSupportMode('macos')
+        == smb.enums.ClientSupportMode.MACOS
+    )

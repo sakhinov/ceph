@@ -15,12 +15,22 @@ import { RbdPool } from './rbd.model';
   providedIn: 'root'
 })
 export class RbdService extends ApiClient {
-  constructor(private http: HttpClient, private rbdConfigurationService: RbdConfigurationService) {
+  constructor(
+    private http: HttpClient,
+    private rbdConfigurationService: RbdConfigurationService
+  ) {
     super();
   }
 
   isRBDPool(pool: any) {
     return _.indexOf(pool.application_metadata, 'rbd') !== -1 && !pool.pool_name.includes('/');
+  }
+
+  isRBDCapablePool(pool: any): boolean {
+    return (
+      pool.type === 'replicated' ||
+      (pool.type === 'erasure' && (pool.flags_names || '').includes('supports_omap'))
+    );
   }
 
   create(rbd: any) {

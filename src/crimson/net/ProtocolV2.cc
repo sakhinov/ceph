@@ -1,10 +1,11 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #include "ProtocolV2.h"
 
 #include <fmt/format.h>
 #include <fmt/ranges.h>
+#include <seastar/core/coroutine.hh>
 #include "include/msgr.h"
 #include "include/random.h"
 #include "msg/msg_fmt.h"
@@ -137,7 +138,7 @@ void ProtocolV2::start_connect(const entity_addr_t& _peer_addr,
   conn.set_peer_name(_peer_name);
   conn.policy = messenger.get_policy(_peer_name.type());
   client_cookie = generate_client_cookie();
-  logger().info("{} ProtocolV2::start_connect(): peer_addr={}, peer_name={}, cc={}"
+  logger().info("{} ProtocolV2::start_connect(): peer_addr={}, peer_name={}, client_cookie=0x{:x}"
                 " policy(lossy={}, server={}, standby={}, resetcheck={})",
                 conn, _peer_addr, _peer_name, client_cookie,
                 conn.policy.lossy, conn.policy.server,
@@ -407,8 +408,8 @@ ProtocolV2::banner_exchange(bool is_connect)
   auto len_payload = static_cast<uint16_t>(banner_payload.length());
   encode(len_payload, bl, 0);
   bl.claim_append(banner_payload);
-  logger().debug("{} SEND({}) banner: len_payload={}, supported={}, "
-                 "required={}, banner=\"{}\"",
+  logger().debug("{} SEND({}) banner: len_payload={}, supported=0x{:x}, "
+                 "required=0x{:x}, banner=\"{}\"",
                  conn, bl.length(), len_payload,
                  CRIMSON_MSGR2_SUPPORTED_FEATURES,
                  CEPH_MSGR2_REQUIRED_FEATURES,
@@ -484,7 +485,7 @@ ProtocolV2::banner_exchange(bool is_connect)
       logger().warn("{} decode banner payload failed", conn);
       abort_in_fault();
     }
-    logger().debug("{} RECV({}) banner features: supported={} required={}",
+    logger().debug("{} RECV({}) banner features: supported=0x{:x} required=0x{:x}",
                    conn, bl.length(),
                    _peer_supported_features, _peer_required_features);
 
@@ -493,13 +494,13 @@ ProtocolV2::banner_exchange(bool is_connect)
     uint64_t required_features = CEPH_MSGR2_REQUIRED_FEATURES;
     if ((required_features & _peer_supported_features) != required_features) {
       logger().error("{} peer does not support all required features"
-                     " required={} peer_supported={}",
+                     " required=0x{:x} peer_supported=0x{:x}",
                      conn, required_features, _peer_supported_features);
       ABORT_IN_CLOSE(is_connect);
     }
     if ((supported_features & _peer_required_features) != _peer_required_features) {
       logger().error("{} we do not support all peer required features"
-                     " peer_required={} supported={}",
+                     " peer_required=0x{:x} supported=0x{:x}",
                      conn, _peer_required_features, supported_features);
       ABORT_IN_CLOSE(is_connect);
     }
@@ -530,82 +531,176 @@ ProtocolV2::banner_exchange(bool is_connect)
   });
 }
 
+// AUTH
+
+namespace {
+
+// Buffer refcounts aren't atomic in crimson, so a buffer must never be
+// referenced from two reactors. Bytes cross to and from the auth reactor
+// only as fresh copies.
+ceph::bufferlist copy_bl(const ceph::bufferlist& bl)
+{
+  ceph::bufferlist ret;
+  if (bl.length()) {
+    ceph::bufferptr p(bl.length());
+    bl.cbegin().copy(bl.length(), p.c_str());
+    ret.append(std::move(p));
+  }
+  return ret;
+}
+
+ceph::bufferlist to_bl(const std::string& s)
+{
+  ceph::bufferlist ret;
+  ret.append(s);
+  return ret;
+}
+
+} // anonymous namespace
+
+/*
+ * Run func(meta) on the reactor the auth client and server live on. If
+ * that is another reactor, func runs there on remote_auth_meta, which
+ * mirrors auth_method and con_mode, and finish_remote_auth() copies the
+ * negotiated keys back. func may read the caller's state, but must copy
+ * buffers with copy_bl() and return only plain values.
+ */
+template <typename Func>
+seastar::future<std::invoke_result_t<Func&, AuthConnectionMeta&>>
+ProtocolV2::call_auth(Func func)
+{
+  const auto auth_shard = messenger.get_auth_shard();
+  if (auth_shard == seastar::this_shard_id()) {
+    co_return std::invoke(func, *auth_meta);
+  }
+  if (!remote_auth_meta) {
+    remote_auth_meta = co_await seastar::smp::submit_to(auth_shard, [] {
+      return seastar::make_foreign(std::make_unique<AuthConnectionMeta>());
+    });
+  }
+  co_return co_await seastar::smp::submit_to(auth_shard,
+    [meta=remote_auth_meta.get(),
+     auth_method=auth_meta->auth_method,
+     con_mode=auth_meta->con_mode,
+     &func] {
+    meta->auth_method = auth_method;
+    meta->con_mode = con_mode;
+    return std::invoke(func, *meta);
+  });
+}
+
+seastar::future<> ProtocolV2::finish_remote_auth()
+{
+  if (!remote_auth_meta) {
+    co_return;
+  }
+  auto [session_key, connection_secret] = co_await seastar::smp::submit_to(
+    remote_auth_meta.get_owner_shard(), [meta=remote_auth_meta.get()] {
+    std::optional<std::string> session_key;
+    if (!meta->session_key.empty()) {
+      using ceph::encode;
+      ceph::bufferlist bl;
+      encode(meta->session_key, bl);
+      session_key = bl.to_str();
+    }
+    return std::make_pair(std::move(session_key), meta->connection_secret);
+  });
+  if (session_key) {
+    using ceph::decode;
+    auto bl = to_bl(*session_key);
+    auto p = bl.cbegin();
+    decode(auth_meta->session_key, p);
+  }
+  auth_meta->connection_secret = std::move(connection_secret);
+  remote_auth_meta = {};
+}
+
 // CONNECTING state
 
 seastar::future<> ProtocolV2::handle_auth_reply()
 {
-  return frame_assembler->read_main_preamble(
-  ).then([this](auto ret) {
-    switch (ret.tag) {
-      case Tag::AUTH_BAD_METHOD:
-        return frame_assembler->read_frame_payload(
-        ).then([this](auto payload) {
-          // handle_auth_bad_method() logic
-          auto bad_method = AuthBadMethodFrame::Decode(payload->back());
-          logger().warn("{} GOT AuthBadMethodFrame: method={} result={}, "
-                        "allowed_methods={}, allowed_modes={}",
-                        conn, bad_method.method(), cpp_strerror(bad_method.result()),
-                        bad_method.allowed_methods(), bad_method.allowed_modes());
-          ceph_assert(messenger.get_auth_client());
-          int r = messenger.get_auth_client()->handle_auth_bad_method(
-              conn, *auth_meta,
-              bad_method.method(), bad_method.result(),
-              bad_method.allowed_methods(), bad_method.allowed_modes());
-          if (r < 0) {
-            logger().warn("{} auth_client handle_auth_bad_method returned {}",
-                          conn, r);
-            abort_in_fault();
-          }
-          return client_auth(bad_method.allowed_methods());
-        });
-      case Tag::AUTH_REPLY_MORE:
-        return frame_assembler->read_frame_payload(
-        ).then([this](auto payload) {
-          // handle_auth_reply_more() logic
-          auto auth_more = AuthReplyMoreFrame::Decode(payload->back());
-          logger().debug("{} GOT AuthReplyMoreFrame: payload_len={}",
-                         conn, auth_more.auth_payload().length());
-          ceph_assert(messenger.get_auth_client());
-          // let execute_connecting() take care of the thrown exception
-          auto reply = messenger.get_auth_client()->handle_auth_reply_more(
-            conn, *auth_meta, auth_more.auth_payload());
-          auto more_reply = AuthRequestMoreFrame::Encode(reply);
-          logger().debug("{} WRITE AuthRequestMoreFrame: payload_len={}",
-                         conn, reply.length());
-          return frame_assembler->write_flush_frame(more_reply);
-        }).then([this] {
-          return handle_auth_reply();
-        });
-      case Tag::AUTH_DONE:
-        return frame_assembler->read_frame_payload(
-        ).then([this](auto payload) {
-          // handle_auth_done() logic
-          auto auth_done = AuthDoneFrame::Decode(payload->back());
-          logger().debug("{} GOT AuthDoneFrame: gid={}, con_mode={}, payload_len={}",
-                         conn, auth_done.global_id(),
-                         ceph_con_mode_name(auth_done.con_mode()),
-                         auth_done.auth_payload().length());
-          ceph_assert(messenger.get_auth_client());
-          int r = messenger.get_auth_client()->handle_auth_done(
-              conn,
-              *auth_meta,
-              auth_done.global_id(),
-              auth_done.con_mode(),
-              auth_done.auth_payload());
-          if (r < 0) {
-            logger().warn("{} auth_client handle_auth_done returned {}", conn, r);
-            abort_in_fault();
-          }
-          auth_meta->con_mode = auth_done.con_mode();
-          frame_assembler->create_session_stream_handlers(*auth_meta, false);
-          return finish_auth();
-        });
-      default: {
-        unexpected_tag(ret.tag, conn, "handle_auth_reply");
-        return seastar::now();
+  auto ret = co_await frame_assembler->read_main_preamble();
+  switch (ret.tag) {
+    case Tag::AUTH_BAD_METHOD: {
+      auto payload = co_await frame_assembler->read_frame_payload();
+      // handle_auth_bad_method() logic
+      auto bad_method = AuthBadMethodFrame::Decode(payload->back());
+      logger().warn("{} GOT AuthBadMethodFrame: method={} result={}, "
+                    "allowed_methods={}, allowed_modes={}",
+                    conn, bad_method.method(), cpp_strerror(bad_method.result()),
+                    bad_method.allowed_methods(), bad_method.allowed_modes());
+      ceph_assert(messenger.get_auth_client());
+      int r = co_await call_auth(
+        [this, ac=messenger.get_auth_client(),
+         &bad_method](AuthConnectionMeta &meta) {
+        return ac->handle_auth_bad_method(
+            conn, meta,
+            bad_method.method(), bad_method.result(),
+            bad_method.allowed_methods(), bad_method.allowed_modes());
+      });
+      if (r < 0) {
+        logger().warn("{} auth_client handle_auth_bad_method returned {}",
+                      conn, r);
+        abort_in_fault();
       }
+      co_await client_auth(bad_method.allowed_methods());
+      co_return;
     }
-  });
+    case Tag::AUTH_REPLY_MORE: {
+      auto payload = co_await frame_assembler->read_frame_payload();
+      // handle_auth_reply_more() logic
+      auto auth_more = AuthReplyMoreFrame::Decode(payload->back());
+      logger().debug("{} GOT AuthReplyMoreFrame: payload_len={}",
+                     conn, auth_more.auth_payload().length());
+      ceph_assert(messenger.get_auth_client());
+      // let execute_connecting() take care of the thrown exception
+      auto reply = to_bl(co_await call_auth(
+        [this, ac=messenger.get_auth_client(),
+         &auth_more](AuthConnectionMeta &meta) {
+        return ac->handle_auth_reply_more(
+          conn, meta, copy_bl(auth_more.auth_payload())).to_str();
+      }));
+      auto more_reply = AuthRequestMoreFrame::Encode(reply);
+      logger().debug("{} WRITE AuthRequestMoreFrame: payload_len={}",
+                     conn, reply.length());
+      co_await frame_assembler->write_flush_frame(more_reply);
+      co_await handle_auth_reply();
+      co_return;
+    }
+    case Tag::AUTH_DONE: {
+      auto payload = co_await frame_assembler->read_frame_payload();
+      // handle_auth_done() logic
+      auto auth_done = AuthDoneFrame::Decode(payload->back());
+      logger().debug("{} GOT AuthDoneFrame: gid={}, con_mode={}, payload_len={}",
+                     conn, auth_done.global_id(),
+                     ceph_con_mode_name(auth_done.con_mode()),
+                     auth_done.auth_payload().length());
+      ceph_assert(messenger.get_auth_client());
+      int r = co_await call_auth(
+        [this, ac=messenger.get_auth_client(),
+         &auth_done](AuthConnectionMeta &meta) {
+        return ac->handle_auth_done(
+            conn,
+            meta,
+            auth_done.global_id(),
+            auth_done.con_mode(),
+            copy_bl(auth_done.auth_payload()));
+      });
+      if (r < 0) {
+        logger().warn("{} auth_client handle_auth_done returned {}", conn, r);
+        abort_in_fault();
+      }
+      auth_meta->con_mode = auth_done.con_mode();
+      co_await finish_remote_auth();
+      frame_assembler->create_session_stream_handlers(*auth_meta, false);
+      co_await finish_auth();
+      co_return;
+    }
+    default: {
+      unexpected_tag(ret.tag, conn, "handle_auth_reply");
+      co_return;
+    }
+  }
 }
 
 seastar::future<> ProtocolV2::client_auth(std::vector<uint32_t> &allowed_methods)
@@ -613,23 +708,27 @@ seastar::future<> ProtocolV2::client_auth(std::vector<uint32_t> &allowed_methods
   // send_auth_request() logic
   ceph_assert(messenger.get_auth_client());
 
+  using request_t = std::tuple<uint32_t, std::vector<uint32_t>, std::string>;
+  request_t request;
   try {
-    auto [auth_method, preferred_modes, bl] =
-      messenger.get_auth_client()->get_auth_request(conn, *auth_meta);
-    auth_meta->auth_method = auth_method;
-    auto frame = AuthRequestFrame::Encode(auth_method, preferred_modes, bl);
-    logger().debug("{} WRITE AuthRequestFrame: method={},"
-                   " preferred_modes={}, payload_len={}",
-                   conn, auth_method, preferred_modes, bl.length());
-    return frame_assembler->write_flush_frame(frame
-    ).then([this] {
-      return handle_auth_reply();
+    request = co_await call_auth(
+      [this, ac=messenger.get_auth_client()](AuthConnectionMeta &meta) {
+      auto [auth_method, preferred_modes, bl] = ac->get_auth_request(conn, meta);
+      return request_t{auth_method, std::move(preferred_modes), bl.to_str()};
     });
   } catch (const crimson::auth::error& e) {
     logger().error("{} get_initial_auth_request returned {}", conn, e.what());
     ABORT_IN_CLOSE(true);
-    return seastar::now();
   }
+  auto& [auth_method, preferred_modes, bl_str] = request;
+  auto bl = to_bl(bl_str);
+  auth_meta->auth_method = auth_method;
+  auto frame = AuthRequestFrame::Encode(auth_method, preferred_modes, bl);
+  logger().debug("{} WRITE AuthRequestFrame: method={},"
+                 " preferred_modes={}, payload_len={}",
+                 conn, auth_method, preferred_modes, bl.length());
+  co_await frame_assembler->write_flush_frame(frame);
+  co_await handle_auth_reply();
 }
 
 seastar::future<ProtocolV2::next_step_t>
@@ -663,8 +762,8 @@ ProtocolV2::client_connect()
       client_cookie);
 
   logger().debug("{} WRITE ClientIdentFrame: addrs={}, target={}, gid={},"
-                 " gs={}, features_supported={}, features_required={},"
-                 " flags={}, cookie={}",
+                 " gs={}, features_supported=0x{:x}, features_required=0x{:x},"
+                 " flags=0x{:x}, client_cookie=0x{:x}",
                  conn, messenger.get_myaddrs(), conn.target_addr,
                  messenger.get_myname().num(), global_seq,
                  conn.policy.features_supported,
@@ -680,7 +779,7 @@ ProtocolV2::client_connect()
         ).then([this](auto payload) {
           // handle_ident_missing_features() logic
           auto ident_missing = IdentMissingFeaturesFrame::Decode(payload->back());
-          logger().warn("{} GOT IdentMissingFeaturesFrame: features={}"
+          logger().warn("{} GOT IdentMissingFeaturesFrame: features=0x{:x}"
                         " (client does not support all server features)",
                         conn, ident_missing.features());
           abort_in_fault();
@@ -713,8 +812,8 @@ ProtocolV2::client_connect()
           auto server_ident = ServerIdentFrame::Decode(payload->back());
           logger().debug("{} GOT ServerIdentFrame:"
                          " addrs={}, gid={}, gs={},"
-                         " features_supported={}, features_required={},"
-                         " flags={}, cookie={}",
+                         " features_supported=0x{:x}, features_required=0x{:x},"
+                         " flags=0x{:x}, server_cookie=0x{:x}",
                          conn,
                          server_ident.addrs(), server_ident.gid(),
                          server_ident.global_seq(),
@@ -751,7 +850,7 @@ ProtocolV2::client_connect()
           conn.set_peer_id(server_ident.gid());
           conn.set_features(server_ident.supported_features() &
                             conn.policy.features_supported);
-          logger().debug("{} UPDATE: features={}", conn, conn.get_features());
+          logger().debug("{} UPDATE: features=0x{:x}", conn, conn.get_features());
           peer_global_seq = server_ident.global_seq();
 
           bool lossy = server_ident.flags() & CEPH_MSG_CONNECT_LOSSY;
@@ -760,7 +859,7 @@ ProtocolV2::client_connect()
             conn.policy.lossy = lossy;
           }
           if (lossy && (connect_seq != 0 || server_cookie != 0)) {
-            logger().warn("{} UPDATE cs=0({}) sc=0({}) for lossy policy",
+            logger().warn("{} UPDATE cs=0(was {}) server_cookie=0x0(was 0x{:x}) for lossy policy",
                           conn, connect_seq, server_cookie);
             connect_seq = 0;
             server_cookie = 0;
@@ -786,8 +885,8 @@ ProtocolV2::client_reconnect()
                                           global_seq,
                                           connect_seq,
                                           io_states.in_seq);
-  logger().debug("{} WRITE ReconnectFrame: addrs={}, client_cookie={},"
-                 " server_cookie={}, gs={}, cs={}, in_seq={}",
+  logger().debug("{} WRITE ReconnectFrame: addrs={}, client_cookie=0x{:x},"
+                 " server_cookie=0x{:x}, gs={}, cs={}, in_seq={}",
                  conn, messenger.get_myaddrs(),
                  client_cookie, server_cookie,
                  global_seq, connect_seq, io_states.in_seq);
@@ -908,7 +1007,7 @@ void ProtocolV2::execute_connecting()
           logger().info("[Test] got BLOCK");
           return conn.interceptor->blocker.block();
         default:
-          ceph_abort("unexpected action from trap");
+          ceph_abort_msg("unexpected action from trap");
           return seastar::now();
         }
       });;
@@ -947,6 +1046,7 @@ void ProtocolV2::execute_connecting()
       return seastar::now();
     }).then([this] {
       auth_meta = seastar::make_lw_shared<AuthConnectionMeta>();
+      remote_auth_meta = {};
       frame_assembler->reset_handlers();
       frame_assembler->start_recording();
       return banner_exchange(true);
@@ -1000,7 +1100,7 @@ void ProtocolV2::execute_connecting()
         // there are 2 hops with dispatch_connect()
         crosscore.prepare_submit();
         logger().info("{} connected: gs={}, pgs={}, cs={}, "
-                      "client_cookie={}, server_cookie={}, {}, new_sid={}, "
+                      "client_cookie=0x{:x}, server_cookie=0x{:x}, {}, new_sid={}, "
                       "send {} IOHandler::dispatch_connect()",
                       conn, global_seq, peer_global_seq, connect_seq,
                       client_cookie, server_cookie, io_states,
@@ -1041,7 +1141,7 @@ void ProtocolV2::execute_connecting()
         return seastar::now();
        }
        default: {
-        ceph_abort("impossible next step");
+        ceph_abort_msg("impossible next step");
        }
       }
     }).handle_exception([this](std::exception_ptr eptr) {
@@ -1056,101 +1156,108 @@ seastar::future<> ProtocolV2::_auth_bad_method(int r)
 {
   // _auth_bad_method() logic
   ceph_assert(r < 0);
-  auto [allowed_methods, allowed_modes] =
-      messenger.get_auth_server()->get_supported_auth_methods(conn.get_peer_type());
+  auto [allowed_methods, allowed_modes] = co_await call_auth(
+    [this, as=messenger.get_auth_server()](AuthConnectionMeta &meta) {
+    return std::make_pair(
+      as->get_supported_auth_methods(conn.get_peer_type()),
+      as->get_supported_con_modes(conn.get_peer_type(), meta.auth_method));
+  });
   auto bad_method = AuthBadMethodFrame::Encode(
       auth_meta->auth_method, r, allowed_methods, allowed_modes);
   logger().warn("{} WRITE AuthBadMethodFrame: method={}, result={}, "
                 "allowed_methods={}, allowed_modes={})",
                 conn, auth_meta->auth_method, cpp_strerror(r),
                 allowed_methods, allowed_modes);
-  return frame_assembler->write_flush_frame(bad_method
-  ).then([this] {
-    return server_auth();
-  });
+  co_await frame_assembler->write_flush_frame(bad_method);
+  co_await server_auth();
 }
 
 seastar::future<> ProtocolV2::_handle_auth_request(bufferlist& auth_payload, bool more)
 {
   // _handle_auth_request() logic
   ceph_assert(messenger.get_auth_server());
-  bufferlist reply;
-  int r = messenger.get_auth_server()->handle_auth_request(
-      conn,
-      *auth_meta,
-      more,
-      auth_meta->auth_method,
-      auth_payload,
-      &conn.peer_global_id,
-      &reply);
+  auto [r, peer_global_id, reply_str] = co_await call_auth(
+    [this, as=messenger.get_auth_server(), more, &auth_payload,
+     gid=conn.peer_global_id]
+    (AuthConnectionMeta &meta) mutable {
+    bufferlist reply;
+    int ret = as->handle_auth_request(
+        conn,
+        meta,
+        more,
+        meta.auth_method,
+        copy_bl(auth_payload),
+        &gid,
+        &reply);
+    return std::make_tuple(ret, gid, reply.to_str());
+  });
+  conn.peer_global_id = peer_global_id;
+  auto reply = to_bl(reply_str);
   switch (r) {
    // successful
    case 1: {
+    co_await finish_remote_auth();
     auto auth_done = AuthDoneFrame::Encode(
         conn.peer_global_id, auth_meta->con_mode, reply);
     logger().debug("{} WRITE AuthDoneFrame: gid={}, con_mode={}, payload_len={}",
                    conn, conn.peer_global_id,
                    ceph_con_mode_name(auth_meta->con_mode), reply.length());
-    return frame_assembler->write_flush_frame(auth_done
-    ).then([this] {
-      ceph_assert(auth_meta);
-      frame_assembler->create_session_stream_handlers(*auth_meta, true);
-      return finish_auth();
-    });
+    co_await frame_assembler->write_flush_frame(auth_done);
+    ceph_assert(auth_meta);
+    frame_assembler->create_session_stream_handlers(*auth_meta, true);
+    co_await finish_auth();
+    co_return;
    }
    // auth more
    case 0: {
     auto more = AuthReplyMoreFrame::Encode(reply);
     logger().debug("{} WRITE AuthReplyMoreFrame: payload_len={}",
                    conn, reply.length());
-    return frame_assembler->write_flush_frame(more
-    ).then([this] {
-      return frame_assembler->read_main_preamble();
-    }).then([this](auto ret) {
-      expect_tag(Tag::AUTH_REQUEST_MORE, ret.tag, conn, "read_auth_request_more");
-      return frame_assembler->read_frame_payload();
-    }).then([this](auto payload) {
-      auto auth_more = AuthRequestMoreFrame::Decode(payload->back());
-      logger().debug("{} GOT AuthRequestMoreFrame: payload_len={}",
-                     conn, auth_more.auth_payload().length());
-      return _handle_auth_request(auth_more.auth_payload(), true);
-    });
+    co_await frame_assembler->write_flush_frame(more);
+    auto ret = co_await frame_assembler->read_main_preamble();
+    expect_tag(Tag::AUTH_REQUEST_MORE, ret.tag, conn, "read_auth_request_more");
+    auto payload = co_await frame_assembler->read_frame_payload();
+    auto auth_more = AuthRequestMoreFrame::Decode(payload->back());
+    logger().debug("{} GOT AuthRequestMoreFrame: payload_len={}",
+                   conn, auth_more.auth_payload().length());
+    co_await _handle_auth_request(auth_more.auth_payload(), true);
+    co_return;
    }
    case -EBUSY: {
     logger().warn("{} auth_server handle_auth_request returned -EBUSY", conn);
     abort_in_fault();
-    return seastar::now();
    }
    default: {
     logger().warn("{} auth_server handle_auth_request returned {}", conn, r);
-    return _auth_bad_method(r);
+    co_await _auth_bad_method(r);
+    co_return;
    }
   }
 }
 
 seastar::future<> ProtocolV2::server_auth()
 {
-  return frame_assembler->read_main_preamble(
-  ).then([this](auto ret) {
-    expect_tag(Tag::AUTH_REQUEST, ret.tag, conn, "read_auth_request");
-    return frame_assembler->read_frame_payload();
-  }).then([this](auto payload) {
-    // handle_auth_request() logic
-    auto request = AuthRequestFrame::Decode(payload->back());
-    logger().debug("{} GOT AuthRequestFrame: method={}, preferred_modes={},"
-                   " payload_len={}",
-                   conn, request.method(), request.preferred_modes(),
-                   request.auth_payload().length());
-    auth_meta->auth_method = request.method();
-    auth_meta->con_mode = messenger.get_auth_server()->pick_con_mode(
-        conn.get_peer_type(), auth_meta->auth_method,
-        request.preferred_modes());
-    if (auth_meta->con_mode == CEPH_CON_MODE_UNKNOWN) {
-      logger().warn("{} auth_server pick_con_mode returned mode CEPH_CON_MODE_UNKNOWN", conn);
-      return _auth_bad_method(-EOPNOTSUPP);
-    }
-    return _handle_auth_request(request.auth_payload(), false);
+  auto ret = co_await frame_assembler->read_main_preamble();
+  expect_tag(Tag::AUTH_REQUEST, ret.tag, conn, "read_auth_request");
+  auto payload = co_await frame_assembler->read_frame_payload();
+  // handle_auth_request() logic
+  auto request = AuthRequestFrame::Decode(payload->back());
+  logger().debug("{} GOT AuthRequestFrame: method={}, preferred_modes={},"
+                 " payload_len={}",
+                 conn, request.method(), request.preferred_modes(),
+                 request.auth_payload().length());
+  auth_meta->auth_method = request.method();
+  auth_meta->con_mode = co_await call_auth(
+    [this, as=messenger.get_auth_server(), &request](AuthConnectionMeta &meta) {
+    return as->pick_con_mode(
+        conn.get_peer_type(), meta.auth_method, request.preferred_modes());
   });
+  if (auth_meta->con_mode == CEPH_CON_MODE_UNKNOWN) {
+    logger().warn("{} auth_server pick_con_mode returned mode CEPH_CON_MODE_UNKNOWN", conn);
+    co_await _auth_bad_method(-EOPNOTSUPP);
+    co_return;
+  }
+  co_await _handle_auth_request(request.auth_payload(), false);
 }
 
 bool ProtocolV2::validate_peer_name(const entity_name_t& peer_name) const
@@ -1223,8 +1330,8 @@ ProtocolV2::handle_existing_connection(SocketConnectionRef existing_conn)
   ProtocolV2 *existing_proto = dynamic_cast<ProtocolV2*>(
       existing_conn->protocol.get());
   ceph_assert(existing_proto);
-  logger().debug("{}(gs={}, pgs={}, cs={}, cc={}, sc={}) connecting,"
-                 " found existing {}(state={}, gs={}, pgs={}, cs={}, cc={}, sc={})",
+  logger().debug("{}(gs={}, pgs={}, cs={}, client_cookie=0x{:x}, server_cookie=0x{:x}) connecting,"
+                 " found existing {}(state={}, gs={}, pgs={}, cs={}, client_cookie=0x{:x}, server_cookie=0x{:x})",
                  conn, global_seq, peer_global_seq, connect_seq,
                  client_cookie, server_cookie,
                  fmt::ptr(existing_conn.get()), get_state_name(existing_proto->state),
@@ -1277,8 +1384,8 @@ ProtocolV2::handle_existing_connection(SocketConnectionRef existing_conn)
       // peer has reset and we're going to reuse the existing connection
       // by replacing the socket
       logger().warn("{} server_connect:"
-                    " found new session (cs={})"
-                    " when existing {} {} is with stale session (cs={}, ss={}),"
+                    " found new session (client_cookie=0x{:x})"
+                    " when existing {} {} is with stale session (client_cookie=0x{:x}, server_cookie=0x{:x}),"
                     " peer must have reset",
                     conn,
                     client_cookie,
@@ -1291,7 +1398,7 @@ ProtocolV2::handle_existing_connection(SocketConnectionRef existing_conn)
       // session establishment interrupted between client_ident and server_ident,
       // continuing...
       logger().warn("{} server_connect: found client session with existing {} {}"
-                    " matched (cs={}, ss={}), continuing session establishment",
+                    " matched (client_cookie=0x{:x}, e_server_cookie=0x{:x}), continuing session establishment",
                     conn,
                     get_state_name(existing_proto->state),
                     *existing_conn,
@@ -1305,7 +1412,8 @@ ProtocolV2::handle_existing_connection(SocketConnectionRef existing_conn)
     if (existing_proto->client_cookie != client_cookie) {
       if (existing_conn->peer_wins()) {
         // acceptor (this connection, the peer) wins
-        logger().warn("{} server_connect: connection race detected (cs={}, e_cs={}, ss=0)"
+        logger().warn("{} server_connect: connection race detected"
+                      " (client_cookie=0x{:x}, e_client_cookie=0x{:x}, server_cookie=0x0)"
                       " and win, reusing existing {} {}",
                       conn,
                       client_cookie,
@@ -1315,7 +1423,8 @@ ProtocolV2::handle_existing_connection(SocketConnectionRef existing_conn)
         return reuse_connection(existing_proto);
       } else {
         // acceptor (this connection, the peer) loses
-        logger().warn("{} server_connect: connection race detected (cs={}, e_cs={}, ss=0)"
+        logger().warn("{} server_connect: connection race detected"
+                      " (client_cookie=0x{:x}, e_client_cookie=0x{:x}, server_cookie=0x0)"
                       " and lose to existing {}, ask client to wait",
                       conn, client_cookie, existing_proto->client_cookie, *existing_conn);
         return existing_conn->send_keepalive().then([this] {
@@ -1324,7 +1433,8 @@ ProtocolV2::handle_existing_connection(SocketConnectionRef existing_conn)
       }
     } else {
       logger().warn("{} server_connect: found client session with existing {} {}"
-                    " matched (cs={}, ss={}), continuing session establishment",
+                    " matched (client_cookie=0x{:x}, e_server_cookie=0x{:x}),"
+                    " continuing session establishment",
                     conn,
                     get_state_name(existing_proto->state),
                     *existing_conn,
@@ -1343,8 +1453,8 @@ ProtocolV2::server_connect()
     // handle_client_ident() logic
     auto client_ident = ClientIdentFrame::Decode(payload->back());
     logger().debug("{} GOT ClientIdentFrame: addrs={}, target={},"
-                   " gid={}, gs={}, features_supported={},"
-                   " features_required={}, flags={}, cookie={}",
+                   " gid={}, gs={}, features_supported=0x{:x},"
+                   " features_required=0x{:x}, flags=0x{:x}, client_cookie=0x{:x}",
                    conn, client_ident.addrs(), client_ident.target_addr(),
                    client_ident.gid(), client_ident.global_seq(),
                    client_ident.supported_features(),
@@ -1388,7 +1498,7 @@ ProtocolV2::server_connect()
       ~(uint64_t)client_ident.supported_features();
     if (feat_missing) {
       auto ident_missing_features = IdentMissingFeaturesFrame::Encode(feat_missing);
-      logger().warn("{} WRITE IdentMissingFeaturesFrame: features={} (peer missing)",
+      logger().warn("{} WRITE IdentMissingFeaturesFrame: features=0x{:x} (peer missing)",
                     conn, feat_missing);
       return frame_assembler->write_flush_frame(ident_missing_features
       ).then([] {
@@ -1397,7 +1507,7 @@ ProtocolV2::server_connect()
     }
     conn.set_features(client_ident.supported_features() &
                       conn.policy.features_supported);
-    logger().debug("{} UPDATE: features={}", conn, conn.get_features());
+    logger().debug("{} UPDATE: features=0x{:x}", conn, conn.get_features());
 
     peer_global_seq = client_ident.global_seq();
 
@@ -1480,8 +1590,8 @@ ProtocolV2::server_reconnect()
     // handle_reconnect() logic
     auto reconnect = ReconnectFrame::Decode(payload->back());
 
-    logger().debug("{} GOT ReconnectFrame: addrs={}, client_cookie={},"
-                   " server_cookie={}, gs={}, cs={}, msg_seq={}",
+    logger().debug("{} GOT ReconnectFrame: addrs={}, client_cookie=0x{:x},"
+                   " server_cookie=0x{:x}, gs={}, cs={}, msg_seq={}",
                    conn, reconnect.addrs(),
                    reconnect.client_cookie(), reconnect.server_cookie(),
                    reconnect.global_seq(), reconnect.connect_seq(),
@@ -1521,8 +1631,8 @@ ProtocolV2::server_reconnect()
     ProtocolV2 *existing_proto = dynamic_cast<ProtocolV2*>(
         existing_conn->protocol.get());
     ceph_assert(existing_proto);
-    logger().debug("{}(gs={}, pgs={}, cs={}, cc={}, sc={}) re-connecting,"
-                   " found existing {}(state={}, gs={}, pgs={}, cs={}, cc={}, sc={})",
+    logger().debug("{}(gs={}, pgs={}, cs={}, client_cookie=0x{:x}, server_cookie=0x{:x}) re-connecting,"
+                   " found existing {}(state={}, gs={}, pgs={}, cs={}, client_cookie=0x{:x}, server_cookie=0x{:x})",
                    conn, global_seq, peer_global_seq, reconnect.connect_seq(),
                    reconnect.client_cookie(), reconnect.server_cookie(),
                    fmt::ptr(existing_conn.get()),
@@ -1549,7 +1659,7 @@ ProtocolV2::server_reconnect()
     if (existing_proto->client_cookie != reconnect.client_cookie()) {
       logger().warn("{} server_reconnect:"
                     " client_cookie mismatch with existing connection {},"
-                    " cc={} rcc={}. I must have reset, reseting client.",
+                    " e_client_cookie=0x{:x} r_client_cookie=0x{:x}. I must have reset, reseting client.",
                     conn, *existing_conn,
                     existing_proto->client_cookie, reconnect.client_cookie());
       return send_reset(conn.policy.resetcheck);
@@ -1561,7 +1671,7 @@ ProtocolV2::server_reconnect()
       //   - connection fault
       //   - b reconnects to a with cookie X, connect_seq=1
       //   - a has cookie==0
-      logger().warn("{} server_reconnect: I was a client (cc={}) and didn't received the"
+      logger().warn("{} server_reconnect: I was a client (e_client_cookie=0x{:x}) and didn't received the"
                     " server_ident with existing connection {}."
                     " Asking peer to resume session establishment",
                     conn, existing_proto->client_cookie, *existing_conn);
@@ -1621,7 +1731,7 @@ ProtocolV2::server_reconnect()
 void ProtocolV2::execute_accepting()
 {
   assert(is_socket_valid);
-  trigger_state(state_t::ACCEPTING, io_state_t::none);
+  trigger_state(state_t::ACCEPTING, io_state_t::delay);
   gate.dispatch_in_background("execute_accepting", conn, [this] {
     return seastar::futurize_invoke([this] {
 #ifdef UNIT_TESTS_BUILT
@@ -1638,6 +1748,7 @@ void ProtocolV2::execute_accepting()
       }
 #endif
       auth_meta = seastar::make_lw_shared<AuthConnectionMeta>();
+      remote_auth_meta = {};
       frame_assembler->reset_handlers();
       frame_assembler->start_recording();
       return banner_exchange(false);
@@ -1690,7 +1801,7 @@ void ProtocolV2::execute_accepting()
         execute_server_wait();
         break;
        default:
-        ceph_abort("impossible next step");
+        ceph_abort_msg("impossible next step");
       }
     }).handle_exception([this](std::exception_ptr eptr) {
       const char *e_what;
@@ -1756,7 +1867,7 @@ void ProtocolV2::execute_establishing(SocketConnectionRef existing_conn) {
   bool is_replace;
   if (existing_conn) {
     logger().info("{} start establishing: gs={}, pgs={}, cs={}, "
-                  "client_cookie={}, server_cookie={}, {}, new_sid={}, "
+                  "client_cookie=0x{:x}, server_cookie=0x{:x}, {}, new_sid={}, "
                   "close existing {}",
                   conn, global_seq, peer_global_seq, connect_seq,
                   client_cookie, server_cookie,
@@ -1776,7 +1887,7 @@ void ProtocolV2::execute_establishing(SocketConnectionRef existing_conn) {
     }
   } else {
     logger().info("{} start establishing: gs={}, pgs={}, cs={}, "
-                  "client_cookie={}, server_cookie={}, {}, new_sid={}, "
+                  "client_cookie=0x{:x}, server_cookie=0x{:x}, {}, new_sid={}, "
                   "no existing",
                   conn, global_seq, peer_global_seq, connect_seq,
                   client_cookie, server_cookie, io_states,
@@ -1877,8 +1988,8 @@ ProtocolV2::send_server_ident()
           server_cookie);
 
   logger().debug("{} WRITE ServerIdentFrame: addrs={}, gid={},"
-                 " gs={}, features_supported={}, features_required={},"
-                 " flags={}, cookie={}",
+                 " gs={}, features_supported=0x{:x}, features_required=0x{:x},"
+                 " flags=0x{:x}, server_cookie=0x{:x}",
                  conn, messenger.get_myaddrs(), messenger.get_myname().num(),
                  global_seq, conn.policy.features_supported,
                  conn.policy.features_required | msgr2_required,
@@ -1907,7 +2018,7 @@ void ProtocolV2::trigger_replacing(bool reconnect,
   // mover.socket shouldn't be shutdown
 
   logger().info("{} start replacing ({}): pgs was {}, cs was {}, "
-                "client_cookie was {}, {}, new_sid={}",
+                "client_cookie was 0x{:x}, {}, new_sid={}",
                 conn, reconnect ? "reconnected" : "connected",
                 peer_global_seq, connect_seq, client_cookie,
                 io_states, mover.socket->get_shard_id());
@@ -2059,7 +2170,7 @@ void ProtocolV2::trigger_replacing(bool reconnect,
       }
       logger().info("{} replaced ({}), going to ready: "
                     "gs={}, pgs={}, cs={}, "
-                    "client_cookie={}, server_cookie={}, {}",
+                    "client_cookie=0x{:x}, server_cookie=0x{:x}, {}",
                     conn, reconnect ? "reconnected" : "connected",
                     global_seq, peer_global_seq, connect_seq,
                     client_cookie, server_cookie, io_states);
@@ -2187,7 +2298,7 @@ void ProtocolV2::execute_wait(bool max_backoff)
 void ProtocolV2::execute_server_wait()
 {
   ceph_assert_always(is_socket_valid);
-  trigger_state(state_t::SERVER_WAIT, io_state_t::none);
+  trigger_state(state_t::SERVER_WAIT, io_state_t::delay);
   gated_execute("execute_server_wait", conn, [this] {
     return frame_assembler->read_exactly(1
     ).then([this](auto bptr) {

@@ -1,5 +1,5 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab ft=cpp
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
 /*
  * Ceph - scalable distributed file system
@@ -21,6 +21,7 @@
 #include "common/random_string.h"
 #include "common/utf8.h"
 
+#include "rgw_arn.h"
 #include "rgw_oidc_provider.h"
 #include "rgw_quota.h"
 #include "rgw_role.h"
@@ -101,6 +102,12 @@ bool validate_name(std::string_view name, std::string* err_msg)
   return true;
 }
 
+ARN root_arn(std::string id)
+{
+  const std::string region; // empty
+  return {Partition::aws, Service::iam, region, std::move(id), "root"};
+}
+
 
 int create(const DoutPrefixProvider* dpp,
            rgw::sal::Driver* driver,
@@ -112,6 +119,13 @@ int create(const DoutPrefixProvider* dpp,
   // validate account name if specified
   if (!op_state.account_name.empty() &&
       !validate_name(op_state.account_name, &err_msg)) {
+    return -EINVAL;
+  }
+
+  // users in the account must share its tenant, so it has to be a valid
+  // tenant name for them
+  if (rgw_validate_tenant_name(op_state.tenant) < 0) {
+    err_msg = "tenant name may only contain alphanumeric and _ characters";
     return -EINVAL;
   }
 
@@ -296,63 +310,193 @@ int remove(const DoutPrefixProvider* dpp,
 
   // make sure the account is empty
   constexpr std::string_view path_prefix; // empty
-  const std::string marker; // empty
-  constexpr uint32_t max_items = 1;
+  constexpr uint32_t max_items = 100;
+
+  rgw::sal::BucketList vector_buckets;
+  do {
+    // the vector buckets of an account are kept in the namespace of the account
+    ret = driver->list_vector_buckets(dpp, info.id, info.id,
+                                      vector_buckets.next_marker, "",
+                                      max_items, vector_buckets, y);
+    if (ret < 0) {
+      err_msg = "Unable to list account vector buckets";
+      return ret;
+    }
+
+    if (!vector_buckets.buckets.empty() && !op_state.purge_data) {
+      err_msg = "The account cannot be deleted until all vector buckets are removed.";
+      return -EEXIST; // change to code that maps to 409: conflict
+    }
+
+    for (const auto& ent : vector_buckets.buckets) {
+      std::unique_ptr<rgw::sal::VectorBucket> vector_bucket;
+      ret = driver->load_vector_bucket(dpp, ent.bucket, &vector_bucket, y);
+      if (ret < 0) {
+        err_msg = fmt::format("unable to load vector bucket {}", ent.bucket.name);
+        return ret;
+      }
+
+      // the indexes hold the data of the vector bucket, and are purged with it
+      constexpr bool delete_indexes = true;
+      ret = vector_bucket->remove(dpp, delete_indexes, y);
+      if (ret < 0) {
+        err_msg = fmt::format("unable to delete vector bucket {}", ent.bucket.name);
+        return ret;
+      }
+      ldpp_dout_fmt(dpp, 1, "Deleted account vector bucket {}", ent.bucket.name);
+    }
+  } while (!vector_buckets.next_marker.empty());
 
   rgw::sal::UserList users;
-  ret = driver->list_account_users(dpp, y, info.id, info.tenant, path_prefix,
-                                   marker, max_items, users);
-  if (ret < 0) {
-    return ret;
-  }
-  if (!users.users.empty()) {
-    err_msg = "The account cannot be deleted until all users are removed.";
-    return -ENOTEMPTY;
-  }
+  do {
+    ret = driver->list_account_users(dpp, y, info.id, info.tenant, path_prefix,
+                                     users.next_marker, max_items, users);
+    if (ret < 0) {
+      err_msg = "Unable to list account users";
+      return ret;
+    }
+    if (!users.users.empty() && !op_state.purge_data) {
+      err_msg = "The account cannot be deleted until all users are removed.";
+      return -ENOTEMPTY;
+    }
+
+    for (const auto& info : users.users) {
+      auto user = driver->get_user(info.user_id);
+      ret = user->remove_user(dpp, y);
+      if (ret < 0) {
+        err_msg = fmt::format("unable to delete user {}", info.user_id.to_str());
+        return ret;
+      }
+      ldpp_dout_fmt(dpp, 1, "Deleted account user {}", info.user_id.to_str());
+    }
+  } while (!users.next_marker.empty());
 
   constexpr bool need_stats = false;
   rgw::sal::BucketList buckets;
-  ret = driver->list_buckets(dpp, info.id, info.tenant, marker, marker,
-                             max_items, need_stats, buckets, y);
-  if (ret < 0) {
-    return ret;
-  }
-  if (!buckets.buckets.empty()) {
-    err_msg = "The account cannot be deleted until all buckets are removed.";
-    return -ENOTEMPTY;
-  }
+  do {
+    ret = driver->list_buckets(dpp, info.id, info.tenant,
+                               buckets.next_marker, "",
+                               max_items, need_stats, buckets, y);
+    if (ret < 0) {
+      err_msg = "Unable to list account buckets";
+      return ret;
+    }
+
+    if (!buckets.buckets.empty() && !op_state.purge_data) {
+      err_msg = "The account cannot be deleted until all buckets are removed.";
+      return -EEXIST; // change to code that maps to 409: conflict
+    }
+
+    for (const auto& ent : buckets.buckets) {
+      std::unique_ptr<rgw::sal::Bucket> bucket;
+      ret = driver->load_bucket(dpp, ent.bucket, &bucket, y);
+      if (ret < 0) {
+        err_msg = fmt::format("unable to load bucket {}", ent.bucket.name);
+        return ret;
+      }
+
+      constexpr bool delete_objects = true;
+      ret = bucket->remove(dpp, delete_objects, y);
+      if (ret < 0) {
+        err_msg = fmt::format("unable to delete bucket {}", ent.bucket.name);
+        return ret;
+      }
+      ldpp_dout_fmt(dpp, 1, "Deleted account bucket {}", ent.bucket.name);
+    }
+  } while (!buckets.next_marker.empty());
 
   rgw::sal::RoleList roles;
-  ret = driver->list_account_roles(dpp, y, info.id, path_prefix,
-                                   marker, max_items, roles);
-  if (ret < 0) {
-    return ret;
-  }
-  if (!roles.roles.empty()) {
-    err_msg = "The account cannot be deleted until all roles are removed.";
-    return -ENOTEMPTY;
-  }
+  do {
+    ret = driver->list_account_roles(dpp, y, info.id, path_prefix,
+                                     roles.next_marker, max_items, roles);
+    if (ret < 0) {
+      err_msg = "Unable to list account roles";
+      return ret;
+    }
+    if (!roles.roles.empty() && !op_state.purge_data) {
+      err_msg = "The account cannot be deleted until all roles are removed.";
+      return -ENOTEMPTY;
+    }
+
+    for (const auto& info : roles.roles) {
+      auto role = driver->get_role(info);
+      ret = role->delete_obj(dpp, y);
+      if (ret < 0) {
+        err_msg = fmt::format("unable to delete role {}", info.arn);
+        return ret;
+      }
+      ldpp_dout_fmt(dpp, 1, "Deleted account role {}", info.arn);
+    }
+  } while (!roles.next_marker.empty());
 
   rgw::sal::GroupList groups;
-  ret = driver->list_account_groups(dpp, y, info.id, path_prefix,
-                                    marker, max_items, groups);
-  if (ret < 0) {
-    return ret;
-  }
-  if (!groups.groups.empty()) {
-    err_msg = "The account cannot be deleted until all groups are removed.";
-    return -ENOTEMPTY;
-  }
+  do {
+    ret = driver->list_account_groups(dpp, y, info.id, path_prefix,
+                                      groups.next_marker, max_items, groups);
+    if (ret < 0) {
+      err_msg = "Unable to list account groups";
+      return ret;
+    }
+    if (!groups.groups.empty() && !op_state.purge_data) {
+      err_msg = "The account cannot be deleted until all groups are removed.";
+      return -ENOTEMPTY;
+    }
+
+    for (const auto& info : groups.groups) {
+      RGWObjVersionTracker objv;
+      ret = driver->remove_group(dpp, y, info, objv);
+      if (ret < 0) {
+        err_msg = fmt::format("unable to delete group {}", info.id);
+        return ret;
+      }
+      ldpp_dout_fmt(dpp, 1, "Deleted account group {}", info.id);
+    }
+  } while (!groups.next_marker.empty());
 
   std::vector<RGWOIDCProviderInfo> providers;
   ret = driver->get_oidc_providers(dpp, y, info.id, providers);
   if (ret < 0) {
+    err_msg = "Unable to list account oidc providers";
     return ret;
   }
-  if (!providers.empty()) {
+  if (!providers.empty() && !op_state.purge_data) {
     err_msg = "The account cannot be deleted until all OpenIDConnectProviders are removed.";
     return -ENOTEMPTY;
   }
+
+  for (const auto& oidc : providers) {
+    const auto url = url_remove_prefix(oidc.provider_url); // strip scheme://
+    ret = driver->delete_oidc_provider(dpp, y, info.id, url);
+    if (ret < 0) {
+      err_msg = fmt::format("unable to delete oidc provider {}", oidc.provider_url);
+      return ret;
+    }
+    ldpp_dout_fmt(dpp, 1, "Deleted account oidc provider {}", oidc.provider_url);
+  }
+
+  rgw::sal::TopicList topics;
+  do {
+    ret = driver->list_account_topics(dpp, y, info.tenant,
+                                      topics.next_marker, max_items, topics);
+    if (ret < 0) {
+      err_msg = "Unable to list account topics";
+      return ret;
+    }
+    if (!topics.topics.empty() && !op_state.purge_data) {
+      err_msg = "The account cannot be deleted until all topics are removed.";
+      return -ENOTEMPTY;
+    }
+
+    for (const auto& topic_name : topics.topics) {
+      RGWObjVersionTracker objv;
+      ret = driver->remove_topic_v2(topic_name, info.tenant, objv, y, dpp);
+      if (ret < 0) {
+        err_msg = fmt::format("unable to delete topic {}", topic_name);
+        return ret;
+      }
+      ldpp_dout_fmt(dpp, 1, "Deleted account topic {}", topic_name);
+    }
+  } while (!topics.next_marker.empty());
 
   return driver->delete_account(dpp, y, info, objv);
 }
@@ -466,7 +610,7 @@ int stats(const DoutPrefixProvider* dpp,
 int list_users(const DoutPrefixProvider* dpp, rgw::sal::Driver* driver,
                AdminOpState& op_state, const std::string& path_prefix,
                const std::string& marker, bool max_entries_specified,
-               int max_entries, std::string& err_msg,
+               int max_entries, bool root_only, std::string& err_msg,
                RGWFormatterFlusher& flusher, optional_yield y)
 {
   int ret = 0;
@@ -520,6 +664,9 @@ int list_users(const DoutPrefixProvider* dpp, rgw::sal::Driver* driver,
     }
 
     for (const auto& user : listing.users) {
+      if (root_only && user.type != TYPE_ROOT) {
+        continue; // skip non-root users if requested
+      }
       encode_json("key", user.user_id, formatter);
     }
     flusher.flush();

@@ -133,6 +133,29 @@ local timeSeries = import 'timeseries_panel.libsonnet';
                    allValues=allValues,
                    current=current),
 
+  addLinkSchema(asDropdown,
+                icon,
+                includeVars,
+                keepTime,
+                tags,
+                targetBlank,
+                title,
+                tooltip,
+                type,
+                url)::
+    {
+      asDropdown: asDropdown,
+      icon: icon,
+      includeVars: includeVars,
+      keepTime: keepTime,
+      tags: tags,
+      targetBlank: targetBlank,
+      title: title,
+      tooltip: tooltip,
+      type: type,
+      url: url,
+    },
+
   addAnnotationSchema(builtIn,
                       datasource,
                       enable,
@@ -222,7 +245,7 @@ local timeSeries = import 'timeseries_panel.libsonnet';
     },
 
   matchers()::
-    local clusterMatcher = '%s=~"$cluster"' % $._config.clusterLabel;
+    local clusterMatcher = '%s=~"$cluster|"' % $._config.clusterLabel;
     {
       // Common labels
       matchers: (if $._config.showMultiCluster then clusterMatcher + ', ' else ''),
@@ -389,6 +412,7 @@ local timeSeries = import 'timeseries_panel.libsonnet';
     isGrayOnNoData=null,
     isHideAlertsOnDisable=null,
     isIgnoreOKColors=null,
+    noValue=null,
   )::
     g.statPanel.new(
       title=title,
@@ -405,6 +429,7 @@ local timeSeries = import 'timeseries_panel.libsonnet';
       pluginVersion=pluginVersion,
       decimals=decimals,
       thresholdsMode=thresholdsMode,
+      noValue=noValue
     ) + {
       [if interval != null then 'interval']: interval,
       [if maxDataPoints != null then 'maxDataPoints']: maxDataPoints,
@@ -461,7 +486,7 @@ local timeSeries = import 'timeseries_panel.libsonnet';
                     refresh=0,
                     label='Interval',
                     auto_count=10,
-                    auto_min='2m',
+                    auto_min='1m',
                     options=[],
                     auto=null)::
     g.template.interval(name=name,
@@ -488,6 +513,7 @@ local timeSeries = import 'timeseries_panel.libsonnet';
                 steps=[],
                 max=1,
                 min=0,
+                decimals=null,
                 maxDataPoints=100,
                 interval='1m')::
     g.gaugePanel.new(title=title,
@@ -498,7 +524,8 @@ local timeSeries = import 'timeseries_panel.libsonnet';
                      unit=unit,
                      reducerFunction=reducerFunction,
                      max=max,
-                     min=min) + {
+                     min=min,
+                     decimals=decimals) + {
       gridPos: gridPosition,
       maxDataPoints: maxDataPoints,
       interval: interval,
@@ -518,9 +545,8 @@ local timeSeries = import 'timeseries_panel.libsonnet';
     datasource=null,
     description=null,
     sort=null,
-    styles='',
     transform=null,
-    pluginVersion='9.1.3',
+    pluginVersion='12.3.1',
     options=null,
     gridPosition={},
     custom=null,
@@ -530,29 +556,39 @@ local timeSeries = import 'timeseries_panel.libsonnet';
     overrides=[],
     color=null
   )::
-    g.tablePanel.new(datasource=datasource,
-                     description=description,
-                     sort=sort,
-                     styles=styles,
-                     title=title,
-                     transform=transform) + {
-      pluginVersion: pluginVersion,
+    {
+      type: 'table',
+      title: title,
+      [if description != null then 'description']: description,
+      datasource: if std.isObject(datasource) then datasource else { uid: datasource },
       gridPos: gridPosition,
-      [if options != null then 'options']: options,
-      fieldConfig+: {
-        defaults+: {
+      pluginVersion: pluginVersion,
+      targets: [],
+      fieldConfig: {
+        defaults: {
           [if custom != null then 'custom']: custom,
           [if decimals != null then 'decimals']: decimals,
           [if thresholds != null then 'thresholds']: thresholds,
           [if unit != null then 'unit']: unit,
           [if color != null then 'color']: color,
-
         },
         overrides: overrides,
+      },
+      [if options != null then 'options']: options,
+      _nextTarget:: 0,
+      addTarget(target):: self {
+        local nextTarget = super._nextTarget,
+        _nextTarget: nextTarget + 1,
+        targets+: [target { refId: std.char(std.codepoint('A') + nextTarget) }],
+      },
+      addTargets(targets):: std.foldl(function(p, t) p.addTarget(t), targets, self),
+      addTransformations(transformations):: self {
+        transformations: transformations,
       },
     },
   timeSeriesPanel(
     title='',
+    description='',
     datasource=null,
     gridPosition={},
     colorMode='palette-classic',
@@ -562,7 +598,7 @@ local timeSeries = import 'timeseries_panel.libsonnet';
     axisPlacement='auto',
     barAlignment=0,
     drawStyle='line',
-    fillOpacity=0,
+    fillOpacity=8,
     gradientMode='none',
     lineInterpolation='linear',
     lineWidth=0,
@@ -586,9 +622,11 @@ local timeSeries = import 'timeseries_panel.libsonnet';
     scaleDistributionLog=null,
     sortBy=null,
     sortDesc=null,
+    noValue=null,
   )::
     timeSeries.new(
       title=title,
+      description=description,
       gridPos=gridPosition,
       datasource=datasource,
       colorMode=colorMode,
@@ -620,6 +658,7 @@ local timeSeries = import 'timeseries_panel.libsonnet';
       scaleDistributionLog=scaleDistributionLog,
       sortBy=sortBy,
       sortDesc=sortDesc,
+      noValue=noValue,
     ) + {
       pluginVersion: pluginVersion,
       [if interval != null then 'interval']: interval,

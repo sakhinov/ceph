@@ -1,5 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*- 
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*- 
+// vim: ts=8 sw=2 sts=2 expandtab
+
 #include <string.h>
 #include <map>
 #include <sstream>
@@ -8,6 +9,7 @@
 #include "include/types.h"
 #include "common/Formatter.h"
 #include "common/ceph_argparse.h"
+#include "common/debug.h"
 #include "common/errno.h"
 #include "osdc/Journaler.h"
 #include "mds/mdstypes.h"
@@ -351,8 +353,14 @@ void MetaTool::inode_meta_t::encode(::ceph::bufferlist& bl, uint64_t features)
 }
 int MetaTool::_amend_meta(string& k, inode_meta_t& inode_meta, const string& fn, meta_op& op)
 {
+  bufferlist input;
+  string error;
+  if (input.read_file(fn.c_str(), &error) < 0) {
+    cerr << error << std::endl;
+    return -1;
+  }
   JSONParser parser;
-  if (!parser.parse(fn.c_str())) {
+  if (!parser.parse(input)) {
     cout << "Error parsing create user response" << std::endl;
     return -1;
   }
@@ -476,8 +484,14 @@ int MetaTool::amend_fn(meta_op &op)
 }
 int MetaTool::_amend_fn(const string& fn, bool confirm)
 {
+  bufferlist input;
+  string error;
+  if (input.read_file(fn.c_str(), &error) < 0) {
+    cerr << error << std::endl;
+    return -1;
+  }
   JSONParser parser;
-  if (!parser.parse(fn.c_str())) {
+  if (!parser.parse(input)) {
     cout << "Error parsing create user response : " << fn << std::endl;
     return -1;
   }

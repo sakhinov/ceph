@@ -1,5 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*- 
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*- 
+// vim: ts=8 sw=2 sts=2 expandtab
+
 /*
  * Ceph - scalable distributed file system
  *
@@ -17,10 +18,12 @@
 #include <ranges>
 
 #include "FSMap.h"
+#include "common/ceph_time_fmt.h"
 #include "common/debug.h"
 #include "common/StackStringStream.h"
+#include "common/strtol.h" // for strict_strtoll()
 
-#ifdef WITH_SEASTAR
+#ifdef WITH_CRIMSON
 #include "crimson/common/config_proxy.h"
 #else
 #include "common/config_proxy.h"
@@ -115,6 +118,16 @@ void MirrorInfo::dump(ceph::Formatter *f) const {
   f->close_section(); // peers
 }
 
+std::list<MirrorInfo> MirrorInfo::generate_test_instances() {
+  std::list<MirrorInfo> ls;
+  ls.push_back(MirrorInfo());
+  ls.push_back(MirrorInfo());
+  ls.back().mirrored = true;
+  ls.back().peers.insert(Peer());
+  ls.back().peers.insert(Peer());
+  return ls;
+}
+
 void MirrorInfo::print(std::ostream& out) const {
   out << "[peers=" << peers << "]" << std::endl;
 }
@@ -135,6 +148,7 @@ void Filesystem::dump(Formatter *f) const
 void FSMap::dump(Formatter *f) const
 {
   f->dump_int("epoch", epoch);
+  f->dump_string("btime", fmt::format("{}", btime));
   // Use 'default' naming to match 'set-default' CLI
   f->dump_int("default_fscid", legacy_client_fscid);
 
@@ -168,6 +182,7 @@ void FSMap::dump(Formatter *f) const
 FSMap &FSMap::operator=(const FSMap &rhs)
 {
   epoch = rhs.epoch;
+  btime = rhs.btime;
   next_filesystem_id = rhs.next_filesystem_id;
   legacy_client_fscid = rhs.legacy_client_fscid;
   default_compat = rhs.default_compat;
@@ -184,28 +199,29 @@ FSMap &FSMap::operator=(const FSMap &rhs)
   return *this;
 }
 
-void FSMap::generate_test_instances(std::list<FSMap*>& ls)
+std::list<FSMap> FSMap::generate_test_instances()
 {
-  FSMap* fsmap = new FSMap();
+  std::list<FSMap> ls;
 
-  std::list<MDSMap*> mds_map_instances;
-  MDSMap::generate_test_instances(mds_map_instances);
+  FSMap fsmap;
 
   int k = 20;
-  for (auto& mdsmap : mds_map_instances) {
+  for (auto& mdsmap : MDSMap::generate_test_instances()) {
     auto fs = Filesystem();
     fs.fscid = k++;
-    fs.mds_map = *mdsmap;
-    fsmap->filesystems[fs.fscid] = fs;
-    delete mdsmap;
+    fs.mds_map = mdsmap;
+    fsmap.filesystems[fs.fscid] = fs;
   }
 
-  ls.push_back(fsmap);
+  ls.push_back(std::move(fsmap));
+
+  return ls;
 }
 
 void FSMap::print(ostream& out) const
 {
   out << "e" << epoch << std::endl;
+  out << "btime " << fmt::format("{}", btime) << std::endl;
   out << "enable_multiple, ever_enabled_multiple: " << enable_multiple << ","
       << ever_enabled_multiple << std::endl;
   out << "default compat: " << default_compat << std::endl;
@@ -296,6 +312,7 @@ void FSMap::print_summary(Formatter *f, ostream *out) const
 {
   if (f) {
     f->dump_unsigned("epoch", get_epoch());
+    f->dump_string("btime", fmt::format("{}", btime));
     for (const auto& [fscid, fs] : filesystems) {
       f->dump_unsigned("id", fscid);
       f->dump_unsigned("up", fs.mds_map.up.size());
@@ -501,7 +518,11 @@ const Filesystem& FSMap::commit_filesystem(fs_cluster_id_t fscid, Filesystem fs)
     legacy_client_fscid = fs.fscid;
   }
 
-  auto [it, inserted] = filesystems.emplace(std::piecewise_construct, std::forward_as_tuple(fs.fscid), std::forward_as_tuple(std::move(fs)));
+  auto fs_fscid = fs.fscid; // Avoid use of fs after its moved
+  // the use and move are unsequenced, i.e. there is no guarantee about the order in which they are evaluated
+  auto [it, inserted] = filesystems.emplace(
+      std::piecewise_construct, std::forward_as_tuple(fs_fscid),
+      std::forward_as_tuple(std::move(fs)));
   ceph_assert(inserted);
   return it->second;
 }
@@ -643,6 +664,7 @@ void FSMap::encode(bufferlist& bl, uint64_t features) const
   encode(standby_daemons, bl, features);
   encode(standby_epochs, bl);
   encode(ever_enabled_multiple, bl);
+  encode(btime, bl);
   ENCODE_FINISH(bl);
 }
 
@@ -651,7 +673,7 @@ void FSMap::decode(bufferlist::const_iterator& p)
   struct_version = 0;
   DECODE_START(STRUCT_VERSION, p);
   DECODE_OLDEST(7);
-  struct_version = struct_v;
+  struct_version = struct_v.v;
   decode(epoch, p);
   decode(next_filesystem_id, p);
   decode(legacy_client_fscid, p);
@@ -664,7 +686,11 @@ void FSMap::decode(bufferlist::const_iterator& p)
     for (__u32 i = 0; i < len; i++) {
       auto fs = Filesystem();
       decode(fs, p); /* need fscid to insert into map */
-      [[maybe_unused]] auto [it, inserted] = filesystems.emplace(std::piecewise_construct, std::forward_as_tuple(fs.fscid), std::forward_as_tuple(std::move(fs)));
+      auto fs_fscid = fs.fscid; // Avoid use of fs after its moved
+      // the use and move are unsequenced, i.e. there is no guarantee about the order in which they are evaluated
+      [[maybe_unused]] auto [it, inserted] = filesystems.emplace(
+          std::piecewise_construct, std::forward_as_tuple(fs_fscid),
+          std::forward_as_tuple(std::move(fs)));
       ceph_assert(inserted);
     }
   }
@@ -673,6 +699,9 @@ void FSMap::decode(bufferlist::const_iterator& p)
   decode(standby_epochs, p);
   if (struct_v >= 7) {
     decode(ever_enabled_multiple, p);
+  }
+  if (struct_v >= 8) {
+    decode(btime, p);
   }
   DECODE_FINISH(p);
 }
@@ -721,7 +750,7 @@ int FSMap::parse_filesystem(std::string_view ns_str, Filesystem const** result) 
         return 0;
       }
     }
-    return -CEPHFS_ENOENT;
+    return -ENOENT;
   } else {
     *result = &get_filesystem(fscid);
     return 0;
@@ -765,10 +794,21 @@ std::map<mds_gid_t, MDSMap::mds_info_t> FSMap::get_mds_info() const
   return result;
 }
 
-const MDSMap::mds_info_t* FSMap::get_available_standby(const Filesystem& fs) const
+/**
+ * Select the best available standby daemon for a given file system.
+ * @param fs The file system requiring a standby.
+ * @param avoid_addrs Optional. If provided, the selection matrix will
+ * deprioritize standbys sharing a host with these addresses. If boost::none,
+ * anti-affinity checking is safely bypassed.
+ */
+const MDSMap::mds_info_t* FSMap::get_available_standby(
+    const Filesystem& fs,
+    boost::optional<const entity_addrvec_t&> avoid_addrs) const
 {
   const bool upgradeable = fs.is_upgradeable();
-  const mds_info_t* who = nullptr;
+  const mds_info_t* best_match = nullptr;
+  StandbyScore best_score = SCORE_NONE; // Higher score indicates a better candidate
+
   for (const auto& [gid, info] : standby_daemons) {
     ceph_assert(info.rank == MDS_RANK_NONE);
     ceph_assert(info.state == MDSMap::STATE_STANDBY);
@@ -783,17 +823,53 @@ const MDSMap::mds_info_t* FSMap::get_available_standby(const Filesystem& fs) con
       continue;
     }
 
+    // Evaluate host/IP anti-affinity across all active addresses
+    bool same_host = false;
+    bool enable_anti_affinity = fs.get_mds_map().get_standby_enable_host_anti_affinity();
+    if (enable_anti_affinity && avoid_addrs && !info.addrs.empty()) {
+      for (const auto& active_addr : avoid_addrs->v) {
+        if (info.addrs.front().is_same_host(active_addr)) {
+          same_host = true;
+          break; // Match at least one active host; mark it and stop scanning
+        }
+      }
+    }
+
+    // Score the candidate based on affinity and location constraint
+    /*
+     * Score-Based Selection Matrix
+     * ----------------------------
+     * Score standbys based on their affinity to this FS and their host location.
+     * Higher scores are better. Therefore, a standby on a different node
+     * will always outrank a standby on the same node.
+     *
+     *                     | Same Host (Fallback)    | Diff Host (Pref)    |
+     * --------------------|-------------------------|---------------------|
+     * Exact Match (fscid) | SCORE_FALLBACK_MATCH    | SCORE_PREF_MATCH    |
+     * Vanilla (NONE)      | SCORE_FALLBACK_VANILLA  | SCORE_PREF_VANILLA  |
+     * Last Resort (Other) | SCORE_FALLBACK_OTHER_FS | SCORE_PREF_OTHER_FS |
+     */
+    StandbyScore score = SCORE_NONE;
     if (info.join_fscid == fs.fscid) {
-      who = &info;
-      break;
+      score = same_host ? SCORE_FALLBACK_MATCH : SCORE_PREF_MATCH;
     } else if (info.join_fscid == FS_CLUSTER_ID_NONE) {
-      who = &info; /* vanilla standby */
-    } else if (who == nullptr &&
-	       !fs.mds_map.test_flag(CEPH_MDSMAP_REFUSE_STANDBY_FOR_ANOTHER_FS)) {
-      who = &info; /* standby for another fs, last resort */
+      score = same_host ? SCORE_FALLBACK_VANILLA : SCORE_PREF_VANILLA;
+    } else if (!fs.mds_map.test_flag(CEPH_MDSMAP_REFUSE_STANDBY_FOR_ANOTHER_FS)) {
+      score = same_host ? SCORE_FALLBACK_OTHER_FS : SCORE_PREF_OTHER_FS;
+    } else {
+      continue; // Last resort standby not permitted by flag
+    }
+
+    // Track the best candidate
+    if (score > best_score) {
+      best_match = &info;
+      best_score = score;
+      if (best_score == SCORE_PREF_MATCH) {
+        break; // Perfect match found (correct fscid & different host). Stop iterating.
+      }
     }
   }
-  return who;
+  return best_match;
 }
 
 mds_gid_t FSMap::find_mds_gid_by_name(std::string_view s) const
@@ -843,9 +919,25 @@ const MDSMap::mds_info_t* FSMap::find_replacement_for(mds_role_t role) const
         return &info;
       }
     }
-  }
+ }
 
-  return get_available_standby(fs);
+  boost::optional<const entity_addrvec_t&> avoid_addrs;
+  // Defensive Lookups: Verify the rank exists in the 'up' index map, then verify
+  // that its backing GID exists within 'mds_info' to completely avoid out-of-bounds crashes.
+  auto up_it = fs.mds_map.up.find(role.rank);
+  if (up_it != fs.mds_map.up.end()) {
+    auto info_it = fs.mds_map.mds_info.find(up_it->second);
+    if (info_it != fs.mds_map.mds_info.end()) {
+      // Hot Takeover / Natural Failover / Upgrade Reboot: Fetch the address vector
+      // to actively enforce host anti-affinity constraints.
+      avoid_addrs = info_it->second.get_addrs();
+    }
+  }
+  // Cold Recovery / Manual Eviction (mds fail): Since the rank is immediately purged
+  // from the up roster, up_it evaluates to the end iterator. avoid_addrs remains boost::none,
+  // safely defaulting standby matchmaking back to normal cluster parameters.
+
+  return get_available_standby(fs, avoid_addrs);
 }
 
 void FSMap::sanity(bool pending) const
@@ -1011,6 +1103,12 @@ void FSMap::erase(mds_gid_t who, epoch_t blocklist_epoch)
         // the rank ever existed so that next time it's handed out
         // to a gid it'll go back into CREATING.
         fs.mds_map.in.erase(info.rank);
+      } else if (info.state == MDSMap::STATE_STARTING) {
+        // If this gid didn't make it past STARTING, then forget
+        // the rank ever existed so that next time it's handed out
+        // to a gid it'll go back into STARTING.
+        fs.mds_map.in.erase(info.rank);
+        fs.mds_map.stopped.insert(info.rank);
       } else {
         // Put this rank into the failed list so that the next available
         // STANDBY will pick it up.
@@ -1140,7 +1238,7 @@ int FSMap::parse_role(
     if (r >= 0) {
       ss << "Invalid file system";
     }
-    return -CEPHFS_ENOENT;
+    return -ENOENT;
   }
 
   return r;
@@ -1157,14 +1255,14 @@ int FSMap::parse_role(
   if (colon_pos == std::string::npos) {
     if (legacy_client_fscid == FS_CLUSTER_ID_NONE) {
       ss << "No filesystem selected";
-      return -CEPHFS_ENOENT;
+      return -ENOENT;
     }
     fs = &get_filesystem(legacy_client_fscid);
     rank_pos = 0;
   } else {
     if (parse_filesystem(role_str.substr(0, colon_pos), &fs) < 0) {
       ss << "Invalid filesystem";
-      return -CEPHFS_ENOENT;
+      return -ENOENT;
     }
     rank_pos = colon_pos+1;
   }
@@ -1175,14 +1273,14 @@ int FSMap::parse_role(
   long rank_i = strict_strtol(rank_str.c_str(), 10, &err);
   if (rank_i < 0 || !err.empty()) {
     ss << "Invalid rank '" << rank_str << "'";
-    return -CEPHFS_EINVAL;
+    return -EINVAL;
   } else {
     rank = rank_i;
   }
 
   if (fs->mds_map.in.count(rank) == 0) {
     ss << "Rank '" << rank << "' not found";
-    return -CEPHFS_ENOENT;
+    return -ENOENT;
   }
 
   *role = {fs->fscid, rank};
@@ -1211,7 +1309,7 @@ void FSMap::erase_filesystem(fs_cluster_id_t fscid)
       });
     }
   }
-  for ([[maybe_unused]] auto& [fscid, fs] : filesystems) {
+  for ([[maybe_unused]] auto& [remaining_fscid, fs] : filesystems) {
     for (auto& [gid, info] : fs.mds_map.get_mds_info()) {
       if (info.join_fscid == fscid) {
         modify_daemon(gid, [](auto& info) {

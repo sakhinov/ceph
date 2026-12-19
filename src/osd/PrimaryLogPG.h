@@ -1,4 +1,4 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 /*
  * Ceph - scalable distributed file system
  *
@@ -19,19 +19,22 @@
 
 #include <boost/tuple/tuple.hpp>
 #include "include/ceph_assert.h"
+#include "include/client_t.h"
 #include "DynamicPerfStats.h"
 #include "OSD.h"
 #include "PG.h"
 #include "Watch.h"
 #include "TierAgentState.h"
 #include "messages/MOSDOpReply.h"
+#include "common/admin_finisher.h"
 #include "common/Checksummer.h"
+#include "common/intrusive_timer.h"
 #include "common/sharedptr_registry.hpp"
 #include "common/shared_cache.hpp"
 #include "ReplicatedBackend.h"
-#include "ECBackend.h"
 #include "PGTransaction.h"
 #include "cls/cas/cls_cas_ops.h"
+#include "Coroutines.h"
 
 class CopyFromCallback;
 class PromoteCallback;
@@ -103,6 +106,10 @@ public:
     std::map<std::string, ceph::buffer::list, std::less<>> attrs; // xattrs
     uint64_t truncate_seq;
     uint64_t truncate_size;
+    bool whiteout; ///< Source object is whiteout
+    bool clone_trimmed_on_target; ///< All clone snaps trimmed on target; skip the copy-from write
+    std::map<std::pair<uint64_t, entity_name_t>, watch_info_t> watchers;
+
     bool is_data_digest() {
       return flags & object_copy_data_t::FLAG_DATA_DIGEST;
     }
@@ -117,7 +124,8 @@ public:
 	flags(0),
 	source_data_digest(-1), source_omap_digest(-1),
 	data_digest(-1), omap_digest(-1),
-	truncate_seq(0), truncate_size(0)
+	truncate_seq(0), truncate_size(0),
+        whiteout(false), clone_trimmed_on_target(false), watchers()
     {}
   };
 
@@ -348,6 +356,19 @@ public:
 			     eversion_t v,
 			     Context *on_complete) override;
 
+  void pg_lock() override {
+    lock();
+  }
+  void pg_unlock() override {
+    unlock();
+  }
+  void pg_add_ref() override {
+    intrusive_ptr_add_ref(this);
+  }
+  void pg_dec_ref() override {
+    intrusive_ptr_release(this);
+  }
+
   template<class T> class BlessedGenContext;
   template<class T> class UnlockedBlessedGenContext;
   class BlessedContext;
@@ -377,6 +398,9 @@ public:
   }
   const std::set<pg_shard_t> &get_acting_recovery_backfill_shards() const override {
     return get_acting_recovery_backfill();
+  }
+  const shard_id_set &get_acting_recovery_backfill_shard_id_set() const override {
+    return PG::get_acting_recovery_backfill_shard_id_set();
   }
   const std::set<pg_shard_t> &get_acting_shards() const override {
     return recovery_state.get_actingset();
@@ -438,6 +462,9 @@ public:
   const pg_pool_t &get_pool() const override {
     return pool.info;
   }
+  eversion_t get_pg_committed_to() const override {
+    return recovery_state.get_pg_committed_to();
+  }
 
   ObjectContextRef get_obc(
     const hobject_t &hoid,
@@ -496,12 +523,12 @@ public:
     const std::optional<pg_hit_set_history_t> &hset_history,
     const eversion_t &trim_to,
     const eversion_t &roll_forward_to,
-    const eversion_t &min_last_complete_ondisk,
+    const eversion_t &pg_committed_to,
     bool transaction_applied,
     ObjectStore::Transaction &t,
     bool async = false) override {
     if (is_primary()) {
-      ceph_assert(trim_to <= recovery_state.get_last_update_ondisk());
+      ceph_assert(trim_to <= pg_committed_to);
     }
     if (hset_history) {
       recovery_state.update_hset(*hset_history);
@@ -514,15 +541,15 @@ public:
       projected_log.skip_can_rollback_to_to_head();
       projected_log.trim(cct, last->version, nullptr, nullptr, nullptr);
     }
-    if (!is_primary() && !is_ec_pg()) {
-      replica_clear_repop_obc(logv, t);
+    if (!is_primary()) {
+      clear_repop_obc(logv, t);
     }
     recovery_state.append_log(
-      std::move(logv), trim_to, roll_forward_to, min_last_complete_ondisk,
+      std::move(logv), trim_to, roll_forward_to, pg_committed_to,
       t, transaction_applied, async);
   }
 
-  void replica_clear_repop_obc(
+  void clear_repop_obc(
     const std::vector<pg_log_entry_t> &logv,
     ObjectStore::Transaction &t);
 
@@ -551,6 +578,10 @@ public:
     recovery_state.update_last_complete_ondisk(lcod);
   }
 
+  void update_pct(eversion_t pct) override {
+    recovery_state.update_pct(pct);
+  }
+
   void update_stats(
     const pg_stat_t &stat) override {
     recovery_state.update_stats(
@@ -558,11 +589,14 @@ public:
 	stats = stat;
 	return false;
       });
+    update_pool_migration_local_bytes();
   }
 
   void schedule_recovery_work(
     GenContext<ThreadPool::TPHandle&> *c,
     uint64_t cost) override;
+
+  common::intrusive_timer &get_pg_timer() override;
 
   pg_shard_t whoami_shard() const override {
     return pg_whoami;
@@ -579,9 +613,19 @@ public:
   uint64_t min_upacting_features() const override {
     return recovery_state.get_min_upacting_features();
   }
+  pg_feature_vec_t get_pg_acting_features() const override {
+    return recovery_state.get_pg_acting_features();
+  }
   void send_message_osd_cluster(
     int peer, Message *m, epoch_t from_epoch) override {
     osd->send_message_osd_cluster(peer, m, from_epoch);
+  }
+  void send_message_osd_cluster(
+    int osd, MOSDPGPush* msg, epoch_t from_epoch) override {
+    std::vector wrapped_msg {
+      std::make_pair(osd, static_cast<Message*>(msg))
+    };
+    send_message_osd_cluster(wrapped_msg, from_epoch);
   }
   void send_message_osd_cluster(
     std::vector<std::pair<int, Message*>>& messages, epoch_t from_epoch) override {
@@ -595,12 +639,21 @@ public:
     Message *m, const ConnectionRef& con) override {
     osd->send_message_osd_cluster(m, con);
   }
+  void start_mon_command(
+    std::vector<std::string>&& cmd, bufferlist&& inbl,
+    bufferlist *outbl, std::string *outs,
+    Context *onfinish) override {
+    osd->monc->start_mon_command(std::move(cmd), std::move(inbl), outbl, outs, onfinish);
+  }
   ConnectionRef get_con_osd_cluster(int peer, epoch_t from_epoch) override;
   entity_name_t get_cluster_msgr_name() override {
     return osd->get_cluster_msgr_name();
   }
 
   PerfCounters *get_logger() override;
+  PerfCounters &get_perf_logger() override {
+    return PG::get_perf_logger();
+  }
 
   ceph_tid_t get_tid() override { return osd->get_tid(); }
 
@@ -653,6 +706,8 @@ public:
     bool ignore_cache;    ///< true if IGNORE_CACHE flag is std::set
     bool ignore_log_op_stats;  // don't log op stats
     bool update_log_only; ///< this is a write that returned an error - just record in pg log for dup detection
+    bool use_replace_op = false;  ///< use REPLACE op type instead of MODIFY/DELETE (set by finish_copyfrom)
+    bool pool_migration;  ///< true if this is a pool migration copy — suppresses clone_overlap update in make_writeable
     ObjectCleanRegions clean_regions;
 
     // side effects
@@ -705,8 +760,6 @@ public:
     mempool::osd_pglog::vector<std::pair<osd_reqid_t, version_t> > extra_reqids;
     mempool::osd_pglog::map<uint32_t, int> extra_reqid_return_codes;
 
-    hobject_t new_temp_oid, discard_temp_oid;  ///< temp objects we should start/stop tracking
-
     std::list<std::function<void()>> on_applied;
     std::list<std::function<void()>> on_committed;
     std::list<std::function<void()>> on_finish;
@@ -758,6 +811,7 @@ public:
       new_obs(obs->oi, obs->exists),
       modify(false), user_modify(false), undirty(false), cache_operation(false),
       ignore_cache(false), ignore_log_op_stats(false), update_log_only(false),
+      pool_migration(false),
       bytes_written(0), bytes_read(0), user_at_version(0),
       current_osd_subop_num(0),
       obc(obc),
@@ -777,6 +831,7 @@ public:
       op(_op), reqid(_reqid), ops(_ops), obs(NULL), snapset(0),
       modify(false), user_modify(false), undirty(false), cache_operation(false),
       ignore_cache(false), ignore_log_op_stats(false), update_log_only(false),
+      pool_migration(false),
       bytes_written(0), bytes_read(0), user_at_version(0),
       current_osd_subop_num(0),
       reply(NULL), pg(_pg),
@@ -893,6 +948,13 @@ public:
 
 
 protected:
+
+  OpRequestRef active_coro_op = nullptr;
+  std::shared_ptr<resume_token_t> coro_resumer = nullptr;
+  OpContext* active_coro_ctx = nullptr;
+  /// the coroutine waits for active_coro_ctx's async reads, to run the op
+  /// again itself (OpContext::finish_read() resumes it)
+  bool coro_awaits_reads = false;
 
   /**
    * Grabs locks for OpContext, should be cleaned up in close_op_ctx
@@ -1106,7 +1168,7 @@ protected:
     }
     {
       f->open_array_section("peer_backfill_info");
-      for (std::map<pg_shard_t, BackfillInterval>::const_iterator pbi =
+      for (std::map<pg_shard_t, ReplicaBackfillInterval>::const_iterator pbi =
 	     peer_backfill_info.begin();
           pbi != peer_backfill_info.end(); ++pbi) {
         f->dump_stream("osd") << pbi->first;
@@ -1144,6 +1206,80 @@ protected:
   /// last backfill operation started
   hobject_t last_backfill_started;
   bool new_backfill;
+
+  /// current watermark tracking pool migration progress
+  hobject_t pool_migration_watermark;
+  /// currently migrating objects
+  std::set<hobject_t> pool_migrations_in_flight;
+  /// new writes blocked by pool migration
+  std::set<hobject_t> pool_migration_blocked_writes;
+  /// Deletes that advanced the watermark but have not committed on every
+  /// shard yet: version of the delete -> the watermark it moved past. Until
+  /// they commit the advance can be rolled back by peering, so do_op must not
+  /// redirect ops for objects at or above the oldest entry.
+  std::map<eversion_t, hobject_t> pool_migration_uncommitted_watermarks;
+  /// ops waiting for an entry in pool_migration_uncommitted_watermarks to commit
+  std::list<OpRequestRef> waiting_for_pool_migration_commit;
+  /// count of snaps being migrated per head object
+  std::map<hobject_t,int> pool_migration_clones_in_flight;
+  /// Heads with a live C_Migrate callback. Distinct from a head whose own copy
+  /// has already completed and is waiting for its clones (no outstanding op).
+  /// Used by the NEW_INTERVAL quiesce to avoid discarding a head that still has a live op.
+  std::set<hobject_t> pool_migration_head_copy_in_flight;
+  /// objecter tids of in-flight migration copy-from ops. on_shutdown must
+  /// be able to cancel these tids.
+  std::map<hobject_t, ceph_tid_t> pool_migration_copy_tids;
+  /// last pool migration operation started
+  hobject_t last_pool_migration_started;
+  /// set for 1st object migration after activate
+  bool new_pool_migration_interval;
+  /// set while migrating 1st object after activate
+  bool new_pool_migration_interval_in_flight;
+
+  /// Reason for quiescing pool migration operations
+  enum class PoolMigrationQuiesceReason {
+    NONE,           // Not quiescing
+    FATAL_ERROR,    // Fatal error (ENOENT, EIO, etc.) - stop migration
+    RETRY_NEEDED,   // Retryable error (EBUSY) - retry after drain
+    SUSPEND_NEEDED, // Suspension requested - drain any in-flight migrations first
+    NEW_INTERVAL    // Source PG re-peered - drain any in-flight migrations before restarting
+  };
+  /// Current quiesce state for pool migration
+  PoolMigrationQuiesceReason pool_migration_quiesce_reason = PoolMigrationQuiesceReason::NONE;
+  /// Error code that triggered quiesce (for logging and decision making)
+  int pool_migration_quiesce_error_code = 0;
+  /// a suspended source resumes this long after its in-flight copies drain
+  bool pool_migration_resume_pending = false;
+  float pool_migration_resume_delay = 0;
+
+  /// objects waiting for lock retry to delete source after successful copy_from
+  std::set<hobject_t> pool_migration_source_delete_pending_lock;
+  /// current source PG reservation TID. Not 0 means source PG is waiting for a response
+  ceph_tid_t pool_migration_reservation_tid = 0;
+  /// increased whenever an outstanding reservation attempt is abandoned (release /
+  /// on_change); async reservation continuations that captured an older value
+  /// are stale and must not touch pool_migration_reservation_tid
+  uint64_t pool_migration_reservation_gen = 0;
+  /// source PG has received reservation granted response from target PG
+  bool pool_migration_reservations_granted_source = false;
+  /// target PG has taken reservations and replied to the source PG
+  bool pool_migration_reservations_granted_target = false;
+  /// current migration target pg
+  std::optional<pg_t> pool_migration_target_pg;
+  /// pending reservation requests for target to reply to
+  std::vector<OpRequestRef> pending_pool_migration_reservation_ops;
+
+  hobject_t next_pool_migration(std::optional<hobject_t> start);
+  hobject_t earliest_pool_migration()
+  {
+    return next_pool_migration(std::nullopt);
+  }
+  void update_migration_watermark(const hobject_t &watermark) override
+  {
+    pool_migration_watermark = watermark;
+  }
+  std::optional<hobject_t> consider_updating_migration_watermark(
+    std::set<hobject_t> &deleted, const eversion_t &version) override;
 
   int prep_object_replica_pushes(const hobject_t& soid, eversion_t v,
 				 PGBackend::RecoveryHandle *h,
@@ -1295,15 +1431,32 @@ protected:
    * @bi.begin first item should be >= this value
    * @bi [out] resulting std::map of objects to eversion_t's
    */
-  void scan_range(
-    int min, int max, BackfillInterval *bi,
+  void scan_range_replica(
+    int min, int max, ReplicaBackfillInterval *bi,
     ThreadPool::TPHandle &handle
+    );
+
+  void scan_range_primary(
+    int min, int max, PrimaryBackfillInterval *bi,
+    ThreadPool::TPHandle &handle,
+    const std::set<pg_shard_t> &backfill_targets
+    );
+
+  void scan_range_migration(
+    int min, int max, PoolMigrationInterval *pmi,
+    HBHandle *handle,
+    hobject_t start
     );
 
   /// Update a hash range to reflect changes since the last scan
   void update_range(
-    BackfillInterval *bi,        ///< [in,out] interval to update
+    PrimaryBackfillInterval *bi, ///< [in,out] interval to update
     ThreadPool::TPHandle &handle ///< [in] tp handle
+    );
+
+  void update_range(
+    PoolMigrationInterval *pmi,
+    HBHandle *handle
     );
 
   int prep_backfill_object_push(
@@ -1321,6 +1474,31 @@ protected:
   void _applied_recovered_object_replica();
   void _committed_pushed_object(epoch_t epoch, eversion_t lc);
   void recover_got(hobject_t oid, eversion_t v);
+
+  /**
+   * Schedule pool migration work
+   * @param work_started will be std::set to true if recover_migration got anywhere
+   * @returns the number of operations started
+   */
+  uint64_t recover_pool_migration(uint64_t max, ThreadPool::TPHandle &handle,
+			          bool *work_started);
+  pg_t get_source_pg_from_hash(const hobject_t &hobj);
+  pg_t get_target_pg_from_hash(const hobject_t &hobj);
+  uint16_t count_remaining_target_pgs(const hobject_t &hobj);
+  void pool_migration_request_target_reservation() override;
+  void pool_migration_release_target_reservation() override;
+  void cancel_pool_migration_reservation_op();
+
+  void start_target_pool_migration(int64_t num_bytes, int64_t num_objects);
+  void stop_target_pool_migration();
+  void stop_pool_migration_unfound();
+  void stop_pool_migration_toofull();
+  void stop_pool_migration_revoked();
+  void stop_pool_migration_error(int error_code);
+  void on_pool_migration_source_suspended() override;
+  bool pool_migration_resume_after_drain(float delay) override;
+  void on_pool_migration_target_reserved(HBHandle *handle) override;
+  void on_pool_migration_target_suspended(bool toofull) override;
 
   // -- copyfrom --
   std::map<hobject_t, CopyOpRef> copy_ops;
@@ -1345,6 +1523,7 @@ protected:
 		  object_locator_t oloc, version_t version, unsigned flags,
 		  bool mirror_snapset, unsigned src_obj_fadvise_flags,
 		  unsigned dest_obj_fadvise_flags);
+  void migration_copy_from_check(hobject_t soid);
   void process_copy_chunk(hobject_t oid, ceph_tid_t tid, int r);
   void _write_copy_chunk(CopyOpRef cop, PGTransaction *t);
   uint64_t get_copy_chunk_size() const {
@@ -1360,8 +1539,12 @@ protected:
   void _copy_some(ObjectContextRef obc, CopyOpRef cop);
   void finish_copyfrom(CopyFromCallback *cb);
   void finish_promote(int r, CopyResults *results, ObjectContextRef obc);
-  void cancel_copy(CopyOpRef cop, bool requeue, std::vector<ceph_tid_t> *tids);
+  /// r is passed to the copy callback; a copy-from op is only answered
+  /// for an r other than -ECANCELED
+  void cancel_copy(CopyOpRef cop, bool requeue, std::vector<ceph_tid_t> *tids,
+                   int r = -ECANCELED);
   void cancel_copy_ops(bool requeue, std::vector<ceph_tid_t> *tids);
+  void cancel_pool_migration_copy_ops(std::vector<ceph_tid_t> *tids);
 
   friend struct C_Copyfrom;
 
@@ -1488,19 +1671,22 @@ protected:
   friend struct C_SetDedupChunks;
   friend struct C_SetManifestRefCountDone;
   friend struct SetManifestFinisher;
+  friend struct C_Migrate;
+  friend struct C_PoolMigrationReservationCallback;
 
 public:
   PrimaryLogPG(OSDService *o, OSDMapRef curmap,
 	       const PGPool &_pool,
 	       const std::map<std::string,std::string>& ec_profile,
-	       spg_t p);
+	       spg_t p,
+               ECExtentCache::LRU &ec_extent_cache_lru);
   ~PrimaryLogPG() override;
 
   void do_command(
     std::string_view prefix,
     const cmdmap_t& cmdmap,
     const ceph::buffer::list& idata,
-    std::function<void(int,const std::string&,ceph::buffer::list&)> on_finish) override;
+    asok_finisher on_finish) override;
 
   void clear_cache() override;
   int get_cache_obj_count() override {
@@ -1512,11 +1698,16 @@ public:
   void do_request(
     OpRequestRef& op,
     ThreadPool::TPHandle &handle) override;
-  void do_op(OpRequestRef& op);
+  bool should_use_coroutine(MOSDOp* m);
+  /// unwind a suspended coroutine op, free its stack and its OpContext
+  void stop_coroutine();
+  void do_op_impl(OpRequestRef op, ThreadPool::TPHandle *handle = nullptr);
+  void do_op(OpRequestRef& op, ThreadPool::TPHandle *handle = nullptr);
+  void on_coroutine_complete();
   void record_write_error(OpRequestRef op, const hobject_t &soid,
 			  MOSDOpReply *orig_reply, int r,
 			  OpContext *ctx_for_op_returns=nullptr);
-  void do_pg_op(OpRequestRef op);
+  void do_pg_op(OpRequestRef op, ThreadPool::TPHandle *handle = nullptr);
   void do_scan(
     OpRequestRef op,
     ThreadPool::TPHandle &handle);
@@ -1525,8 +1716,11 @@ public:
 
   void handle_backoff(OpRequestRef& op);
 
+  int add_trim_to_ctx(OpContext *ctx, const hobject_t &coid, snapid_t snap_to_trim,
+                      ObjectContextRef obc, ObjectContextRef head_obc,
+                      int64_t src_pool = -1);
   int trim_object(bool first, const hobject_t &coid, snapid_t snap_to_trim,
-		  OpContextUPtr *ctxp);
+                  OpContextUPtr *ctxp);
   void snap_trimmer(epoch_t e) override;
   void kick_snap_trim() override;
   void snap_trimmer_scrub_complete() override;
@@ -1540,6 +1734,24 @@ public:
   void do_osd_op_effects(OpContext *ctx, const ConnectionRef& conn);
   int start_cls_gather(OpContext *ctx, std::map<std::string, bufferlist> *src_objs, const std::string& pool,
 		       const char *cls, const char *method, bufferlist& inbl);
+
+  void release_recovering(const hobject_t &oid);
+  void handle_pool_migration_copy_failure(hobject_t oid, int r, bool stale = false);
+  /// true if soid is in the range of objects whose migration is in progress
+  bool is_pool_migration_in_progress(const hobject_t& soid) const;
+  /// requeue blocked writes for objects that have left that range
+  void kick_pool_migration_blocked_writes();
+  /// drop heads from pool_migrations_in_flight that no outstanding op will drain
+  void drop_pool_migration_heads_without_ops();
+  void handle_pool_migration_quiesce_complete();
+
+  void pool_migration_source_start_delete_head(hobject_t oid);
+  void pool_migration_source_start_delete(hobject_t oid);
+  bool pool_migration_source_delete(hobject_t oid);
+  void pool_migration_source_delete_pending();
+  void queue_pool_migration_source_deletes();
+  void pool_migration_target_delete(const pg_t& source_pg, const hobject_t& watermark,
+                                    HBHandle *handle = nullptr);
 
 private:
   int do_scrub_ls(const MOSDOp *op, OSDOp *osd_op);
@@ -1839,7 +2051,7 @@ private:
   // return true if we're creating a local object, false for a
   // whiteout or no change.
   void maybe_create_new_object(OpContext *ctx, bool ignore_transaction=false);
-  int _delete_oid(OpContext *ctx, bool no_whiteout, bool try_no_whiteout);
+  int _delete_oid(OpContext *ctx, bool no_whiteout, bool try_no_whiteout, bool pool_migration=false);
   int _rollback_to(OpContext *ctx, OSDOp& op);
   void _do_rollback_to(OpContext *ctx, ObjectContextRef rollback_to,
 				    OSDOp& op);
@@ -1849,6 +2061,9 @@ public:
     return is_missing_object(oid) ||
       !recovery_state.get_missing_loc().readable_with_acting(
 	oid, get_actingset());
+  }
+  bool is_missing_any_head_or_clone_of(const hobject_t &hoid) {
+    return recovery_state.is_missing_any_head_or_clone_of(hoid);
   }
   void maybe_kick_recovery(const hobject_t &soid);
   void wait_for_unreadable_object(const hobject_t& oid, OpRequestRef op);
@@ -1894,7 +2109,7 @@ public:
 
   void mark_all_unfound_lost(
     int what,
-    std::function<void(int,const std::string&,ceph::buffer::list&)> on_finish);
+    asok_finisher on_finish);
   eversion_t pick_newest_available(const hobject_t& oid);
 
   void do_update_log_missing(
@@ -1907,7 +2122,9 @@ public:
   void plpg_on_pool_change() override;
   void clear_async_reads();
   void on_change(ObjectStore::Transaction &t) override;
-  void on_activate_complete() override;
+  void _on_activate_committed(HBHandle *handle);
+  void on_activate_committed(HBHandle *handle) override;
+  void on_activate_complete(HBHandle *handle) override;
   void on_flushed() override;
   void on_removal(ObjectStore::Transaction &t) override;
   void on_shutdown() override;
@@ -1958,6 +2175,21 @@ public:
   int getattrs_maybe_cache(
     ObjectContextRef obc,
     std::map<std::string, ceph::buffer::list, std::less<>> *out);
+  int get_internal_versions(const hobject_t& soid,
+                            std::map<shard_id_t, eversion_t>* out);
+  int get_internal_versions_v2(const hobject_t& soid,
+                            std::map<shard_id_t, eversion_t>* out);
+  /// the version of each shard of an object of an erasure coded pool; the
+  /// shards of every zone have the versions of the first zone's shards
+  static std::map<shard_id_t, eversion_t> get_shard_versions(
+    const object_info_t& oi, const pg_pool_t& pool) {
+    std::map<shard_id_t, eversion_t> versions;
+    for (unsigned i = 0; i < pool.get_size(); ++i) {
+      const shard_id_t shard(i);
+      versions[shard] = oi.get_version_for_shard(pool.get_relative_shard(shard));
+    }
+    return versions;
+  }
 
 public:
   void set_dynamic_perf_stats_queries(
@@ -1966,6 +2198,7 @@ public:
 
 private:
   DynamicPerfStats m_dynamic_perf_stats;
+
 };
 
 inline ostream& operator<<(ostream& out, const PrimaryLogPG::RepGather& repop)
@@ -1993,6 +2226,5 @@ inline ostream& operator<<(ostream& out,
 
 void intrusive_ptr_add_ref(PrimaryLogPG::RepGather *repop);
 void intrusive_ptr_release(PrimaryLogPG::RepGather *repop);
-
 
 #endif

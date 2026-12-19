@@ -1,13 +1,15 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab ft=cpp
-
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
 #include <cstring>
 #include <iostream>
 #include <regex>
 #include <sstream>
-#include <stack>
 #include <utility>
+
+#include <fmt/ranges.h>
+#include <fmt/std.h>
+
 
 #include <arpa/inet.h>
 
@@ -15,15 +17,13 @@
 
 #include "rapidjson/reader.h"
 
-#include "include/expected.hpp"
-
 #include "rgw_auth.h"
 #include "rgw_iam_policy.h"
+#include "rgw_oidc_provider.h"
 
+#include "common/ceph_time_fmt.h"
 
-namespace {
-constexpr int dout_subsys = ceph_subsys_rgw;
-}
+inline constexpr int dout_subsys = ceph_subsys_rgw;
 
 using std::dec;
 using std::hex;
@@ -50,6 +50,19 @@ using rapidjson::StringStream;
 
 using rgw::auth::Principal;
 
+using namespace std::literals;
+
+template<typename T>
+struct fmt::formatter<boost::optional<const T&>> : fmt::formatter<T> {
+  template<typename FormatContext>
+  auto format(const boost::optional<const T&>& opt, FormatContext& ctx) const {
+    if (opt) {
+      return fmt::formatter<T>::format(*opt, ctx);
+    }
+    return fmt::format_to(ctx.out(), "--");
+  }
+};
+
 namespace rgw {
 namespace IAM {
 #include "rgw_iam_policy_keywords.frag.cc"
@@ -58,8 +71,6 @@ struct actpair {
   const char* name;
   const uint64_t bit;
 };
-
-
 
 static const actpair actpairs[] =
 {{ "s3:AbortMultipartUpload", s3AbortMultipartUpload },
@@ -94,6 +105,8 @@ static const actpair actpairs[] =
  { "s3:GetPublicAccessBlock", s3GetPublicAccessBlock },
  { "s3:GetObjectAcl", s3GetObjectAcl },
  { "s3:GetObject", s3GetObject },
+ { "s3:GetObjectAttributes", s3GetObjectAttributes },
+ { "s3:GetObjectVersionAttributes", s3GetObjectVersionAttributes },
  { "s3:GetObjectTorrent", s3GetObjectTorrent },
  { "s3:GetObjectVersionAcl", s3GetObjectVersionAcl },
  { "s3:GetObjectVersion", s3GetObjectVersion },
@@ -113,6 +126,7 @@ static const actpair actpairs[] =
  { "s3:PutBucketCORS", s3PutBucketCORS },
  { "s3:PutBucketEncryption", s3PutBucketEncryption },
  { "s3:PutBucketLogging", s3PutBucketLogging },
+ { "s3:PostBucketLogging", s3PostBucketLogging },
  { "s3:PutBucketNotification", s3PutBucketNotification },
  { "s3:PutBucketOwnershipControls", s3PutBucketOwnershipControls },
  { "s3:PutBucketPolicy", s3PutBucketPolicy },
@@ -135,6 +149,12 @@ static const actpair actpairs[] =
  { "s3:PutReplicationConfiguration", s3PutReplicationConfiguration },
  { "s3:RestoreObject", s3RestoreObject },
  { "s3:DescribeJob", s3DescribeJob },
+ { "s3:ReplicateDelete", s3ReplicateDelete },
+ { "s3:ReplicateObject", s3ReplicateObject },
+ { "s3:ReplicateTags", s3ReplicateTags },
+ { "s3:GetObjectVersionForReplication", s3GetObjectVersionForReplication },
+ { "s3:PutAccountPublicAccessBlock", s3PutAccountPublicAccessBlock },
+ { "s3:GetAccountPublicAccessBlock", s3GetAccountPublicAccessBlock },
  { "s3-object-lambda:GetObject", s3objectlambdaGetObject },
  { "s3-object-lambda:ListBucket", s3objectlambdaListBucket },
  { "iam:PutUserPolicy", iamPutUserPolicy },
@@ -160,6 +180,9 @@ static const actpair actpairs[] =
  { "iam:DeleteOIDCProvider", iamDeleteOIDCProvider},
  { "iam:GetOIDCProvider", iamGetOIDCProvider},
  { "iam:ListOIDCProviders", iamListOIDCProviders},
+ { "iam:AddClientIdToOIDCProvider", iamAddClientIdToOIDCProvider},
+ { "iam:RemoveClientIdFromOIDCProvider", iamRemoveClientIdFromOIDCProvider},
+ { "iam:UpdateOIDCProviderThumbprint", iamUpdateOIDCProviderThumbprint},
  { "iam:TagRole", iamTagRole},
  { "iam:ListRoleTags", iamListRoleTags},
  { "iam:UntagRole", iamUntagRole},
@@ -192,6 +215,7 @@ static const actpair actpairs[] =
  { "iam:GenerateServiceLastAccessedDetails", iamGenerateServiceLastAccessedDetails},
  { "iam:SimulateCustomPolicy", iamSimulateCustomPolicy},
  { "iam:SimulatePrincipalPolicy", iamSimulatePrincipalPolicy},
+ { "iam:GetAccountSummary", iamGetAccountSummary},
  { "sts:AssumeRole", stsAssumeRole},
  { "sts:AssumeRoleWithWebIdentity", stsAssumeRoleWithWebIdentity},
  { "sts:GetSessionToken", stsGetSessionToken},
@@ -212,7 +236,126 @@ static const actpair actpairs[] =
  { "organizations:ListRoots", organizationsListRoots},
  { "organizations:ListPolicies", organizationsListPolicies},
  { "organizations:ListTargetsForPolicy", organizationsListTargetsForPolicy},
+ { "s3vectors:CreateIndex", s3vectorsCreateIndex},
+ { "s3vectors:CreateVectorBucket", s3vectorsCreateVectorBucket},
+ { "s3vectors:DeleteIndex", s3vectorsDeleteIndex},
+ { "s3vectors:DeleteVectorBucket", s3vectorsDeleteVectorBucket},
+ { "s3vectors:DeleteVectorBucketPolicy", s3vectorsDeleteVectorBucketPolicy},
+ { "s3vectors:DeleteVectors", s3vectorsDeleteVectors},
+ { "s3vectors:GetIndex", s3vectorsGetIndex},
+ { "s3vectors:GetIndexStats", s3vectorsGetIndexStats},
+ { "s3vectors:GetVectorBucket", s3vectorsGetVectorBucket},
+ { "s3vectors:GetVectorBucketPolicy", s3vectorsGetVectorBucketPolicy},
+ { "s3vectors:GetVectors", s3vectorsGetVectors},
+ { "s3vectors:ListIndexes", s3vectorsListIndexes},
+ { "s3vectors:ListVectorBuckets", s3vectorsListVectorBuckets},
+ { "s3vectors:ListVectors", s3vectorsListVectors},
+ { "s3vectors:PutVectorBucketPolicy", s3vectorsPutVectorBucketPolicy},
+ { "s3vectors:PutVectors", s3vectorsPutVectors},
+ { "s3vectors:QueryVectors", s3vectorsQueryVectors},
 };
+
+namespace {
+const char* condop_string(const TokenID t) {
+  switch (t) {
+  case TokenID::StringEquals:
+    return "StringEquals";
+
+  case TokenID::StringNotEquals:
+    return "StringNotEquals";
+
+  case TokenID::StringEqualsIgnoreCase:
+    return "StringEqualsIgnoreCase";
+
+  case TokenID::StringNotEqualsIgnoreCase:
+    return "StringNotEqualsIgnoreCase";
+
+  case TokenID::StringLike:
+    return "StringLike";
+
+  case TokenID::StringNotLike:
+    return "StringNotLike";
+
+  // Numeric!
+  case TokenID::NumericEquals:
+    return "NumericEquals";
+
+  case TokenID::NumericNotEquals:
+    return "NumericNotEquals";
+
+  case TokenID::NumericLessThan:
+    return "NumericLessThan";
+
+  case TokenID::NumericLessThanEquals:
+    return "NumericLessThanEquals";
+
+  case TokenID::NumericGreaterThan:
+    return "NumericGreaterThan";
+
+  case TokenID::NumericGreaterThanEquals:
+    return "NumericGreaterThanEquals";
+
+  case TokenID::DateEquals:
+    return "DateEquals";
+
+  case TokenID::DateNotEquals:
+    return "DateNotEquals";
+
+  case TokenID::DateLessThan:
+    return "DateLessThan";
+
+  case TokenID::DateLessThanEquals:
+    return "DateLessThanEquals";
+
+  case TokenID::DateGreaterThan:
+    return "DateGreaterThan";
+
+  case TokenID::DateGreaterThanEquals:
+    return "DateGreaterThanEquals";
+
+  case TokenID::Bool:
+    return "Bool";
+
+  case TokenID::BinaryEquals:
+    return "BinaryEquals";
+
+  case TokenID::IpAddress:
+    return "IpAddress";
+
+  case TokenID::NotIpAddress:
+    return "NotIpAddress";
+
+  case TokenID::ArnEquals:
+    return "ArnEquals";
+
+  case TokenID::ArnNotEquals:
+    return "ArnNotEquals";
+
+  case TokenID::ArnLike:
+    return "ArnLike";
+
+  case TokenID::ArnNotLike:
+    return "ArnNotLike";
+
+  case TokenID::Null:
+    return "Null";
+
+  default:
+    return "InvalidConditionOperator";
+  }
+}
+}
+
+template <typename T>
+inline std::ostream&
+operator<<(std::ostream& out, const boost::optional<T>& t)
+{
+  if (!t)
+    out << "--";
+  else
+    out << ' ' << *t;
+  return out;
+}
 
 struct PolicyParser;
 
@@ -220,6 +363,86 @@ const Keyword top[1]{{"<Top>", TokenKind::pseudo, TokenID::Top, 0, false,
 			false}};
 const Keyword cond_key[1]{{"<Condition Key>", TokenKind::cond_key,
 			     TokenID::CondKey, 0, true, false}};
+
+namespace {
+boost::optional<Principal>
+parse_principal_(const struct Keyword* w, std::string&& s,
+                 string* errmsg) {
+  if ((w->id == TokenID::AWS) && (s == "*")) {
+    // Wildcard!
+    return Principal::wildcard();
+  } else if (w->id == TokenID::CanonicalUser) {
+    // Do nothing for now.
+    if (errmsg)
+      *errmsg = "RGW does not support canonical users.";
+    return boost::none;
+  } else if (w->id == TokenID::AWS || w->id == TokenID::Federated) {
+    // AWS and Federated ARNs
+    if (auto a = ARN::parse(s)) {
+      if (a->resource == "root") {
+	return Principal::account(std::move(a->account));
+      }
+
+      static const char rx_str[] = "([^/]*)/(.*)";
+      static const regex rx(rx_str, sizeof(rx_str) - 1,
+			    std::regex_constants::ECMAScript |
+			    std::regex_constants::optimize);
+      smatch match;
+      if (regex_match(a->resource, match, rx) && match.size() == 3) {
+	if (match[1] == "user") {
+	  return Principal::user(std::move(a->account),
+				 match[2]);
+	}
+
+	if (match[1] == "role") {
+	  return Principal::role(std::move(a->account),
+				 match[2]);
+	}
+
+        if (match[1] == "oidc-provider") {
+                return Principal::oidc_provider(std::move(a->account), std::move(match[2]));
+        }
+	if (match[1] == "assumed-role") {
+	  return Principal::assumed_role(std::move(a->account), match[2]);
+	}
+      }
+    } else if (w->id == TokenID::Federated &&
+               (s.find('/') != string::npos || s.find('.') != string::npos)) {
+      // bare URL like "example.com" or "localhost:8080/auth/realms/myrealm"
+      // used for global OIDC providers in trust policies. Restricted to
+      // Principal.Federated so bare account/tenant names under Principal.AWS
+      // (which may contain a '.') keep matching as accounts.
+      return Principal::oidc_provider(std::string{global_oidc_id}, std::string{s});
+    } else if (std::none_of(s.begin(), s.end(),
+           [](const char& c) {
+       return (c == ':') || (c == '/');
+           })) {
+      // Since tenants are simply prefixes, there's no really good
+      // way to see if one exists or not. So we return the thing and
+      // let them try to match against it.
+      return Principal::account(std::move(s));
+    }
+    if (errmsg)
+      *errmsg =
+	fmt::format(
+	  "`{}` is not a supported AWS or Federated ARN. Supported ARNs are "
+	  "forms like: "
+	  "`arn:aws:iam::tenant:root` or a bare tenant name for a tenant, "
+	  "`arn:aws:iam::tenant:role/role-name` for a role, "
+	  "`arn:aws:sts::tenant:assumed-role/role-name/role-session-name` "
+	  "for an assumed role, "
+	  "`arn:aws:iam::tenant:user/user-name` for a user, "
+	  "`arn:aws:iam::tenant:oidc-provider/idp-url` for OIDC.", s);
+  } else if (w->id == TokenID::Service) {
+      return Principal::service(std::move(s));
+  }
+
+  if (errmsg)
+    *errmsg = fmt::format("RGW does not support principals of type `{}`.",
+			  w->name);
+  return boost::none;
+}
+}
 
 struct ParseState {
   PolicyParser* pp;
@@ -520,70 +743,7 @@ bool ParseState::key(const char* s, size_t l) {
 // which will make all of this ever so much nicer.
 boost::optional<Principal> ParseState::parse_principal(string&& s,
 						       string* errmsg) {
-  if ((w->id == TokenID::AWS) && (s == "*")) {
-    // Wildcard!
-    return Principal::wildcard();
-  } else if (w->id == TokenID::CanonicalUser) {
-    // Do nothing for now.
-    if (errmsg)
-      *errmsg = "RGW does not support canonical users.";
-    return boost::none;
-  } else if (w->id == TokenID::AWS || w->id == TokenID::Federated) {
-    // AWS and Federated ARNs
-    if (auto a = ARN::parse(s)) {
-      if (a->resource == "root") {
-	return Principal::account(std::move(a->account));
-      }
-
-      static const char rx_str[] = "([^/]*)/(.*)";
-      static const regex rx(rx_str, sizeof(rx_str) - 1,
-			    std::regex_constants::ECMAScript |
-			    std::regex_constants::optimize);
-      smatch match;
-      if (regex_match(a->resource, match, rx) && match.size() == 3) {
-	if (match[1] == "user") {
-	  return Principal::user(std::move(a->account),
-				 match[2]);
-	}
-
-	if (match[1] == "role") {
-	  return Principal::role(std::move(a->account),
-				 match[2]);
-	}
-
-        if (match[1] == "oidc-provider") {
-                return Principal::oidc_provider(std::move(match[2]));
-        }
-	if (match[1] == "assumed-role") {
-	  return Principal::assumed_role(std::move(a->account), match[2]);
-	}
-      }
-    } else if (std::none_of(s.begin(), s.end(),
-		       [](const char& c) {
-			 return (c == ':') || (c == '/');
-		       })) {
-      // Since tenants are simply prefixes, there's no really good
-      // way to see if one exists or not. So we return the thing and
-      // let them try to match against it.
-      return Principal::account(std::move(s));
-    }
-    if (errmsg)
-      *errmsg =
-	fmt::format(
-	  "`{}` is not a supported AWS or Federated ARN. Supported ARNs are "
-	  "forms like: "
-	  "`arn:aws:iam::tenant:root` or a bare tenant name for a tenant, "
-	  "`arn:aws:iam::tenant:role/role-name` for a role, "
-	  "`arn:aws:sts::tenant:assumed-role/role-name/role-session-name` "
-	  "for an assumed role, "
-	  "`arn:aws:iam::tenant:user/user-name` for a user, "
-	  "`arn:aws:iam::tenant:oidc-provider/idp-url` for OIDC.", s);
-  }
-
-  if (errmsg)
-    *errmsg = fmt::format("RGW does not support principals of type `{}`.",
-			  w->name);
-  return boost::none;
+  return ::rgw::IAM::parse_principal_(w, std::move(s), errmsg);
 }
 
 bool ParseState::do_string(CephContext* cct, const char* s, size_t l) {
@@ -594,6 +754,7 @@ bool ParseState::do_string(CephContext* cct, const char* s, size_t l) {
   bool is_action = false;
   bool is_valid_action = false;
   Statement* t = p.statements.empty() ? nullptr : &(p.statements.back());
+  ceph_assert(t || w->id == TokenID::Version || w->id == TokenID::Id);
 
   // Top level!
   if (w->id == TokenID::Version) {
@@ -675,6 +836,12 @@ bool ParseState::do_string(CephContext* cct, const char* s, size_t l) {
         if ((t->notaction & organizationsAllValue) == organizationsAllValue) {
           t->notaction[organizationsAll] = 1;
         }
+        if ((t->action & s3vectorsAllValue) == s3vectorsAllValue) {
+          t->action[s3vectorsAll] = 1;
+        }
+        if ((t->notaction & s3vectorsAllValue) == s3vectorsAllValue) {
+          t->notaction[s3vectorsAll] = 1;
+        }
       }
     }
   } else if (w->id == TokenID::Resource || w->id == TokenID::NotResource) {
@@ -701,11 +868,10 @@ bool ParseState::do_string(CephContext* cct, const char* s, size_t l) {
       return false;
     }
   } else if (w->kind == TokenKind::cond_key) {
-    auto& t = pp->policy.statements.back();
     if (l > 0 && *s == '$') {
       if (l >= 2 && *(s+1) == '{') {
         if (l > 0 && *(s+l-1) == '}') {
-          t.conditions.back().isruntime = true;
+          t->conditions.back().isruntime = true;
         } else {
 	  annotate(fmt::format("Invalid interpolation `{}`.",
 			       std::string_view{s, l}));
@@ -717,7 +883,7 @@ bool ParseState::do_string(CephContext* cct, const char* s, size_t l) {
         return false;
       }
     }
-    t.conditions.back().vals.emplace_back(s, l);
+    t->conditions.back().vals.emplace_back(s, l);
 
     // Principals
 
@@ -753,6 +919,13 @@ bool ParseState::do_string(CephContext* cct, const char* s, size_t l) {
   if (is_action && !is_valid_action) {
     annotate(fmt::format("`{}` is not a valid action.",
 			 std::string_view{s, l}));
+    return false;
+  }
+
+  // NotPrincipal must be used with "Effect":"Deny". Using it with "Effect":"Allow" is not supported.
+  // cf. https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_elements_notprincipal.html
+  if (t && t->effect == Effect::Allow && !t->noprinc.empty()) {
+    annotate("Allow with NotPrincipal is not allowed.");
     return false;
   }
 
@@ -839,19 +1012,40 @@ ostream& operator <<(ostream& m, const MaskedIP& ip) {
   return m;
 }
 
-bool Condition::eval(const Environment& env) const {
+// Case-sensitive matching of the ARN. Each of the six colon-delimited
+// components of the ARN is checked separately and each can include multi-
+// character match wildcards (*) or single-character match wildcards (?).
+static bool arn_like(const std::string& input, const std::string& pattern)
+{
+  constexpr auto delim = [] (char c) { return c == ':'; };
+  if (std::count_if(input.begin(), input.end(), delim) != 5) {
+    return false;
+  }
+  return match_policy(pattern, input, MATCH_POLICY_ARN);
+}
+
+bool Condition::eval(const Environment& env, const LogOut& eval_log) const {
   std::vector<std::string> runtime_vals;
   auto i = env.find(key);
   if (op == TokenID::Null) {
-    return i == env.end() ? true : false;
+    const std::string value = (i == env.end() ? "true" : "false");
+    eval_log.format("Null check. key `{}` {}.", key,
+                    i == env.end() ? "is not present"sv :
+                                     "is present"sv);
+    return typed_any(std::equal_to<bool>{}, as_bool, value, vals, eval_log);
   }
 
   if (i == env.end()) {
     if (op == TokenID::ForAllValuesStringEquals ||
         op == TokenID::ForAllValuesStringEqualsIgnoreCase ||
         op == TokenID::ForAllValuesStringLike) {
+      eval_log.format(
+          "Evaluating `{}` when key `{}` is not present. Vacuously true.",
+          condop_string(op), key);
       return true;
     } else {
+      eval_log.format("Evaluating `{}` when key `{}` is not present. Returning {}.",
+                      condop_string(op), key, ifexists ? "true" : "false");
       return ifexists;
     }
   }
@@ -866,126 +1060,131 @@ bool Condition::eval(const Environment& env) const {
     }
   }
   const auto& s = i->second;
-
-  const auto& itr = env.equal_range(key);
-
+  const auto itr = env.equal_range(key);
+  // Printable range because for fmt::format.
+  const std::ranges::subrange prange(itr.first, itr.second);
+  eval_log.format("Evaluating `{}` for `[{}]` against `[{}]`",
+                  condop_string(op), fmt::join(prange, ","),
+                  fmt::join(isruntime ? runtime_vals : vals, ","));
   switch (op) {
     // String!
   case TokenID::ForAnyValueStringEquals:
   case TokenID::StringEquals:
-    return orrible(std::equal_to<std::string>(), itr, isruntime? runtime_vals : vals);
+    return multimap_any(std::equal_to<std::string>(), itr,
+                        isruntime ? runtime_vals : vals,
+                        eval_log);
 
   case TokenID::StringNotEquals:
-    return orrible(std::not_fn(std::equal_to<std::string>()),
-		   itr, isruntime? runtime_vals : vals);
+    return multimap_none(std::equal_to<std::string>(), itr,
+                         isruntime ? runtime_vals : vals, eval_log);
 
   case TokenID::ForAnyValueStringEqualsIgnoreCase:
   case TokenID::StringEqualsIgnoreCase:
-    return orrible(ci_equal_to(), itr, isruntime? runtime_vals : vals);
+    return multimap_any(ci_equal_to(), itr, isruntime ? runtime_vals : vals,
+                        eval_log);
 
   case TokenID::StringNotEqualsIgnoreCase:
-    return orrible(std::not_fn(ci_equal_to()), itr, isruntime? runtime_vals : vals);
+    return multimap_none(ci_equal_to(), itr, isruntime ? runtime_vals : vals,
+                         eval_log);
 
   case TokenID::ForAnyValueStringLike:
   case TokenID::StringLike:
-    return orrible(string_like(), itr, isruntime? runtime_vals : vals);
+    return multimap_any(string_like(), itr, isruntime ? runtime_vals : vals,
+                        eval_log);
 
   case TokenID::StringNotLike:
-    return orrible(std::not_fn(string_like()), itr, isruntime? runtime_vals : vals);
+    return multimap_none(string_like(), itr, isruntime ? runtime_vals : vals,
+                         eval_log);
 
   case TokenID::ForAllValuesStringEquals:
-    return andible(std::equal_to<std::string>(), itr, isruntime? runtime_vals : vals);
+    return multimap_all(std::equal_to<std::string>(), itr,
+                        isruntime ? runtime_vals : vals,
+                        eval_log);
 
   case TokenID::ForAllValuesStringLike:
-    return andible(string_like(), itr, isruntime? runtime_vals : vals);
+    return multimap_all(string_like(), itr, isruntime ? runtime_vals : vals,
+                        eval_log);
 
   case TokenID::ForAllValuesStringEqualsIgnoreCase:
-    return andible(ci_equal_to(), itr, isruntime? runtime_vals : vals);
+    return multimap_all(ci_equal_to(), itr, isruntime ? runtime_vals : vals,
+                        eval_log);
 
     // Numeric
   case TokenID::NumericEquals:
-    return shortible(std::equal_to<double>(), as_number, s, vals);
+    return typed_any(std::equal_to<double>(), as_number, s, vals, eval_log);
 
   case TokenID::NumericNotEquals:
-    return shortible(std::not_fn(std::equal_to<double>()),
-		     as_number, s, vals);
+    return typed_none(std::equal_to<double>(), as_number, s, vals, eval_log);
 
 
   case TokenID::NumericLessThan:
-    return shortible(std::less<double>(), as_number, s, vals);
+    return typed_any(std::less<double>(), as_number, s, vals, eval_log);
 
 
   case TokenID::NumericLessThanEquals:
-    return shortible(std::less_equal<double>(), as_number, s, vals);
+    return typed_any(std::less_equal<double>(), as_number, s, vals, eval_log);
 
   case TokenID::NumericGreaterThan:
-    return shortible(std::greater<double>(), as_number, s, vals);
+    return typed_any(std::greater<double>(), as_number, s, vals, eval_log);
 
   case TokenID::NumericGreaterThanEquals:
-    return shortible(std::greater_equal<double>(), as_number, s, vals);
+    return typed_any(std::greater_equal<double>(), as_number, s, vals,
+                     eval_log);
 
     // Date!
   case TokenID::DateEquals:
-    return shortible(std::equal_to<ceph::real_time>(), as_date, s, vals);
+    return typed_any(std::equal_to<ceph::real_time>(), as_date, s, vals,
+                     eval_log);
 
   case TokenID::DateNotEquals:
-    return shortible(std::not_fn(std::equal_to<ceph::real_time>()),
-		     as_date, s, vals);
-
+    return typed_none(std::equal_to<ceph::real_time>(),
+                      as_date, s, vals, eval_log);
   case TokenID::DateLessThan:
-    return shortible(std::less<ceph::real_time>(), as_date, s, vals);
+    return typed_any(std::less<ceph::real_time>(), as_date, s, vals, eval_log);
 
 
   case TokenID::DateLessThanEquals:
-    return shortible(std::less_equal<ceph::real_time>(), as_date, s, vals);
+    return typed_any(std::less_equal<ceph::real_time>(), as_date, s, vals,
+                     eval_log);
 
   case TokenID::DateGreaterThan:
-    return shortible(std::greater<ceph::real_time>(), as_date, s, vals);
+    return typed_any(std::greater<ceph::real_time>(), as_date, s, vals,
+                     eval_log);
 
   case TokenID::DateGreaterThanEquals:
-    return shortible(std::greater_equal<ceph::real_time>(), as_date, s,
-		     vals);
+    return typed_any(std::greater_equal<ceph::real_time>(), as_date, s,
+		     vals, eval_log);
 
     // Bool!
   case TokenID::Bool:
-    return shortible(std::equal_to<bool>(), as_bool, s, vals);
+    return typed_any(std::equal_to<bool>(), as_bool, s, vals, eval_log);
 
     // Binary!
   case TokenID::BinaryEquals:
-    return shortible(std::equal_to<ceph::bufferlist>(), as_binary, s,
-		     vals);
+    return typed_any(std::equal_to<ceph::bufferlist>(), as_binary, s,
+		     vals, eval_log);
 
     // IP Address!
   case TokenID::IpAddress:
-    return shortible(std::equal_to<MaskedIP>(), as_network, s, vals);
+    return typed_any(std::equal_to<MaskedIP>(), as_network, s, vals, eval_log);
 
   case TokenID::NotIpAddress:
-    {
-      auto xc = as_network(s);
-      if (!xc) {
-	return false;
-      }
+    return typed_none(std::equal_to<MaskedIP>(),
+                      as_network, s, vals, eval_log);
 
-      for (const string& d : vals) {
-	auto xd = as_network(d);
-	if (!xd) {
-	  continue;
-	}
-
-	if (xc == xd) {
-	  return false;
-	}
-      }
-      return true;
-    }
-
-#if 0
-    // Amazon Resource Names! (Does S3 need this?)
-    TokenID::ArnEquals, TokenID::ArnNotEquals, TokenID::ArnLike,
-      TokenID::ArnNotLike,
-#endif
+    // Amazon Resource Names!
+    // The ArnEquals and ArnLike condition operators behave identically.
+  case TokenID::ArnEquals:
+  case TokenID::ArnLike:
+    return multimap_any(arn_like, itr, isruntime ? runtime_vals : vals,
+                        eval_log);
+  case TokenID::ArnNotEquals:
+  case TokenID::ArnNotLike:
+    return multimap_none(arn_like, itr, isruntime ? runtime_vals : vals,
+                         eval_log);
 
   default:
+    eval_log.format("Unknown operation: Returning false.");
     return false;
   }
 }
@@ -1052,96 +1251,6 @@ boost::optional<MaskedIP> Condition::as_network(const string& s) {
   return m;
 }
 
-namespace {
-const char* condop_string(const TokenID t) {
-  switch (t) {
-  case TokenID::StringEquals:
-    return "StringEquals";
-
-  case TokenID::StringNotEquals:
-    return "StringNotEquals";
-
-  case TokenID::StringEqualsIgnoreCase:
-    return "StringEqualsIgnoreCase";
-
-  case TokenID::StringNotEqualsIgnoreCase:
-    return "StringNotEqualsIgnoreCase";
-
-  case TokenID::StringLike:
-    return "StringLike";
-
-  case TokenID::StringNotLike:
-    return "StringNotLike";
-
-  // Numeric!
-  case TokenID::NumericEquals:
-    return "NumericEquals";
-
-  case TokenID::NumericNotEquals:
-    return "NumericNotEquals";
-
-  case TokenID::NumericLessThan:
-    return "NumericLessThan";
-
-  case TokenID::NumericLessThanEquals:
-    return "NumericLessThanEquals";
-
-  case TokenID::NumericGreaterThan:
-    return "NumericGreaterThan";
-
-  case TokenID::NumericGreaterThanEquals:
-    return "NumericGreaterThanEquals";
-
-  case TokenID::DateEquals:
-    return "DateEquals";
-
-  case TokenID::DateNotEquals:
-    return "DateNotEquals";
-
-  case TokenID::DateLessThan:
-    return "DateLessThan";
-
-  case TokenID::DateLessThanEquals:
-    return "DateLessThanEquals";
-
-  case TokenID::DateGreaterThan:
-    return "DateGreaterThan";
-
-  case TokenID::DateGreaterThanEquals:
-    return "DateGreaterThanEquals";
-
-  case TokenID::Bool:
-    return "Bool";
-
-  case TokenID::BinaryEquals:
-    return "BinaryEquals";
-
-  case TokenID::IpAddress:
-    return "case TokenID::IpAddress";
-
-  case TokenID::NotIpAddress:
-    return "NotIpAddress";
-
-  case TokenID::ArnEquals:
-    return "ArnEquals";
-
-  case TokenID::ArnNotEquals:
-    return "ArnNotEquals";
-
-  case TokenID::ArnLike:
-    return "ArnLike";
-
-  case TokenID::ArnNotLike:
-    return "ArnNotLike";
-
-  case TokenID::Null:
-    return "Null";
-
-  default:
-    return "InvalidConditionOperator";
-  }
-}
-
 template<typename Iterator>
 ostream& print_array(ostream& m, Iterator begin, Iterator end) {
   if (begin == end) {
@@ -1162,8 +1271,6 @@ ostream& print_dict(ostream& m, Iterator begin, Iterator end) {
   return m;
 }
 
-}
-
 ostream& operator <<(ostream& m, const Condition& c) {
   m << condop_string(c.op);
   if (c.ifexists) {
@@ -1174,103 +1281,131 @@ ostream& operator <<(ostream& m, const Condition& c) {
   return m << " }";
 }
 
-Effect Statement::eval(const Environment& e,
-		       boost::optional<const rgw::auth::Identity&> ida,
-		       uint64_t act, boost::optional<const ARN&> res, boost::optional<PolicyPrincipal&> princ_type) const {
+Effect
+Statement::eval(
+    const Environment& e,
+    boost::optional<const rgw::auth::Identity&> ida,
+    uint64_t act,
+    boost::optional<const ARN&> res,
+    const LogOut& eval_log,
+    boost::optional<rgw::auth::Principal>& principal) const {
 
-  if (eval_principal(e, ida, princ_type) == Effect::Deny) {
+  if (eval_principal(e, ida, eval_log, principal) == Effect::Deny) {
+    eval_log.format("Passing.");
     return Effect::Pass;
   }
 
   if (res && resource.empty() && notresource.empty()) {
+    eval_log.format("A resource was specified but both Resource and NotResource "
+                    "were empty. Passing.");
     return Effect::Pass;
   }
   if (!res && (!resource.empty() || !notresource.empty())) {
+    eval_log.format("No resource was specified, but Resource or "
+                    "NotResource was non-empty. Passing.");
     return Effect::Pass;
   }
   if (!resource.empty() && res) {
-    if (!std::any_of(resource.begin(), resource.end(),
-          [&res](const ARN& pattern) {
-            return pattern.match(*res);
-          })) {
+    eval_log.format("Checking Resource for {}:", res);
+    if (!std::any_of(
+            resource.begin(), resource.end(),
+            [&res, &eval_log](const ARN& pattern) {
+              if (pattern.match(*res)) {
+                eval_log.format("Matched `{}`.", pattern);
+                return true;
+              }
+              return false;
+            })) {
+      eval_log.format("No match in Resource. Passing.");
       return Effect::Pass;
     }
   } else if (!notresource.empty() && res) {
-    if (std::any_of(notresource.begin(), notresource.end(),
-          [&res](const ARN& pattern) {
-            return pattern.match(*res);
+    eval_log.format("Checking NotResource for {}:", res);
+    if (std::any_of(
+          notresource.begin(), notresource.end(),
+          [&res, &eval_log](const ARN& pattern) {
+            if (pattern.match(*res)) {
+              eval_log.format("Matched `{}`.", pattern);
+              return true;
+            }
+            return false;
           })) {
+      eval_log.format("Match found in NotResource. Passing.");
       return Effect::Pass;
     }
   }
 
-  if (!(action[act] == 1) || (notaction[act] == 1)) {
+  if (!(action[act] == 1)) {
+    eval_log.format("{} not found in Action. Passing.",
+                    action_bit_string(action_t(act)));
     return Effect::Pass;
   }
 
-  if (std::all_of(conditions.begin(),
-		  conditions.end(),
-		  [&e](const Condition& c) { return c.eval(e);})) {
+  if (notaction[act] == 1) {
+    eval_log.format("{} found in NotAction. Passing.",
+                    action_bit_string(action_t(act)));
+    return Effect::Pass;
+  }
+
+  eval_log.format("Evaluating conditions:");
+  if (std::all_of(conditions.begin(), conditions.end(),
+                  [&e, &eval_log](const Condition& c) {
+                    return c.eval(e, eval_log);
+                  })) {
+    eval_log.format("Returning {}.", effect);
     return effect;
   }
 
+  eval_log.format("Passing.");
   return Effect::Pass;
 }
 
-static bool is_identity(const auth::Identity& ida,
-                        const flat_set<auth::Principal>& princ)
-{
-  return std::any_of(princ.begin(), princ.end(),
-      [&ida] (const auth::Principal& p) {
-        return ida.is_identity(p);
-      });
-}
-
-Effect Statement::eval_principal(const Environment& e,
-		       boost::optional<const rgw::auth::Identity&> ida, boost::optional<PolicyPrincipal&> princ_type) const {
-  if (princ_type) {
-    *princ_type = PolicyPrincipal::Other;
-  }
+Effect
+Statement::eval_principal(
+    const Environment& e,
+    boost::optional<const rgw::auth::Identity&> ida,
+    const LogOut& eval_log,
+    boost::optional<rgw::auth::Principal>& principal) const {
+  eval_log.format("Evaluating identity `{}`:", ida);
   if (ida) {
-    if (princ.empty() && noprinc.empty()) {
+    auto is_identity = [&ida] (const auth::Principal& p) {
+        return ida->is_identity(p);
+      };
+
+    auto p = std::find_if(noprinc.begin(), noprinc.end(), is_identity);
+    if (p != noprinc.end()) { // NotPrincipal matched
+      eval_log.format("Match in NotPrincipal, Denying.");
       return Effect::Deny;
     }
-    if (ida->get_identity_type() != TYPE_ROLE && !princ.empty() && !is_identity(*ida, princ)) {
+
+    p = std::find_if(princ.begin(), princ.end(), is_identity);
+    if (p == princ.end()) { // no Principal matched
+      eval_log.format("No match in Principal, Denying.");
       return Effect::Deny;
     }
-    if (ida->get_identity_type() == TYPE_ROLE && !princ.empty()) {
-      bool princ_matched = false;
-      for (auto p : princ) { // Check each principal to determine the type of the one that has matched
-        if (ida->is_identity(p)) {
-          if (p.is_assumed_role() || p.is_user()) {
-            if (princ_type) *princ_type = PolicyPrincipal::Session;
-          } else {
-            if (princ_type) *princ_type = PolicyPrincipal::Role;
-          }
-          princ_matched = true;
-        }
-      }
-      if (!princ_matched) {
-        return Effect::Deny;
-      }
-    } else if (!noprinc.empty() && is_identity(*ida, noprinc)) {
-      return Effect::Deny;
-    }
+
+    principal = *p; // return first match
   }
   return Effect::Allow;
 }
 
-Effect Statement::eval_conditions(const Environment& e) const {
-  if (std::all_of(conditions.begin(),
-		  conditions.end(),
-		  [&e](const Condition& c) { return c.eval(e);})) {
-    return Effect::Allow;
-  }
+Effect Statement::eval_conditions(const Environment& e,
+                                  const LogOut& eval_log) const {
+  if (std::all_of(
+        conditions.begin(), conditions.end(),
+        [&e, &eval_log](const Condition& c) {
+          eval_log.format("Evaluating condition `{}`:", c);
+          return c.eval(e, eval_log);
+        })) {
+      eval_log.format("Returning Allow.");
+      return Effect::Allow;
+    }
+
+  eval_log.format("Returning Deny.");
   return Effect::Deny;
 }
 
-namespace {
-const char* action_bit_string(uint64_t action) {
+std::string_view action_bit_string(action_t action) {
   switch (action) {
   case s3GetObject:
     return "s3:GetObject";
@@ -1325,6 +1460,7 @@ const char* action_bit_string(uint64_t action) {
 
   case s3ListBucketVersions:
     return "s3:ListBucketVersions";
+
   case s3ListAllMyBuckets:
     return "s3:ListAllMyBuckets";
 
@@ -1397,6 +1533,9 @@ const char* action_bit_string(uint64_t action) {
   case s3PutBucketLogging:
     return "s3:PutBucketLogging";
 
+  case s3PostBucketLogging:
+    return "s3:PostBucketLogging";
+
   case s3GetBucketTagging:
     return "s3:GetBucketTagging";
 
@@ -1466,8 +1605,53 @@ const char* action_bit_string(uint64_t action) {
   case s3BypassGovernanceRetention:
     return "s3:BypassGovernanceRetention";
 
+  case s3GetBucketPolicyStatus:
+    return "s3:GetBucketPolicyStatus";
+
+  case s3PutPublicAccessBlock:
+    return "s3:PutPublicAccessBlock";
+
+  case s3GetPublicAccessBlock:
+    return "s3:GetPublicAccessBlock";
+
+  case s3DeletePublicAccessBlock:
+    return "s3:DeletePublicAccessBlock";
+
+  case s3PutBucketPublicAccessBlock:
+    return "s3:PutBucketPublicAccessBlock";
+
+  case s3GetBucketPublicAccessBlock:
+    return "s3:GetBucketPublicAccessBlock";
+
+  case s3DeleteBucketPublicAccessBlock:
+    return "s3:DeleteBucketPublicAccessBlock";
+
+  case s3GetObjectAttributes:
+    return "s3:GetObjectAttributes";
+
+  case s3GetObjectVersionAttributes:
+    return "s3:GetObjectVersionAttributes";
+
   case s3DescribeJob:
     return "s3:DescribeJob";
+
+  case s3ReplicateDelete:
+    return "s3:ReplicateDelete";
+
+  case s3ReplicateObject:
+    return "s3:ReplicateObject";
+
+  case s3ReplicateTags:
+    return "s3:ReplicateTags";
+
+  case s3GetObjectVersionForReplication:
+    return "s3:GetObjectVersionForReplication";
+
+  case s3PutAccountPublicAccessBlock:
+    return "s3:PutAccountPublicAccessBlock";
+
+  case s3GetAccountPublicAccessBlock:
+    return "s3:GetAccountPublicAccessBlock";
 
   case s3objectlambdaGetObject:
     return "s3-object-lambda:GetObject";
@@ -1543,6 +1727,15 @@ const char* action_bit_string(uint64_t action) {
 
   case iamListOIDCProviders:
     return "iam:ListOIDCProviders";
+
+  case iamAddClientIdToOIDCProvider:
+    return "iam:AddClientIdToOIDCProvider";
+
+  case iamRemoveClientIdFromOIDCProvider:
+    return "iam:RemoveClientIdFromOIDCProvider";
+
+  case iamUpdateOIDCProviderThumbprint:
+    return "iam:UpdateOIDCProviderThumbprint";
 
   case iamTagRole:
     return "iam:TagRole";
@@ -1640,6 +1833,9 @@ const char* action_bit_string(uint64_t action) {
   case iamSimulatePrincipalPolicy:
     return "iam:SimulatePrincipalPolicy";
 
+  case iamGetAccountSummary:
+    return "iam:GetAccountSummary";
+
   case stsAssumeRole:
     return "sts:AssumeRole";
 
@@ -1699,21 +1895,95 @@ const char* action_bit_string(uint64_t action) {
 
   case organizationsListTargetsForPolicy:
     return "organizations:ListTargetsForPolicy";
+
+  case s3vectorsCreateIndex:
+    return "s3vectors:CreateIndex";
+
+  case s3vectorsCreateVectorBucket:
+    return "s3vectors:CreateVectorBucket";
+
+  case s3vectorsDeleteIndex:
+    return "s3vectors:DeleteIndex";
+
+  case s3vectorsDeleteVectorBucket:
+    return "s3vectors:DeleteVectorBucket";
+
+  case s3vectorsDeleteVectorBucketPolicy:
+    return "s3vectors:DeleteVectorBucketPolicy";
+
+  case s3vectorsDeleteVectors:
+    return "s3vectors:DeleteVectors";
+
+  case s3vectorsGetIndex:
+    return "s3vectors:GetIndex";
+  case s3vectorsGetIndexStats:
+    return "s3vectors:GetIndexStats";
+  case s3vectorsGetVectorBucket:
+    return "s3vectors:GetVectorBucket";
+
+  case s3vectorsGetVectorBucketPolicy:
+    return "s3vectors:GetVectorBucketPolicy";
+
+  case s3vectorsGetVectors:
+    return "s3vectors:GetVectors";
+
+  case s3vectorsListIndexes:
+    return "s3vectors:ListIndexes";
+
+  case s3vectorsListVectorBuckets:
+    return "s3vectors:ListVectorBuckets";
+
+  case s3vectorsListVectors:
+    return "s3vectors:ListVectors";
+
+  case s3vectorsPutVectorBucketPolicy:
+    return "s3vectors:PutVectorBucketPolicy";
+
+  case s3vectorsPutVectors:
+    return "s3vectors:PutVectors";
+
+  case s3vectorsQueryVectors:
+    return "s3vectors:QueryVectors";
+
+  case s3All:
+    return "s3:*";
+
+  case s3objectlambdaAll:
+    return "s3-object-lambda:*";
+
+  case iamAll:
+    return "iam:*";
+
+  case stsAll:
+    return "sts:*";
+
+  case snsAll:
+    return "sns:*";
+
+  case organizationsAll:
+    return "organizations:*";
+
+  case s3vectorsAll:
+    return "s3vectors:*";
+
+  case allCount:
+    return "{invalidSentinel}";
   }
-  return "s3Invalid";
+  return "{invalidUnknown}";
 }
 
+namespace {
 ostream& print_actions(ostream& m, const Action_t a) {
   bool begun = false;
   m << "[ ";
-  for (auto i = 0U; i < allCount; ++i) {
+  for (std::underlying_type_t<action_t> i = 0; i < allCount; ++i) {
     if (a[i] == 1) {
       if (begun) {
         m << ", ";
       } else {
         begun = true;
       }
-      m << action_bit_string(i);
+      m << action_bit_string(action_t(i));
     }
   }
   if (begun) {
@@ -1811,45 +2081,73 @@ Policy::Policy(CephContext* cct, const string* tenant,
 }
 
 Effect Policy::eval(const Environment& e,
-		    boost::optional<const rgw::auth::Identity&> ida,
-		    std::uint64_t action, boost::optional<const ARN&> resource,
-        boost::optional<PolicyPrincipal&> princ_type) const {
+                    boost::optional<const rgw::auth::Identity&> ida,
+                    std::uint64_t action,
+                    boost::optional<const ARN&> resource,
+                    const LogOut& eval_log,
+                    boost::optional<rgw::auth::Principal>& principal) const
+{
   auto allowed = false;
+  eval_log.format("Evaluating policy:\n```\n{}\n```\n"
+                  "Environment: {}\n"
+                  "Principal: {}\n"
+                  "Action: {}\n"
+                  "Resource: {}",
+                  text, e, ida, action_bit_string(action_t(action)),
+                  resource);
+
   for (auto& s : statements) {
-    auto g = s.eval(e, ida, action, resource, princ_type);
+    eval_log.format("Evaluating statement `{}`:", s);
+    boost::optional<rgw::auth::Principal> princ_tmp;
+    auto g = s.eval(e, ida, action, resource, eval_log, princ_tmp);
     if (g == Effect::Deny) {
+      eval_log.format("Denying.");
       return g;
     } else if (g == Effect::Allow) {
       allowed = true;
+      // only overwrite output principal for matching statements
+      principal = std::move(princ_tmp);
     }
   }
+  eval_log.format("{}", allowed ? "Allowing." : "Passing.");
   return allowed ? Effect::Allow : Effect::Pass;
 }
 
-Effect Policy::eval_principal(const Environment& e,
-		    boost::optional<const rgw::auth::Identity&> ida, boost::optional<PolicyPrincipal&> princ_type) const {
+Effect
+Policy::eval_principal(
+    const Environment& e,
+    boost::optional<const rgw::auth::Identity&> ida,
+    const LogOut& eval_log,
+    boost::optional<rgw::auth::Principal>& principal) const {
   auto allowed = false;
   for (auto& s : statements) {
-    auto g = s.eval_principal(e, ida, princ_type);
+    eval_log.format("Evaluating identity `{}` in statement `{}`:", ida, s);
+    auto g = s.eval_principal(e, ida, eval_log, principal);
     if (g == Effect::Deny) {
+      eval_log.format("Denying.");
       return g;
     } else if (g == Effect::Allow) {
       allowed = true;
     }
   }
+  eval_log.format("{}", allowed ? "Allowing." : "Denying.");
   return allowed ? Effect::Allow : Effect::Deny;
 }
 
-Effect Policy::eval_conditions(const Environment& e) const {
+Effect Policy::eval_conditions(const Environment& e,
+                               const LogOut& eval_log) const {
   auto allowed = false;
   for (auto& s : statements) {
-    auto g = s.eval_conditions(e);
+    eval_log.format("Evaluating conditions in statement `{}`", s);
+    auto g = s.eval_conditions(e, eval_log);
     if (g == Effect::Deny) {
+      eval_log.format("Denying.");
       return g;
     } else if (g == Effect::Allow) {
       allowed = true;
     }
   }
+  eval_log.format("{}", allowed ? "Allowing." : "Denying.");
   return allowed ? Effect::Allow : Effect::Deny;
 }
 
@@ -1884,27 +2182,64 @@ static const Environment iam_all_env = {
 
 struct IsPublicStatement
 {
-  bool operator() (const Statement &s) const {
+  const LogOut& eval_log;
+
+  IsPublicStatement(const LogOut& eval_log) :
+    eval_log(eval_log)
+  {}
+
+  bool operator()(const Statement& s) const {
     if (s.effect == Effect::Allow) {
       for (const auto& p : s.princ) {
-	if (p.is_wildcard()) {
-	  return s.eval_conditions(iam_all_env) == Effect::Allow;
-	}
+        if (p.is_wildcard()) {
+          eval_log.format("Evaluating conditions in statement `{}`:", s);
+          return s.eval_conditions(iam_all_env, eval_log) == Effect::Allow;
+        }
       }
-      // no princ should not contain fixed values
-      return std::none_of(s.noprinc.begin(), s.noprinc.end(), [](const rgw::auth::Principal& p) {
-								return p.is_wildcard();
-							      });
     }
     return false;
   }
 };
 
 
-bool is_public(const Policy& p)
+bool is_public(const Policy& p, const LogOut& eval_log)
 {
-  return std::any_of(p.statements.begin(), p.statements.end(), IsPublicStatement());
+  return std::any_of(p.statements.begin(), p.statements.end(),
+                     IsPublicStatement(eval_log));
 }
 
+boost::optional<Principal> parse_principal(std::string&& s, string* errmsg) {
+  keyword_hash tokens;
+  auto colon = s.find(':') ;
+  if (colon == s.npos) {
+    if (errmsg) {
+      *errmsg = "Identities are of the form SCHEMA:STRING";
+    }
+    return boost::none;
+  }
+  const auto w = tokens.lookup(s.data(), colon);
+  if (!w || w->kind != TokenKind::princ_type) {
+    if (errmsg) {
+      *errmsg = fmt::format("`{}` is not a valid identity schema",
+                            std::string_view{s.data(), colon});
+    }
+    return boost::none;
+  }
+  s.erase(0, colon + 1);
+  return parse_principal_(w, std::move(s), errmsg);
+}
+
+// This function is only use from the policy testing tool, so it makes
+// no sense for it to handle wildcards.
+boost::optional<action_t>
+parse_action(std::string_view s)
+{
+  for (const auto& [key, n] : actpairs) {
+    if (boost::iequals(key, s)) {
+      return rgw::IAM::action_t(n);
+    }
+  }
+  return boost::none;
+}
 } // namespace IAM
 } // namespace rgw

@@ -1,8 +1,15 @@
 import { HttpClient, HttpParams } from '@angular/common/http';
 import { Injectable } from '@angular/core';
 import { Observable } from 'rxjs';
-import { RgwRealm, RgwZone, RgwZonegroup } from '~/app/ceph/rgw/models/rgw-multisite';
+import {
+  RgwRealm,
+  RgwZone,
+  RgwZonegroup,
+  RgwZoneTreeNode
+} from '~/app/ceph/rgw/models/rgw-multisite';
+import { AllZonesResponse } from '~/app/ceph/rgw/models/rgw-storage-class.model';
 import { Icons } from '../enum/icons.enum';
+import { USER } from '~/app/shared/constants/app.constants';
 
 @Injectable({
   providedIn: 'root'
@@ -17,7 +24,8 @@ export class RgwZoneService {
     zonegroup: RgwZonegroup,
     defaultZone: boolean,
     master: boolean,
-    endpoints: string
+    endpoints: string,
+    realmName?: string
   ) {
     let params = new HttpParams();
     params = params.appendAll({
@@ -27,7 +35,11 @@ export class RgwZoneService {
       master: master,
       zone_endpoints: endpoints,
       access_key: zone.system_key.access_key,
-      secret_key: zone.system_key.secret_key
+      secret_key: zone.system_key.secret_key,
+      tier_type: zone.tier_type,
+      sync_from: zone.sync_from,
+      sync_from_all: zone.sync_from_all,
+      ...(realmName && { realm_name: realmName })
     });
     return this.http.post(`${this.url}`, null, { params: params });
   }
@@ -36,26 +48,28 @@ export class RgwZoneService {
     return this.http.get<object>(`${this.url}`);
   }
 
-  get(zone: RgwZone): Observable<object> {
+  get(zone: RgwZone | RgwZoneTreeNode): Observable<object> {
     return this.http.get(`${this.url}/${zone.name}`);
   }
 
-  getAllZonesInfo(): Observable<object> {
-    return this.http.get(`${this.url}/get_all_zones_info`);
+  getAllZonesInfo(): Observable<AllZonesResponse> {
+    return this.http.get<AllZonesResponse>(`${this.url}/get_all_zones_info`);
   }
 
   delete(
     zoneName: string,
     deletePools: boolean,
     pools: Set<string>,
-    zonegroupName: string
+    zonegroupName: string,
+    realmName: string
   ): Observable<any> {
     let params = new HttpParams();
     params = params.appendAll({
       zone_name: zoneName,
       delete_pools: deletePools,
       pools: Array.from(pools.values()),
-      zonegroup_name: zonegroupName
+      zonegroup_name: zonegroupName,
+      realm_name: realmName
     });
     return this.http.delete(`${this.url}/${zoneName}`, { params: params });
   }
@@ -73,7 +87,8 @@ export class RgwZoneService {
     dataExtraPool?: string,
     storageClass?: string,
     dataPoolClass?: string,
-    compression?: string
+    compression?: string,
+    realmName?: string
   ) {
     let requestBody = {
       zone_name: zone.name,
@@ -90,7 +105,12 @@ export class RgwZoneService {
       data_extra_pool: dataExtraPool,
       storage_class: storageClass,
       data_pool_class: dataPoolClass,
-      compression: compression
+      compression: compression,
+      tier_type: zone.tier_type,
+      sync_from: zone.sync_from,
+      sync_from_rm: zone.sync_from_rm,
+      sync_from_all: zone.sync_from_all,
+      realm_name: realmName || null
     };
     return this.http.put(`${this.url}/${zone.name}`, requestBody);
   }
@@ -108,8 +128,10 @@ export class RgwZoneService {
     zoneIds.push(zone.id);
     nodes['name'] = zone.name;
     nodes['type'] = 'zone';
-    nodes['name'] = zone.name;
-    nodes['info'] = zone;
+    // Show the zone entry from the parent zonegroup's "zones" field when available;
+    // fall back to the full zone details for standalone zones.
+    const fullZoneDetails = zones?.find((z) => z.id === zone.id || z.name === zone.name);
+    nodes['info'] = zonegroup ? zone : fullZoneDetails || zone;
     nodes['icon'] = Icons.deploy;
     nodes['zone_zonegroup'] = zonegroup;
     nodes['parent'] = zonegroup ? zonegroup.name : '';
@@ -117,6 +139,10 @@ export class RgwZoneService {
     nodes['is_default'] = zone.id === defaultZoneId ? true : false;
     nodes['endpoints'] = zone.endpoints;
     nodes['is_master'] = zonegroup && zonegroup.master_zone === zone.id ? true : false;
+    nodes['tier_type'] = zonegroup?.zones?.find((z) => z.name === zone.name)?.tier_type || '';
+    nodes['sync_from'] = zonegroup?.zones?.find((z) => z.name === zone.name)?.sync_from || [];
+    nodes['sync_from_all'] =
+      zonegroup?.zones?.find((z) => z.name === zone.name)?.sync_from_all ?? true;
     nodes['type'] = 'zone';
     const zoneNames = zones.map((zone: RgwZone) => {
       return zone['name'];
@@ -128,7 +154,7 @@ export class RgwZoneService {
       const secret_key = zoneInfo[0].system_key['secret_key'];
       nodes['access_key'] = access_key ? access_key : '';
       nodes['secret_key'] = secret_key ? secret_key : '';
-      nodes['user'] = access_key && access_key !== '' ? true : false;
+      nodes[USER] = access_key && access_key !== '' ? true : false;
     }
     if (nodes['access_key'] === '' || nodes['access_key'] === 'null') {
       nodes['show_warning'] = true;

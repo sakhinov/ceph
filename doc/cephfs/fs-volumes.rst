@@ -1,9 +1,9 @@
 .. _fs-volumes-and-subvolumes:
 
-FS volumes and subvolumes
+FS Volumes and Subvolumes
 =========================
 
-The volumes module of the :term:`Ceph Manager` daemon (ceph-mgr) provides a
+The ``volumes`` module of the :term:`Ceph Manager` daemon (ceph-mgr) provides a
 single source of truth for CephFS exports. The OpenStack shared file system
 service (manila_) and the Ceph Container Storage Interface (CSI_) storage
 administrators use the common CLI provided by the ceph-mgr ``volumes`` module
@@ -14,11 +14,11 @@ abstractions:
 
 * FS volumes, an abstraction for CephFS file systems
 
-* FS subvolumes, an abstraction for independent CephFS directory trees
-
 * FS subvolume groups, an abstraction for a directory level higher than FS
   subvolumes. Used to effect policies (e.g., :doc:`/cephfs/file-layouts`)
   across a set of subvolumes
+
+* FS subvolumes, an abstraction for independent CephFS directory trees
 
 Possible use-cases for the export abstractions:
 
@@ -31,7 +31,7 @@ Requirements
 
 * Nautilus (14.2.x) or later Ceph release
 
-* Cephx client user (see :doc:`/rados/operations/user-management`) with
+* CephX client user (see :doc:`/rados/operations/user-management`) with
   at least the following capabilities::
 
     mon 'allow r'
@@ -40,25 +40,75 @@ Requirements
 FS Volumes
 ----------
 
-Create a volume by running the following command:
+Create a volume by running a command of the following form:
 
 .. prompt:: bash #
 
-   ceph fs volume create <vol_name> [placement]
+   ceph fs volume create <vol_name>
 
-This creates a CephFS file system and its data and metadata pools. This command
-can also deploy MDS daemons for the filesystem using a Ceph Manager orchestrator
-module (for example Rook). See :doc:`/mgr/orchestrator`.
+This creates a CephFS file system and its data and metadata pools. Alternately,
+if the data pool and/or metadata pool for the new CephFS volume
+already exist, these pool names can be passed to the ``ceph fs`` command so that the
+volume is created using these existing pools.
 
+MDS services for the new CephFS filesystem (volume) may be deployed using the
+orchestrator. See :doc:`/mgr/orchestrator`.
+
+When using the cephadm orchestrator, an example service spec might look
+like the following, which assumes that the new volume is named ``zac`` and
+the orchestrator label ``zacmds`` has been asigned to at least two appropriate
+cluster nodes:
+
+.. prompt:: bash # auto
+
+   # cat <<EOF >/tmp/mds.zac.spec
+   service_type: mds
+   service_id: zac
+   service_name: mds.zac
+   placement:
+     count: 2
+     label: zacmds
+   EOF
+   # ceph orch apply -i /tmp/mds.zac.spec --dry-run
+   # echo validate the placement then run
+   # ceph orch apply -i /tmp/mds.zac.spec
+
+See also :ref:`orchestrator-cli-cephfs` for more information
+regarding placement.
+
+When the cluster is running Ceph Tentacle (20.2.0) or later, one may condense these
+commands, placing and deploying MDS daemons for the filesystem using a Ceph Manager
+orchestrator module (cephadm or Rook). See :doc:`/mgr/orchestrator`.
 ``<vol_name>`` is the volume name (an arbitrary string). ``[placement]`` is an
 optional string that specifies the :ref:`orchestrator-cli-placement-spec` for
-the MDS. See also :ref:`orchestrator-cli-cephfs` for more examples on
+the MDS. See also :ref:`orchestrator-cli-cephfs` for more examples of
 placement.
+
+.. prompt:: bash #
+
+   ceph fs volume create <vol_name> [placement] [--data-pool <data-pool-name>] [--meta-pool <metadata-pool-name>]
+
+With either command form, the metadata pool must currently be replicated,
+and we recommend placing it, via an appropriate CRUSH rule, on SSD OSDs.
+The metadata pool may easily share SSD OSDs with other pools, as it
+stores relatively little data. That said, for this purpose, more but smaller
+OSDs are better than fewer but larger. Say you have four 7.6 TiB NVMe SSDs total: you
+will gain performance by splitting each into 3 or 4 OSDs.
+
+The first data pool may be erasure-coded, but we also recommend that it be
+replicated and placed on SSDs, which will often be the same OSDs as above. Then
+one or more additional data pools may be attached and client data directed
+to them via :doc:`/cephfs/file-layouts`.  The advantage of this strategy is
+that backtrace information is always stored in the first data pool, and
+provisioning that on faster media will greatly speed repair and other operations.
+As with the metadata pool, this will not consume much capacity and does not
+require dedicated OSDs. These additional data pools often are deployed with erasure
+coding and/or on cost-effective media such as HDDs or coarse-IU QLC SSDs.
 
 .. note:: Specifying placement via a YAML file is not supported through the
           volume interface.
 
-To remove a volume, run the following command:
+Remove a volume by running a command of the following form:
 
 .. prompt:: bash #
 
@@ -69,8 +119,17 @@ tries to remove MDS daemons using the enabled Ceph Manager orchestrator module.
 
 .. note:: After volume deletion, we recommend restarting `ceph-mgr` if a new
    file system is created on the same cluster and the subvolume interface is
-   being used. See https://tracker.ceph.com/issues/49605#note-5 for more
-   details.
+   being used. The restart clears state that Manager modules may still hold
+   for the deleted volume, which can otherwise interfere with subvolume
+   operations on the new file system.
+
+.. note:: If the snap-schedule Ceph Manager module is being used for a volume
+   and the volume is deleted, then the snap-schedule Ceph Manager module will
+   continue to hold references to the old pools. This will lead to the
+   snap-schedule Ceph Manager module faulting and logging errors. To remedy
+   this scenario, we recommend that the snap-schedule Ceph Manager module
+   be restarted after volume deletion. If the faults still persist, then we
+   recommend restarting `ceph-mgr`.
 
 List volumes by running the following command:
 
@@ -78,7 +137,13 @@ List volumes by running the following command:
 
    ceph fs volume ls
 
-Rename a volume by running the following command:
+List volumes using search string filter by running following command:
+
+.. prompt:: bash #
+
+   ceph fs volume ls [--filter <filter_string>]
+
+Rename a volume by running a command of the following form:
 
 .. prompt:: bash #
 
@@ -98,7 +163,7 @@ The CephX IDs that are authorized for ``<vol_name>`` must be reauthorized for
 ``<new_vol_name>``. Any ongoing operations of the clients that are using these
 IDs may be disrupted. Ensure that mirroring is disabled on the volume.
 
-To fetch the information of a CephFS volume, run the following command:
+To fetch the information of a CephFS volume, run a command of the following form:
 
 .. prompt:: bash #
 
@@ -110,10 +175,12 @@ KB/MB/GB.
 The output format is JSON and contains fields as follows:
 
 * ``pools``: Attributes of data and metadata pools
+
         * ``avail``: The amount of free space available in bytes
         * ``used``: The amount of storage consumed in bytes
         * ``name``: Name of the pool
-* ``mon_addrs``: List of Ceph monitor addresses
+
+* ``mon_addrs``: List of Ceph Monitor addresses
 * ``used_size``: Current used size of the CephFS volume in bytes
 * ``pending_subvolume_deletions``: Number of subvolumes pending deletion
 
@@ -149,23 +216,99 @@ Sample output of the ``volume info`` command:
         "used_size": 0
     }
 
-FS Subvolume groups
+FS Subvolume Groups
 -------------------
 
-Create a subvolume group by running the following command:
+Create a subvolume group by running a command of the following form:
 
 .. prompt:: bash #
 
-   ceph fs subvolumegroup create <vol_name> <group_name> [--size <size_in_bytes>] [--pool_layout <data_pool_name>] [--uid <uid>] [--gid <gid>] [--mode <octal_mode>]
+   ceph fs subvolumegroup create <vol_name> <group_name> [--size <size_in_bytes>] [--pool_layout <data_pool_name>] [--uid <uid>] [--gid <gid>] [--mode <octal_mode>] [--normalization <form>] [--casesensitive <bool>] [--namespace-isolated] [--pool-namespace <namespace>]
 
 The command succeeds even if the subvolume group already exists.
 
 When you create a subvolume group, you can specify its data pool layout (see
-:doc:`/cephfs/file-layouts`), uid, gid, file mode in octal numerals, and
+:doc:`/cephfs/file-layouts`), UID, GID, file mode in octal numerals, and
 size in bytes. The size of the subvolume group is specified by setting
 a quota on it (see :doc:`/cephfs/quota`). By default, the subvolume group
-is created with octal file mode ``755``, uid ``0``, gid ``0`` and the data pool
+is created with octal file mode ``755``, UID ``0``, GID ``0`` and the data pool
 layout of its parent directory.
+
+You can also specify a Unicode normalization form using the ``--normalization``
+option. This will be used to internally mangle file names so that Unicode
+characters that can be represented by different Unicode code point sequences
+are all mapped to the same representation, which means that they will all
+access the same file. However, users will continue to see the same name that
+they used when the file was created.
+
+The valid values for the Unicode normalization form are:
+
+    - nfd: canonical decomposition (default)
+    - nfc: canonical decomposition, followed by canonical composition
+    - nfkd: compatibility decomposition
+    - nfkc: compatibility decomposition, followed by canonical composition
+
+To learn more about Unicode normalization forms see https://unicode.org/reports/tr15
+
+It's also possible to configure a subvolume group for case-insensitive access
+when the ``--casesensitive=0`` option is used. When this option is added, file
+names that only differ in the case of its characters will be mapped to the same
+file. The case of the file name used when the file was created is preserved.
+
+.. note:: Setting ``--casesensitive=0`` option implicitly enables
+   Unicode normalization on the subvolume group.
+
+A subvolume group can be created in a separate RADOS namespace by specifying
+the ``--namespace-isolated`` option. When a subvolume group has namespace
+isolation enabled, the group directory is placed in its own RADOS namespace
+(``fsvolumens__<group>``), and any subvolume subsequently created within that
+group automatically inherits namespace isolation. Each subvolume gets its
+own unique RADOS namespace (``fsvolumens__<group>_<subvolume>``) without
+needing the ``--namespace-isolated`` flag on the ``fs subvolume create``
+command. This provides security isolation at the RADOS level for all
+subvolumes belonging to the group.
+
+An explicit RADOS namespace can be specified via the ``--pool-namespace``
+option (e.g. ``--pool-namespace my-custom-ns``), which overrides the
+auto-generated namespace. This is useful when a RADOS namespace has been
+pre-created by an administrator and needs to be associated with a specific
+subvolume group.
+
+To check if a subvolume group has namespace isolation enabled, use the
+``fs subvolumegroup info`` command and look for the ``pool_namespace``
+field in the output.
+
+Namespace isolation is opt-in, so upgrading a cluster does not change any
+existing subvolume group, subvolume, or the data in it. Nothing is migrated
+automatically.
+
+Because ``fs subvolumegroup create`` is idempotent, an existing subvolume
+group can be given namespace isolation by re-running the command with the
+``--namespace-isolated`` option:
+
+.. prompt:: bash #
+
+   ceph fs subvolumegroup create <vol_name> <group_name> --namespace-isolated [--pool-namespace <namespace>] [--uid <uid>] [--gid <gid>] [--mode <octal_mode>]
+
+Note the following restrictions when an existing subvolume group is
+converted this way:
+
+* The idempotent create re-applies the UID, GID and file mode of the group.
+  Any of the three that is not passed on the command line is reset to its
+  default (``0``, ``0`` and ``755``, respectively), so pass the values that
+  the group is already using. The size (quota), data pool layout,
+  normalization form and case sensitivity of the group are left unchanged.
+* Only the subvolumes that are created in the group *after* it has been
+  converted inherit namespace isolation. Subvolumes that already exist are
+  not moved, and their data remains in the RADOS namespace that it was
+  written to. Isolating such a subvolume requires creating a new subvolume
+  in the group and copying the data into it.
+* Namespace isolation cannot be removed from a subvolume group after it has
+  been set, but its RADOS namespace can be changed by re-running the create
+  command with ``--namespace-isolated --pool-namespace <namespace>``. With
+  ``--namespace-isolated`` alone, the namespace is reset to the
+  auto-generated ``fsvolumens__<group>``. Existing files and subvolumes keep
+  their RADOS namespace.
 
 Remove a subvolume group by running a command of the following form:
 
@@ -190,8 +333,14 @@ List subvolume groups by running a command of the following form:
 
    ceph fs subvolumegroup ls <vol_name>
 
+List subvolume groups using search string filter by running a command of the following form:
+
+.. prompt:: bash #
+
+   ceph fs subvolumegroup ls <vol_name> [--filter <filter_string>]
+
 .. note:: Subvolume group snapshot feature is no longer supported in mainline CephFS (existing group
-          snapshots can still be listed and deleted)
+          snapshots can still be listed and deleted).
 
 Fetch the metadata of a subvolume group by running a command of the following
 form:
@@ -209,15 +358,17 @@ The output format is JSON and contains fields as follows:
   ``YYYY-MM-DD HH:MM:SS``
 * ``ctime``: time of the most recent change of the subvolume group path in the
   format ``YYYY-MM-DD HH:MM:SS``
-* ``uid``: uid of the subvolume group path
-* ``gid``: gid of the subvolume group path
+* ``uid``: UID of the subvolume group path
+* ``gid``: GID of the subvolume group path
 * ``mode``: mode of the subvolume group path
-* ``mon_addrs``: list of monitor addresses
+* ``mon_addrs``: list of Monitor addresses
 * ``bytes_pcent``: quota used in percentage if quota is set, else displays "undefined"
 * ``bytes_quota``: quota size in bytes if quota is set, else displays "infinite"
 * ``bytes_used``: current used size of the subvolume group in bytes
 * ``created_at``: creation time of the subvolume group in the format "YYYY-MM-DD HH:MM:SS"
 * ``data_pool``: data pool to which the subvolume group belongs
+* ``pool_namespace``: RADOS namespace of the subvolume group if namespace isolation is
+  enabled, otherwise empty string
 
 Check for the presence of a given subvolume group by running a command of the
 following form:
@@ -228,8 +379,8 @@ following form:
 
 The ``exist`` command outputs:
 
-* "subvolumegroup exists": if any subvolumegroup is present
-* "no subvolumegroup exists": if no subvolumegroup is present
+* ``subvolumegroup exists``: if any subvolumegroup is present
+* ``no subvolumegroup exists``: if no subvolumegroup is present
 
 .. note:: This command checks for the presence of custom groups and not
    presence of the default one. A subvolumegroup-existence check alone is not
@@ -265,6 +416,12 @@ List snapshots of a subvolume group by running a command of the following form:
 
    ceph fs subvolumegroup snapshot ls <vol_name> <group_name>
 
+List snapshots of a subvolume group with search string filter by running a command of the following form:
+
+.. prompt:: bash #
+
+   ceph fs subvolumegroup snapshot ls <vol_name> <group_name> [--filter <filter_string>]
+
 
 FS Subvolumes
 -------------
@@ -276,21 +433,93 @@ Use a command of the following form to create a subvolume:
 
 .. prompt:: bash #
 
-   ceph fs subvolume create <vol_name> <subvol_name> [--size <size_in_bytes>] [--group_name <subvol_group_name>] [--pool_layout <data_pool_name>] [--uid <uid>] [--gid <gid>] [--mode <octal_mode>] [--namespace-isolated]
+   ceph fs subvolume create <vol_name> <subvol_name> [--size <size_in_bytes>] [--group_name <subvol_group_name>] [--pool_layout <data_pool_name>] [--uid <uid>] [--gid <gid>] [--mode <octal_mode>] [--namespace-isolated] [--earmark <earmark>] [--normalization <form>] [--casesensitive <bool>] [--enctag <enctag>] [--protocols {default|smb}]
 
 
 The command succeeds even if the subvolume already exists.
 
 When creating a subvolume, you can specify its subvolume group, data pool
-layout, uid, gid, file mode in octal numerals, and size in bytes. The size of
+layout, UID, GID, file mode in octal numerals, and size in bytes. The size of
 the subvolume is specified by setting a quota on it (see :doc:`/cephfs/quota`).
 The subvolume can be created in a separate RADOS namespace by specifying the
 ``--namespace-isolated`` option. By default, a subvolume is created within the
-default subvolume group with an octal file mode of ``755``, a uid of its
-subvolume group, a gid of its subvolume group, a data pool layout of its parent
+default subvolume group with an octal file mode of ``755``, a UID of its
+subvolume group, a GID of its subvolume group, a data pool layout of its parent
 directory, and no size limit.
+You can also assign an earmark to a subvolume using the ``--earmark`` option.
+The earmark is a unique identifier that tags the subvolume for specific purposes,
+such as NFS or SMB services. By default, no earmark is set, allowing for flexible
+assignment based on administrative needs. An empty string ("") can be used to remove
+any existing earmark from a subvolume.
 
-Removing a subvolume
+The earmarking mechanism ensures that subvolumes are correctly tagged and managed,
+helping to avoid conflicts and ensuring that each subvolume is associated
+with the intended service or use case.
+
+Valid Earmarks
+~~~~~~~~~~~~~~
+
+- **For NFS:**
+
+   - The valid earmark format is the top-level scope: ``'nfs'``.
+
+- **For SMB:**
+
+   - The valid earmark formats are:
+
+      - The top-level scope: ``'smb'``.
+      - The top-level scope with an intra-module level scope: ``'smb.cluster.{cluster_id}'``, where ``cluster_id`` is a short string uniquely identifying the cluster.
+      - Example without intra-module scope: ``smb``
+      - Example with intra-module scope: ``smb.cluster.cluster_1``
+
+.. note:: If you are changing an earmark from one scope to another (e.g., from nfs to smb or vice versa),
+   be aware that user permissions and ACLs associated with the previous scope might still apply. Ensure that
+   any necessary permissions are updated as needed to maintain proper access control.
+
+When creating a subvolume you can also specify a Unicode normalization form by
+using the ``--normalization`` option. This will be used to internally mangle
+file names so that Unicode characters that can be represented by different
+Unicode code point sequences are all mapped to the representation, which means
+that they will all access the same file. However, users will continue to see
+the same name that they used when the file was created.
+
+The valid values for the Unicode normalization form are:
+
+    - nfd: canonical decomposition (default)
+    - nfc: canonical decomposition, followed by canonical composition
+    - nfkd: compatibility decomposition
+    - nfkc: compatibility decomposition, followed by canonical composition
+
+To learn more about Unicode normalization forms see https://unicode.org/reports/tr15
+
+It's also possible to configure a subvolume for case-insensitive access when
+the ``--casesensitive=0`` option is used. When this option is added, file
+names that only differ in the case of its characters will be mapped to the same
+file. The case of the file name used when the file was created is preserved.
+
+.. note:: Setting ``--casesensitive=0`` option implicitly enables
+   Unicode normalization on the subvolume.
+
+A separate encryption tag is available for use with encryption. This is to be used
+tagging the subvolume with an identifier that is useful for system administrators
+or other services. By default, the tag is empty and optional.
+
+The encryption tag can be used to identify a subvolume to its associated encryption
+master key and policy. One can map the value of enctag with a corresponding master
+key. This can then be used to unlock the subvolume. This master key may be stored
+in a secure location such as a key management server.
+
+For convenience, a ``--protocols`` option exists to select defaults that are
+optimized for a particular file-sharing protocol. Pass ``--protocols=smb`` to
+automatically opt in to settings tuned for use with SMB shares. Currently, this
+sets the mode to 0777, sets case insensitivity, and sets the smb earmark. You
+may also pass ``--protocols=default`` to explicitly choose the normal defaults.
+The ``--protocols`` option may be combined with the options it sets to
+customize a particular value while taking the other preferred defaults. For
+example, ``--protocols=smb --casesensitive=1`` takes the preferred smb defaults
+for mode and earmark but forces the subvolume to be case sensitive.
+
+Removing a Subvolume
 ~~~~~~~~~~~~~~~~~~~~
 
 Use a command of the following form to remove a subvolume:
@@ -317,7 +546,43 @@ involve the retained snapshots.
 .. note:: Retained snapshots can be used as clone sources for recreating the
    subvolume or for cloning to a newer subvolume.
 
-Resizing a subvolume
+Pinning the Trash Folder
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+The trash folder is ``/volumes/_deleting``. When a subvolume is removed and no
+snapshots are retained, the whole subvolume is moved into this folder, and the
+``volumes`` Manager module deletes its files and directories from there.
+Removing a large subvolume therefore sends many unlink requests to the MDS rank
+that holds ``/volumes/_deleting``, which is the rank that holds ``/volumes``,
+usually rank 0. If the file system has more than one active MDS, you can pin
+the trash folder to another rank to keep this load off rank 0. To do so, mount
+the file system and run a command of the following form (see
+:ref:`cephfs-pinning`):
+
+.. prompt:: bash #
+
+   setfattr -n ceph.dir.pin -v <rank> <mount_point>/volumes/_deleting
+
+This pin does not move every purge to that rank:
+
+* A subvolume that has its own pin, set with ``ceph fs subvolume pin``, keeps
+  that pin in the trash folder. Its contents are deleted by the rank it is
+  pinned to.
+* A subvolume's data directory is never moved into ``/volumes/_deleting`` on
+  its own. The subvolume's directory is marked with the ``ceph.dir.subvolume``
+  attribute, and the MDS does not allow renames across subvolume boundaries.
+  When the data directory is removed but the subvolume remains, for example
+  when its snapshots are retained with ``--retain-snapshots``, the data
+  directory is moved to a trash folder inside the subvolume, and
+  ``/volumes/_deleting`` gets only a symbolic link to it. The purge follows
+  the link, so the data is deleted by the rank that holds the subvolume.
+
+The MDS migrates a pinned directory to its rank only when the directory is not
+empty. If ``/volumes/_deleting`` is empty when you set the pin, it moves to
+the pinned rank when the next subvolume is moved into it, and it stays there
+after it is empty again.
+
+Resizing a Subvolume
 ~~~~~~~~~~~~~~~~~~~~
 
 Use a command of the following form to resize a subvolume:
@@ -330,10 +595,19 @@ This command resizes the subvolume quota, using the size specified by
 ``new_size``.  The ``--no_shrink`` flag prevents the subvolume from shrinking
 below the current "used size" of the subvolume.
 
+Resizing can also be done using human-friendly units::
+
+  ceph fs subvolume resize foo subvol1 100KiB
+  ceph fs subvolume resize foo subvol1 200.45KiB
+  ceph fs subvolume resize foo subvol1 300KB
+
+.. note:: Values will be strictly cast to IEC units even when SI units
+   are input, i.e. 1{K|KB|Ki|KiB} all translate to 1024 bytes.
+
 The subvolume can be resized to an unlimited (but sparse) logical size by
 passing ``inf`` or ``infinite`` as ``<new_size>``.
 
-Authorizing CephX auth IDs
+Authorizing CephX Auth IDs
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Use a command of the following form to authorize CephX auth IDs. This provides
@@ -345,7 +619,7 @@ the read/read-write access to file system subvolumes:
 
 The ``<access_level>`` option takes either ``r`` or ``rw`` as a value.
 
-De-authorizing CephX auth IDs
+De-authorizing CephX Auth IDs
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Use a command of the following form to deauthorize CephX auth IDs. This removes
@@ -355,7 +629,7 @@ the read/read-write access to file system subvolumes:
 
    ceph fs subvolume deauthorize <vol_name> <sub_name> <auth_id> [--group_name=<group_name>]
 
-Listing CephX auth IDs
+Listing CephX Auth IDs
 ~~~~~~~~~~~~~~~~~~~~~~
 
 Use a command of the following form to list CephX auth IDs authorized to access
@@ -401,10 +675,10 @@ The output format is JSON and contains the following fields.
   HH:MM:SS``
 * ``ctime``: change time of the subvolume path in the format ``YYYY-MM-DD
   HH:MM:SS``
-* ``uid``: uid of the subvolume path
-* ``gid``: gid of the subvolume path
+* ``uid``: UID of the subvolume path
+* ``gid``: GID of the subvolume path
 * ``mode``: mode of the subvolume path
-* ``mon_addrs``: list of monitor addresses
+* ``mon_addrs``: list of Monitor addresses
 * ``bytes_pcent``: quota used in percentage if quota is set; else displays
   ``undefined``
 * ``bytes_quota``: quota size in bytes if quota is set; else displays
@@ -418,6 +692,12 @@ The output format is JSON and contains the following fields.
 * ``pool_namespace``: RADOS namespace of the subvolume
 * ``features``: features supported by the subvolume
 * ``state``: current state of the subvolume
+* ``earmark``: earmark of the subvolume
+* ``source``: exists only if subvolume is a clone. It contains name of the
+  source snapshot and names of the volume, subvolume group and subvolume in
+  which the source snapshot is located. If the clone was created with Tentacle
+  or earlier release, value of this field is 'N/A'.
+* ``enctag``: Encryption tag of the subvolume
 
 If a subvolume has been removed but its snapshots have been retained, the
 output contains only the following fields.
@@ -432,7 +712,7 @@ and are a subset of the following:
 * ``snapshot-clone``: supports cloning using a subvolume's snapshot as the
   source
 * ``snapshot-autoprotect``: supports automatically protecting snapshots from
-  deletion if they are active clone sources 
+  deletion if they are active clone sources
 * ``snapshot-retention``: supports removing subvolume contents, retaining any
   existing snapshots
 
@@ -450,6 +730,12 @@ Use a command of the following form to list subvolumes:
 .. prompt:: bash #
 
    ceph fs subvolume ls <vol_name> [--group_name <subvol_group_name>]
+
+Use a command of the following form to list subvolumes with search string filter:
+
+.. prompt:: bash #
+
+   ceph fs subvolume ls <vol_name> [--group_name <subvol_group_name>] [--filter <filter_string>]
 
 .. note:: Subvolumes that have been removed but have snapshots retained, are
    also listed.
@@ -469,7 +755,7 @@ These are the possible results of the ``exist`` command:
 * ``subvolume exists``: if any subvolume of given ``group_name`` is present
 * ``no subvolume exists``: if no subvolume of given ``group_name`` is present
 
-Setting Custom Metadata On a Subvolume
+Setting Custom Metadata on a Subvolume
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Use a command of the following form to set custom metadata on the subvolume as
@@ -479,7 +765,7 @@ a key-value pair:
 
    ceph fs subvolume metadata set <vol_name> <subvol_name> <key_name> <value> [--group_name <subvol_group_name>]
 
-.. note:: If the key_name already exists then the old value will get replaced by the new value.
+.. note:: If the ``key_name`` already exists then the old value will get replaced by the new value.
 
 .. note:: ``key_name`` and ``value`` should be a string of ASCII characters (as
    specified in Python's ``string.printable``). ``key_name`` is
@@ -489,7 +775,7 @@ a key-value pair:
    subvolume, and is therefore also not preserved when cloning the subvolume
    snapshot.
 
-Getting The Custom Metadata Set of a Subvolume
+Getting the Custom Metadata Set of a Subvolume
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Use a command of the following form to get the custom metadata set on the
@@ -499,7 +785,7 @@ subvolume using the metadata key:
 
    ceph fs subvolume metadata get <vol_name> <subvol_name> <key_name> [--group_name <subvol_group_name>]
 
-Listing The Custom Metadata Set of a Subvolume
+Listing the Custom Metadata Set of a Subvolume
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Use a command of the following form to list custom metadata (key-value pairs)
@@ -521,6 +807,60 @@ subvolume using the metadata key:
 
 Using the ``--force`` flag allows the command to succeed when it would
 otherwise fail (if the metadata key did not exist).
+
+Getting Earmark of a Subvolume
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use a command of the following form to get the earmark of a subvolume:
+
+.. prompt:: bash #
+
+   ceph fs subvolume earmark get <vol_name> <subvol_name> [--group_name <subvol_group_name>]
+
+Setting Earmark of a Subvolume
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use a command of the following form to set the earmark of a subvolume:
+
+.. prompt:: bash #
+
+   ceph fs subvolume earmark set <vol_name> <subvol_name> <earmark> [--group_name <subvol_group_name>]
+
+Removing Earmark of a Subvolume
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use a command of the following form to remove the earmark of a subvolume:
+
+.. prompt:: bash #
+
+   ceph fs subvolume earmark rm <vol_name> <subvol_name> [--group_name <subvol_group_name>]
+
+Getting enctag of a subvolume
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use a command of the following form to get the enctag on a subvolume:
+
+.. prompt:: bash #
+
+   ceph fs subvolume enctag get <vol_name> <subvol_name> [--group_name <subvol_group_name>]
+
+Setting enctag of a subvolume
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use a command of the following form to set the enctag on a subvolume:
+
+.. prompt:: bash #
+
+   ceph fs subvolume enctag set <vol_name> <subvol_name> <enctag> [--group_name <subvol_group_name>]
+
+Removing enctag of a subvolume
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use a command of the following form to remove the enctag on a subvolume:
+
+.. prompt:: bash #
+
+   ceph fs subvolume enctag rm <vol_name> <subvol_name> [--group_name <subvol_group_name>]
 
 Creating a Snapshot of a Subvolume
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -544,16 +884,32 @@ Use a command of the following form to remove a snapshot of a subvolume:
 Using the ``--force`` flag allows the command to succeed when it would
 otherwise fail (if the snapshot did not exist).
 
-.. note:: if the last snapshot within a snapshot retained subvolume is removed, the subvolume is also removed
+.. note:: If the last snapshot within a snapshot retained subvolume is removed, the subvolume is also removed.
+
+Fetching Path of a Snapshot of a Subvolume
+------------------------------------------
+
+Use a command of the following form to fetch the absolute path of a snapshot of
+a subvolume:
+
+.. prompt:: base #
+
+    ceph fs subvolume snapshot getpath <volname> <subvol_name> <snap_name> [<group_name>]
 
 Listing the Snapshots of a Subvolume
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Use a command of the following from to list the snapshots of a subvolume:
+Use a command of the following form to list the snapshots of a subvolume:
 
 .. prompt:: bash #
 
    ceph fs subvolume snapshot ls <vol_name> <subvol_name> [--group_name <subvol_group_name>]
+
+Use a command of the following form to list the snapshots of a subvolume with search string filter:
+
+.. prompt:: bash #
+
+   ceph fs subvolume snapshot ls <vol_name> <subvol_name> [--group_name <subvol_group_name>] [--filter <filter_string>]
 
 Fetching a Snapshot's Information
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -566,6 +922,7 @@ Use a command of the following form to fetch a snapshot's information:
 
 The output format is JSON and contains the following fields.
 
+* ``bytes_quota``: quota size in bytes if quota is set; else ``infinite``
 * ``created_at``: creation time of the snapshot in the format ``YYYY-MM-DD
   HH:MM:SS:ffffff``
 * ``data_pool``: data pool to which the snapshot belongs
@@ -585,7 +942,8 @@ Sample output when snapshot clones are in progress or pending:
 ::
 
     {
-        "created_at": "2022-06-14 13:54:58.618769",
+        "bytes_quota": 3072,
+        "created_at": "2025-01-21 10:54:45.687621",
         "data_pool": "cephfs.cephfs.data",
         "has_pending_clones": "yes",
         "pending_clones": [
@@ -612,7 +970,8 @@ Sample output when no snapshot clone is in progress or pending:
 ::
 
     {
-        "created_at": "2022-06-14 13:54:58.618769",
+        "bytes_quota": 3072,
+        "created_at": "2025-01-21 10:54:45.687621",
         "data_pool": "cephfs.cephfs.data",
         "has_pending_clones": "no"
     }
@@ -648,10 +1007,10 @@ the snapshot using the metadata key:
 
    ceph fs subvolume snapshot metadata get <vol_name> <subvol_name> <snap_name> <key_name> [--group_name <subvol_group_name>]
 
-Listing Custom Metadata that has been Set on a Snapshot
+Listing Custom Metadata That Has Been Set on a Snapshot
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Use a command of the following from to list custom metadata (key-value pairs)
+Use a command of the following form to list custom metadata (key-value pairs)
 set on the snapshot:
 
 .. prompt:: bash #
@@ -676,7 +1035,7 @@ Cloning Snapshots
 
 Subvolumes can be created by cloning subvolume snapshots. Cloning is an
 asynchronous operation that copies data from a snapshot to a subvolume. Because
-cloning is an operation that involves bulk copying, it is inefficient for
+cloning is an operation that involves bulk copying, it is slow for
 very large data sets.
 
 .. note:: Removing a snapshot (source subvolume) fails when there are
@@ -704,7 +1063,7 @@ Run a command of the following form to initiate a clone operation:
 
    ceph fs subvolume snapshot clone <vol_name> <subvol_name> <snap_name> <target_subvol_name>
 
-.. note:: ``subvolume snapshot clone`` command depends upon the above mentioned config option ``snapshot_clone_no_wait``
+.. note:: ``subvolume snapshot clone`` command depends upon the above mentioned config option ``snapshot_clone_no_wait``.
 
 Run a command of the following form when a snapshot (source subvolume) is a
 part of non-default group. Note that the group name needs to be specified:
@@ -758,17 +1117,41 @@ Here is an example of an ``in-progress`` clone:
 ::
 
     {
-        "status": {
-            "state": "in-progress",
-            "source": {
-                "volume": "cephfs",
-                "subvolume": "subvol1",
-                "snapshot": "snap1"
-            }
+      "status": {
+        "state": "in-progress",
+        "source": {
+          "volume": "cephfs",
+          "subvolume": "subvol1",
+          "snapshot": "snap1"
+        },
+        "progress_report": {
+          "percentage cloned": "12.24%",
+          "amount cloned": "376M/3.0G",
+          "files cloned": "4/6"
         }
+      }
     }
 
-.. note:: The ``failure`` section will be shown only if the clone's state is ``failed`` or ``cancelled``
+A progress report is also printed in the output when clone is ``in-progress``.
+Here the progress is reported only for the specific clone. For collective
+progress made by all ongoing clones, a progress bar is printed at the bottom
+in output of ``ceph status`` command::
+
+  progress:
+    3 ongoing clones - average progress is 47.569% (10s)
+      [=============...............] (remaining: 11s)
+
+If the number of clone jobs are more than cloner threads, two progress bars
+are printed, one for ongoing clones (same as above) and other for all
+(ongoing+pending) clones::
+
+  progress:
+    4 ongoing clones - average progress is 27.669% (15s)
+      [=======.....................] (remaining: 41s)
+    Total 5 clones - average progress is 41.667% (3s)
+      [===========.................] (remaining: 4s)
+
+.. note:: The ``failure`` section will be shown only if the clone's state is ``failed`` or ``cancelled``.
 
 Here is an example of a ``failed`` clone:
 
@@ -795,8 +1178,8 @@ Here is an example of a ``failed`` clone:
         }
     }
 
-.. note::  Because ``subvol1`` is in the default group, the ``source`` object's
-   ``clone status`` does not include the group name)
+.. note:: Because ``subvol1`` is in the default group, the ``source`` object's
+   ``clone status`` does not include the group name).
 
 .. note:: Cloned subvolumes are accessible only after the clone operation has
    successfully completed.
@@ -860,24 +1243,50 @@ state:
         }
     }
 
-.. note:: Delete the canceled cloned by supplying the ``--force`` option to the
+.. note:: Delete the canceled clone by supplying the ``--force`` option to the
    ``fs subvolume rm`` command.
 
 Configurables
 ~~~~~~~~~~~~~
 
-Configure the maximum number of concurrent clone operations. The default is 4:
+Configure the maximum number of concurrent clone operations. The default is ``4``:
 
 .. prompt:: bash #
 
    ceph config set mgr mgr/volumes/max_concurrent_clones <value>
+
+Pause the threads that asynchronously purge trashed subvolumes. This option is
+useful during cluster recovery scenarios:
+
+.. prompt:: bash #
+
+    ceph config set mgr mgr/volumes/pause_purging true
+
+To resume purging threads:
+
+.. prompt:: bash #
+
+    ceph config set mgr mgr/volumes/pause_purging false
+
+Pause the threads that asynchronously clone subvolume snapshots. This option is
+useful during cluster recovery scenarios:
+
+.. prompt:: bash #
+
+    ceph config set mgr mgr/volumes/pause_cloning true
+
+To resume cloning threads:
+
+.. prompt:: bash #
+
+    ceph config set mgr mgr/volumes/pause_cloning false
 
 Configure the ``snapshot_clone_no_wait`` option:
 
 The ``snapshot_clone_no_wait`` config option is used to reject clone-creation
 requests when cloner threads (which can be configured using the above options,
 for example, ``max_concurrent_clones``) are not available. It is enabled by
-default. This means that the value is set to ``True``, but it can be configured
+default. This means that the value is set to ``true``, but it can be configured
 by using the following command:
 
 .. prompt:: bash #
@@ -888,11 +1297,102 @@ The current value of ``snapshot_clone_no_wait`` can be fetched by running the
 following command.
 
 .. prompt:: bash #
-    
+
    ceph config get mgr mgr/volumes/snapshot_clone_no_wait
 
 
 .. _subvol-pinning:
+
+Controlling Subvolume Snapshot Visibility
+-----------------------------------------
+
+.. note:: This functionality is currently supported only for FUSE/libcephfs
+          clients. The kernel client does not yet support it.
+
+Snapshots of a subvolume can be hidden from compatible clients by
+performing two actions:
+
+#. Set the subvolume's ``snapshot_visibility`` flag to ``false`` (default is ``true``).
+#. Set the client-side configuration option ``client_respect_subvolume_snapshot_visibility``
+   to ``true`` for the intended client(s) (default is ``false``).
+
+The CLI command for toggling ``snapshot_visibility`` is as follows:
+
+.. prompt:: bash #
+
+   ceph fs subvolume snapshot_visibility set <vol_name> <sub_volname> [--group-name <subvol_group_name>] <true|false>
+
+This command updates the internal vxattr ``ceph.dir.subvolume.snaps.visible``
+and sets the ``is_snapdir_visible`` flag within the dirinode (i.e. subvolume's)
+SnapRealm.
+
+.. note:: Although direct modification is possible, using the subvolume API is
+          recommended. It is more convenient and avoids potential ``EPERM``
+          (Permission Denied) errors when setting vxattrs, especially if the
+          client lacks the required capabilities. The way to set this vxattr
+          is:
+
+          .. prompt:: bash #
+
+             setfattr -n ceph.dir.subvolume.snaps.visible -v 0|1 <subvolume_path>
+
+The ``client_respect_subvolume_snapshot_visibility`` setting determines whether
+a client honors the subvolume's visibility flag. This can be set per-client
+using:
+
+.. prompt:: bash #
+
+   ceph config set client.<id> client_respect_subvolume_snapshot_visibility <true|false>
+
+.. note:: The ``<id>`` parameter is a CephX user.
+
+To set the ``client_respect_subvolume_snapshot_visibility`` config globally
+across all the clients, issue the command without specifying an ``id``:
+
+.. prompt:: bash #
+
+   ceph config set client client_respect_subvolume_snapshot_visibility <true|false>
+
+.. note:: The Manager daemon operates as a privileged CephFS client and therefore
+          bypasses snapshot visibility restrictions. This behavior is required
+          to ensure the reliable execution of operations such as snap-schedule
+          and snapshot cloning. As a result, modifying the
+          ``client_respect_subvolume_snapshot_visibility`` configuration option
+          has no effect on the CephFS instance running within the Manager daemon.
+
+How to Disable Snapshot Visibility on a Subvolume?
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Say, for instance, to prevent snapshots of subvolume ``sv1`` under a volume
+``vol1`` from being visible to a client authenticated with the CephX user
+``client.user1``, first disable the ``snapshot_visibility`` flag on ``sv1``
+using:
+
+.. prompt:: bash #
+
+   ceph fs subvolume snapshot_visibility set vol1 sv1 false
+
+Then toggle the client config using:
+
+.. prompt:: bash #
+
+   ceph config set client.user1 client_respect_subvolume_snapshot_visibility true
+
+This effectively prevents the client mounted using ``client.user1`` from
+performing a ``lookup()`` call on the ``.snap`` directory of the ``sv1``
+subvolume, thereby hiding its snapshots.
+
+.. note:: When a subvolume's snapshot visibility is disabled, any snapshot
+          operations including snapshot creation, deletion, or renaming are
+          prevented, since they rely on a successful ``.snap`` directory
+          lookup.
+
+.. note:: A subvolume's snapshot visibility is determined entirely by whether
+          the client is configured to respect the subvolume's ``snapshot_visibility``
+          flag. That is, regardless of whether the flag is set to ``true`` or
+          ``false`` on the subvolume, it will be ignored unless the client's
+          ``client_respect_subvolume_snapshot_visibility`` setting is
+          explicitly set to ``true``.
 
 Pinning Subvolumes and Subvolume Groups
 ---------------------------------------
@@ -902,7 +1402,7 @@ to policies. This can distribute load across MDS ranks in predictable and
 stable ways.  Review :ref:`cephfs-pinning` and :ref:`cephfs-ephemeral-pinning`
 for details on how pinning works.
 
-Run a command of the following form to configure pinning for subvolumegroups:
+Run a command of the following form to configure pinning for subvolume groups:
 
 .. prompt:: bash #
 
@@ -930,7 +1430,340 @@ This enables distributed subtree partitioning policy for the "csi" subvolume
 group. This will cause every subvolume within the group to be automatically
 pinned to one of the available ranks on the file system.
 
-Subvolume quiesce
+.. note:: Setting pins on the default group i.e. ``_nogroup`` is allowed.
+
+Here's an example of setting pins on the default group:
+
+.. prompt:: bash #
+
+   ceph fs subvolumegroup pin <vol_name> _nogroup <pin_type> <pin_setting>
+
+Normalization and Case Sensitivity
+----------------------------------
+
+The subvolumegroup and subvolume interfaces have a porcelain layer API to
+manipulate the ``ceph.dir.charmap`` configurations (see also :ref:`charmap`).
+
+
+Configuring the ``charmap``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+To configure the ``charmap``, for a subvolumegroup:
+
+.. prompt:: bash #
+
+    ceph fs subvolumegroup charmap set <vol_name> <group_name> <setting> <value>
+
+Or for a subvolume:
+
+.. prompt:: bash #
+
+    ceph fs subvolume charmap set <vol_name> <subvol> --group_name=<name> <setting> <value>
+
+For example:
+
+.. prompt:: bash #
+
+    ceph fs subvolumegroup charmap set vol csi normalization nfd
+
+outputs:
+
+::
+
+    {"casesensitive":true,"normalization":"nfd","encoding":"utf8"}
+
+
+Reading the ``charmap``
+~~~~~~~~~~~~~~~~~~~~~~~
+
+To read the ``charmap`` configuration, for a subvolumegroup:
+
+.. prompt:: bash #
+
+    ceph fs subvolumegroup charmap get <vol_name> <group_name> <setting>
+
+Or for a subvolume:
+
+.. prompt:: bash #
+
+    ceph fs subvolume charmap get <vol_name> <subvol> --group_name=<name> <setting>
+
+For example:
+
+.. prompt:: bash #
+
+    ceph fs subvolume charmap get vol subvol --group_name=csi casesensitive
+
+::
+
+    0
+
+To read the full ``charmap``, for a subvolumegroup:
+
+.. prompt:: bash #
+
+    ceph fs subvolumegroup charmap get <vol_name> <group_name>
+
+Or for a subvolume:
+
+.. prompt:: bash #
+
+    ceph fs subvolume charmap get <vol_name> <subvol> --group_name=<name>
+
+For example:
+
+.. prompt:: bash #
+
+    ceph fs subvolumegroup charmap get vol csi
+
+outputs:
+
+::
+
+    {"casesensitive":false,"normalization":"nfd","encoding":"utf8"}
+
+
+Removing the ``charmap``
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+To remove the ``charmap`` configuration, for a subvolumegroup:
+
+.. prompt:: bash #
+
+    ceph fs subvolumegroup charmap rm <vol_name> <group_name>
+
+Or for a subvolume:
+
+.. prompt:: bash #
+
+    ceph fs subvolume charmap rm <vol_name> <subvol> --group_name=<name>
+
+For example:
+
+.. prompt:: bash #
+
+    ceph fs subvolumegroup charmap rm vol csi
+
+outputs:
+
+::
+
+    {}
+
+.. note:: A ``charmap`` can only be removed when a subvolumegroup or subvolume is empty.
+
+
+Subvolume Quarantine
+--------------------
+
+Subvolume quarantine allows administrators to block client access to a
+subvolume while still allowing authorized recovery clients to read and write
+data. This is useful during security incidents (for example, ransomware
+attacks) or when a subvolume needs to be isolated for investigation.
+
+When quarantine is enabled on a subvolume:
+
+- Normal clients lose all capabilities except ``PIN``.
+- Recovery clients with special quarantine auth caps (``rwq`` or ``rwQ``) keep
+  full access and can perform data recovery operations.
+- The quarantine state is persistent — it survives MDS restarts.
+- In multi-MDS setups, quarantine is coordinated across all MDS ranks
+  through the standard policylock replication mechanism.
+
+How normal clients react depends on whether they advertise the
+``CEPHFS_FEATURE_QUARANTINE`` session feature (see below).
+
+Client Quarantine Awareness
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+During session setup, each CephFS client advertises a set of feature bits to
+the MDS. Quarantine behavior for normal (non-recovery) clients depends on
+whether the client has ``CEPHFS_FEATURE_QUARANTINE`` (feature bit 24, name
+``quarantine``).
+
+- **Quarantine-aware clients** (``ceph-fuse`` / libcephfs in this release):
+  understand cap revocation with ``-EQUARANTINED`` and return ``-EACCES`` to
+  applications immediately. They also handle ``MQuarantineDisable`` when
+  quarantine is lifted.
+
+- **Quarantine-unaware clients** (old clients that do not support quarantine yet,
+  such as older ``ceph-fuse`` and the kernel client): do not advertise
+  ``CEPHFS_FEATURE_QUARANTINE``. The MDS blocks their metadata requests and
+  revokes caps to ``PIN`` only; applications **hang** until quarantine is
+  disabled rather than receiving an immediate error.
+
+Recovery clients always need both quarantine-aware client software **and**
+``q``/``Q`` MDS auth caps.
+
+Client Behavior Matrix
+~~~~~~~~~~~~~~~~~~~~~~
+
+The table below summarizes behavior for normal (non-recovery) clients while a
+subvolume is quarantined:
+
+.. list-table:: Quarantine client behavior
+   :widths: 30 35 35
+   :header-rows: 1
+
+   * - Operation
+     - Quarantine-aware client (``CEPHFS_FEATURE_QUARANTINE``)
+     - Quarantine-unaware client (no ``quarantine`` feature)
+   * - Read / write data
+     - ``-EACCES`` immediately
+     - Blocks (waits for caps)
+   * - Metadata (``stat``, ``ls``, ``lookup``, etc.)
+     - ``-EACCES`` immediately
+     - Blocks (MDS waits on quarantine lift)
+   * - Create / unlink / rename
+     - ``-EACCES`` immediately
+     - Blocks
+   * - Mount at quarantined subvolume path
+     - Fails with error
+     - Fails (mount does not succeed)
+   * - Mount at filesystem root, access quarantined path
+     - ``-EACCES`` on access
+     - Blocks on access
+   * - After ``quarantine disable``
+     - Access resumes immediately
+     - Blocked operations resume and complete
+   * - Recovery client (``q``/``Q`` caps)
+     - Full access with ``rwq``/``rwQ`` caps
+     - Requires quarantine-aware client + ``rwq``/``rwQ`` caps
+
+.. note::
+
+   Old clients that do not support quarantine yet must not be relied on to fail
+   fast. A blocked ``ls`` or ``stat`` does not return an error code; the
+   process waits until quarantine is disabled. Plan incident-response workflows
+   accordingly.
+
+Enabling Quarantine
+~~~~~~~~~~~~~~~~~~~
+
+To enable quarantine on a subvolume:
+
+.. prompt:: bash #
+
+    ceph fs subvolume quarantine enable <vol_name> <sub_name> [--group_name=<group_name>]
+
+For example:
+
+.. prompt:: bash #
+
+    ceph fs subvolume quarantine enable cephfs mysubvol
+
+After this command completes, normal clients have their caps revoked to
+``PIN`` only. Quarantine-aware clients (``ceph-fuse`` with
+``CEPHFS_FEATURE_QUARANTINE``) return ``-EACCES`` on subsequent access.
+Old clients that do not support quarantine yet (such as the kernel client)
+block until quarantine is disabled. See the client behavior matrix above.
+
+Disabling Quarantine
+~~~~~~~~~~~~~~~~~~~~
+
+To disable quarantine and restore normal access:
+
+.. prompt:: bash #
+
+    ceph fs subvolume quarantine disable <vol_name> <sub_name> [--group_name=<group_name>]
+
+For example:
+
+.. prompt:: bash #
+
+    ceph fs subvolume quarantine disable cephfs mysubvol
+
+After this command completes, normal clients can access files again.
+Quarantine-aware clients receive an ``MQuarantineDisable`` notification.
+Quarantine-unaware clients are unblocked when the MDS re-issues caps and
+retries their pending requests. In both cases, I/O and metadata operations
+resume without requiring a remount.
+
+Recovery Client Access
+~~~~~~~~~~~~~~~~~~~~~~
+
+Recovery clients need special MDS auth caps with the ``q`` or ``Q`` flag to
+access quarantined subvolumes:
+
+- ``q`` flag: allows access to a specific quarantined path.
+- ``Q`` flag: allows access to all quarantined paths (admin/recovery use).
+
+To create a recovery client that can access a specific quarantined subvolume:
+
+.. prompt:: bash #
+
+    ceph auth get-or-create client.recovery \
+        mon 'allow r' \
+        mds 'allow rwq fsname=<vol_name> path=<subvol_root_path>' \
+        osd 'allow rw tag cephfs data=<vol_name>'
+
+For example, to create a recovery client for a subvolume at
+``/volumes/_nogroup/mysubvol``:
+
+.. prompt:: bash #
+
+    ceph auth get-or-create client.recovery \
+        mon 'allow r' \
+        mds 'allow rwq fsname=cephfs path=/volumes/_nogroup/mysubvol' \
+        osd 'allow rw tag cephfs data=cephfs'
+
+To create an admin-level recovery client that can access all quarantined
+subvolumes:
+
+.. prompt:: bash #
+
+    ceph auth get-or-create client.recovery_admin \
+        mon 'allow r' \
+        mds 'allow rwQ fsname=<vol_name>' \
+        osd 'allow rw tag cephfs data=<vol_name>'
+
+The recovery client can then mount the subvolume using ``ceph-fuse`` and
+perform data recovery while normal clients remain blocked/disallowed.
+Recovery access requires a quarantine-aware client; old clients that do not
+support quarantine yet (such as the kernel client) will block rather than
+provide recovery access.
+
+.. note:: In the future, the ``ceph fs subvolume authorize`` command may be
+   enhanced to create client keyrings with quarantine access (``q`` flag)
+   directly.
+
+What Gets Blocked/Disallowed
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For normal (non-recovery) clients, all data and metadata operations inside the
+quarantined subvolume are denied. The denial mechanism depends on client type
+(see the behavior matrix):
+
+- **Quarantine-aware clients:** operations fail immediately with ``-EACCES``.
+- **Old clients that do not support quarantine yet:** operations block; no
+  directory listing or attribute data is returned while blocked.
+
+This applies to all files and directories within the subvolume, including
+snapshot data under ``.snap``. Recovery clients with ``rwq``/``rwQ`` caps are
+exempt.
+
+.. note:: Quarantine operates at the subvolume level. You cannot quarantine
+   individual files or directories within a subvolume. The subvolume must
+   be a proper subvolume root (a snaprealm boundary).
+
+Multi-MDS
+~~~~~~~~~
+
+Quarantine works with multiple active MDS daemons. When quarantine is enabled,
+the MDS that is authoritative for the subvolume root inode journals the state
+change. Other MDS ranks that serve parts of the subvolume learn about the
+quarantine through policylock replication and revoke caps from their clients.
+
+Subtree migration is blocked while a subvolume is under quarantine to prevent
+exported subtrees from moving to a rank that does not yet know the quarantine
+state.
+
+If an MDS rank does not have the subvolume root inode in its cache, it fails
+closed: all capability checks treat the subvolume as quarantined until the
+authoritative state is available.
+
+
+Subvolume Quiesce
 -----------------
 
 .. note:: The information in this section applies only to Squid and later
@@ -943,26 +1776,26 @@ file system flushes to synchronize checkpoints across its distributed components
 no guarantee that all acknowledged writes will be part of a given snapshot.
 
 The subvolume quiesce feature has been developed to provide enterprise-level consistency guarantees
-for multi-client applications that work with one or more subvolumes. The feature makes it possible to pause IO
+for multi-client applications that work with one or more subvolumes. The feature makes it possible to pause I/O
 to a set of subvolumes of a given volume (file system). Enforcing such a pause across all clients makes
 it possible to guarantee that any persistent checkpoints reached by the application before the pause
 will be recoverable from the snapshots made during the pause.
 
-The `volumes` plugin provides a CLI to initiate and await the pause for a set of subvolumes.
+The ``volumes`` Manager plugin provides a CLI to initiate and await the pause for a set of subvolumes.
 This pause is called a `quiesce`, which is also used as the command name:
 
 .. prompt:: bash $ auto
 
   $ ceph fs quiesce <vol_name> --set-id myset1 <[group_name/]sub_name...> --await
-  # perform actions while the IO pause is active, like taking snapshots
+  # perform actions while the I/O pause is active, like taking snapshots
   $ ceph fs quiesce <vol_name> --set-id myset1 --release --await
   # if successful, all members of the set were confirmed as still paused and released
 
 The ``fs quiesce`` functionality is based on a lower level ``quiesce db`` service provided by the MDS
-daemons, which operates at a file system path granularity. 
-The `volumes` plugin merely maps the subvolume names to their corresponding paths on the given file system
+daemons, which operates at a file system path granularity.
+The ``volumes`` plugin merely maps the subvolume names to their corresponding paths on the given file system
 and then issues the corresponding ``quiesce db`` command to the MDS. You can learn more about the low-level service
-in the developer guides.
+in the :ref:`developer guides <dev_mds_internals_quiesce>`.
 
 Operations
 ~~~~~~~~~~
@@ -976,12 +1809,12 @@ A quiesce set can be manipulated in the following ways:
 * **cancel** the set, asynchronously aborting the pause on all its current members
 * **release** the set, requesting the end of the pause from all members and expecting an ack from all clients
 * **query** the current state of a set by id or all active sets or all known sets
-* **cancel all** active sets in case an immediate resume of IO is required.
+* **cancel all** active sets in case an immediate resume of I/O is required.
 
-The operations listed above are non-blocking: they attempt the intended modification 
-and return with an up to date version of the target set, whether the operation was successful or not. 
-The set may change states as a result of the modification, and the version that's returned in the response 
-is guaranteed to be in a state consistent with this and potentialy other successful operations from 
+The operations listed above are non-blocking: they attempt the intended modification
+and return with an up-to-date version of the target set, whether the operation was successful or not.
+The set may change states as a result of the modification, and the version that's returned in the response
+is guaranteed to be in a state consistent with this and potentially other successful operations from
 the same control loop batch.
 
 Some set states are `awaitable`. We will discuss those below, but for now it's important to mention that
@@ -995,7 +1828,7 @@ the contents of the response will always carry the latest known set state.
 
 `Awaitable` states on the diagram are marked with ``(a)`` or ``(A)``. Blocking versions of the operations
 will pend while the set is in an ``(a)`` state and will complete with success if it reaches an ``(A)`` state.
-If the set is already at an ``(A)`` state, the operation completes immediately with a success. 
+If the set is already at an ``(A)`` state, the operation completes immediately with a success.
 
 Most of the operations require a set-id. The exceptions are:
 
@@ -1009,9 +1842,9 @@ with the specified member(s) in the `QUIESCING` state. When no set id is specifi
 or resetting members, then a new set with a unique set id is created. The set id will be known
 to the caller by inspecting the output
 
-.. prompt:: bash $ auto
+.. prompt:: bash # auto
 
-  $ ceph fs quiesce fs1 sub1 --set-id=unique-id
+  # ceph fs quiesce fs1 sub1 --set-id=unique-id
   {
       "epoch": 3,
       "set_version": 1,
@@ -1038,29 +1871,29 @@ to the caller by inspecting the output
       }
   }
 
-The output contains the set we just created successfully, however it's already `TIMEDOUT`. 
+The output contains the set we just created successfully, however it's already `TIMEDOUT`.
 This is expected, since we have not specified the timeout for this quiesce,
 and we can see in the output that it was initialized to 0 by default, along with the expiration.
 
 Timeouts
 ~~~~~~~~
 
-The two timeout parameters, `timeout` and `expiration`, are the main guards against 
+The two timeout parameters, `timeout` and `expiration`, are the main guards against
 accidentally causing a DOS condition for our application. Any command to an active set
 may carry the ``--timeout`` or ``--expiration`` arguments to update these values for the set.
 If present, the values will be applied before the action this command requests.
 
-.. prompt:: bash $ auto
+.. prompt:: bash # auto
 
-  $ ceph fs quiesce fs1 --set-id=unique-id --timeout=10 > /dev/null
-  Error EPERM:  
+  # ceph fs quiesce fs1 --set-id=unique-id --timeout=10 > /dev/null
+  Error EPERM: 
 
 It's too late for our ``unique-id`` set, as it's in a terminal state. No changes are allowed
 to sets that are in their terminal states, i.e. inactive. Let's create a new set:
 
-.. prompt:: bash $ auto
+.. prompt:: bash # auto
 
-  $ ceph fs quiesce fs1 sub1 --timeout 60
+  # ceph fs quiesce fs1 sub1 --timeout 60
   {
       "epoch": 3,
       "set_version": 2,
@@ -1088,12 +1921,12 @@ to sets that are in their terminal states, i.e. inactive. Let's create a new set
   }
 
 This time, we haven't specified a set id, so the system created a new one. We see its id
-in the output, it's ``8988b419``. The command was a success and we see that 
+in the output, it's ``8988b419``. The command was a success and we see that
 this time the set is `QUIESCING`. At this point, we can add more members to the set
 
-.. prompt:: bash $ auto
+.. prompt:: bash # auto
 
-  $ ceph fs quiesce fs1 --set-id 8988b419 --include sub2 sub3
+  # ceph fs quiesce fs1 --set-id 8988b419 --include sub2 sub3
   {
       "epoch": 3,
       "set_version": 3,
@@ -1134,7 +1967,7 @@ this time the set is `QUIESCING`. At this point, we can add more members to the 
       }
   }
 
-The ``--include`` bit is optional, as if no operation is given while members are provided, 
+The ``--include`` bit is optional, as if no operation is given while members are provided,
 then "include" is assumed.
 
 As we have seen, the timeout argument specifies how much time we are ready to give the system
@@ -1149,12 +1982,12 @@ into an `EXPIRED` state, unless it was actively released or canceled by a dedica
 
 It's possible to add new members to a `QUIESCED` set. In this case, it will transition back to `QUIESCING`,
 and the new member(s) will have their own timeout to quiesce. If they succeed, then the set will
-again be `QUIESCED` and the expiration timer will restart. 
+again be `QUIESCED` and the expiration timer will restart.
 
-.. warning:: 
+.. warning::
   * The `expiration timer` doesn't apply when a set is `QUIESCING`; it is reset to the
-    value of the `expiration` property when the **set** becomes `QUIESCED`
-  * The `timeout` doesn't apply to **members** that are `QUIESCED`
+    value of the `expiration` property when the **set** becomes `QUIESCED`.
+  * The `timeout` doesn't apply to **members** that are `QUIESCED`.
 
 Awaiting
 ~~~~~~~~
@@ -1165,7 +1998,7 @@ along with other arguments to let the system know our intention.
 
 There are two types of await: `quiesce await` and `release await`. The former is the default,
 and the latter can only be achieved with ``--release`` present in the argument list.
-To avoid confision, it is not permitted to issue a `quiesce await` when the set is not `QUIESCING`.
+To avoid confusion, it is not permitted to issue a `quiesce await` when the set is not `QUIESCING`.
 Trying to ``--release`` a set that is not `QUIESCED` is an ``EPERM`` error as well, regardless
 of whether await is requested alongside. However, it's not an error to `release await`
 an already released set, or to `quiesce await` a `QUIESCED` one - those are successful no-ops.
@@ -1173,9 +2006,9 @@ an already released set, or to `quiesce await` a `QUIESCED` one - those are succ
 Since a set is awaited after the application of the ``--await``-augmented command, the await operation
 may mask a successful result with its own error. A good example is trying to cancel-await a set:
 
-.. prompt:: bash $ auto
+.. prompt:: bash # auto
 
-  $ ceph fs quiesce fs1 --set-id set1 --cancel --await
+  # ceph fs quiesce fs1 --set-id set1 --cancel --await
   {
       // ...
       "sets": {
@@ -1191,8 +2024,8 @@ may mask a successful result with its own error. A good example is trying to can
   }
   Error EPERM: 
 
-Although ``--cancel`` will succeed syncrhonously for a set in an active state, awaiting a canceled
-set is not permitted, hence this call will result in an ``EPERM``. This is deliberately different from 
+Although ``--cancel`` will succeed synchronously for a set in an active state, awaiting a canceled
+set is not permitted, hence this call will result in an ``EPERM``. This is deliberately different from
 returning a ``EINVAL`` error, denoting an error on the user's side, to simplify the system's behavior
 when ``--await`` is requested. As a result, it's also a simpler model for the user to work with.
 
@@ -1204,9 +2037,9 @@ While it doesn't make sense to specify both arguments, it is not considered an e
 both ``--await`` and ``--await-for`` are present, then the former is ignored, and the time limit
 from ``--await-for`` is honored.
 
-.. prompt:: bash $ auto
+.. prompt:: bash # auto
 
-  $ time ceph fs quiesce fs1 sub1 --timeout=10 --await-for=2
+  # time ceph fs quiesce fs1 sub1 --timeout=10 --await-for=2
   {
       "epoch": 6,
       "set_version": 3,
@@ -1235,41 +2068,41 @@ from ``--await-for`` is honored.
   Error EINPROGRESS: 
   ceph fs quiesce fs1 sub1 --timeout=10 --await-for=2  0.41s user 0.04s system 17% cpu 2.563 total
 
-(there is a ~0.5 sec overhead that the ceph client adds, at least in a local debug setup)
+(there is a ~0.5 sec overhead that the Ceph client adds, at least in a local debug setup)
 
 Quiesce-Await and Expiration
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Quiesce await has a side effect: it resets the internal expiration timer. This allows for a watchdog
-approach to a long running multistep process under the IO pause by repeatedly ``--await``\ ing an already
+approach to a long running multistep process under the I/O pause by repeatedly ``--await``\ ing an already
 `QUIESCED` set. Consider the following example script:
 
-.. prompt:: bash $ auto
+.. prompt:: bash # auto
 
-  $ set -e   # (1)
-  $ ceph fs quiesce fs1 sub1 sub2 sub3 --timeout=30 --expiration=10 --set-id="snapshots" --await # (2)
-  $ ceph fs subvolume snapshot create a sub1 snap1-sub1  # (3)
-  $ ceph fs quiesce fs1 --set-id="snapshots" --await  # (4)
-  $ ceph fs subvolume snapshot create a sub2 snap1-sub2  # (3)
-  $ ceph fs quiesce fs1 --set-id="snapshots" --await  # (4)
-  $ ceph fs subvolume snapshot create a sub3 snap1-sub3  # (3)
-  $ ceph fs quiesce fs1 --set-id="snapshots" --release --await  # (5)
+  # set -e   # (1)
+  # ceph fs quiesce fs1 sub1 sub2 sub3 --timeout=30 --expiration=10 --set-id="snapshots" --await # (2)
+  # ceph fs subvolume snapshot create a sub1 snap1-sub1  # (3)
+  # ceph fs quiesce fs1 --set-id="snapshots" --await  # (4)
+  # ceph fs subvolume snapshot create a sub2 snap1-sub2  # (3)
+  # ceph fs quiesce fs1 --set-id="snapshots" --await  # (4)
+  # ceph fs subvolume snapshot create a sub3 snap1-sub3  # (3)
+  # ceph fs quiesce fs1 --set-id="snapshots" --release --await  # (5)
 
 .. warning:: This example uses arbitrary timeouts to convey the concept. In real life, the values must be carefully
   chosen in accordance with the actual system requirements and specifications.
 
-The goal of the script is to take consistent snapshots of 3 subvolumes. 
-We begin by setting the bash ``-e`` option `(1)` to exit this script if any or the following commands 
+The goal of the script is to take consistent snapshots of 3 subvolumes.
+We begin by setting the bash ``-e`` option `(1)` to exit this script if any or the following commands
 returns with a non-zero status.
 
-We go on requesting an IO pause for the three subvolumes `(2)`. We set our timeouts allowing 
+We go on requesting an I/O pause for the three subvolumes `(2)`. We set our timeouts allowing
 the system to spend up to 30 seconds reaching the quiesced state across all members
-and stay quiesced for up to 10 seconds before the quiesce expires and the IO
+and stay quiesced for up to 10 seconds before the quiesce expires and the I/O
 is resumed. We also specify ``--await`` to only proceed once the quiesce is reached.
 
 We then proceed with a set of command pairs that take the next snapshot and call ``--await`` on our set
 to extend the expiration timeout for 10 more seconds `(3,4)`. This approach gives us up to 10 seconds
-for every snapshot, but also allows taking as many snapshots as we need without losing the IO pause,
+for every snapshot, but also allows taking as many snapshots as we need without losing the I/O pause,
 and with it - consistency. If we wanted, we could update the `expiration` every time we called for await.
 
 If any of the snapshots gets stuck and takes longer than 10 seconds to complete, then the next call
@@ -1285,20 +2118,20 @@ If Version
 Sometimes, it's not enough to just observe the successful quiesce or release. The reason could be
 a concurrent change of the set by another client. Consider this example:
 
-.. prompt:: bash $ auto
+.. prompt:: bash # auto
 
-  $ ceph fs quiesce fs1 sub1 sub2 sub3 --timeout=30 --expiration=60 --set-id="snapshots" --await  # (1)
-  $ ceph fs subvolume snapshot create a sub1 snap1-sub1  # (2)
-  $ ceph fs subvolume snapshot create a sub2 snap1-sub2  # (3)
-  $ ceph fs subvolume snapshot create a sub3 snap1-sub3  # (4)
-  $ ceph fs quiesce fs1 --set-id="snapshots" --release --await  # (5)
+  # ceph fs quiesce fs1 sub1 sub2 sub3 --timeout=30 --expiration=60 --set-id="snapshots" --await  # (1)
+  # ceph fs subvolume snapshot create a sub1 snap1-sub1  # (2)
+  # ceph fs subvolume snapshot create a sub2 snap1-sub2  # (3)
+  # ceph fs subvolume snapshot create a sub3 snap1-sub3  # (4)
+  # ceph fs quiesce fs1 --set-id="snapshots" --release --await  # (5)
 
 The sequence looks good, and the release `(5)` completes successfully. However, it could be that
-before snap for sub3 `(4)` is taken, another session excludes sub3 from the set, resuming its IOs
+before snap for sub3 `(4)` is taken, another session excludes sub3 from the set, resuming its I/Os
 
-.. prompt:: bash $ auto
+.. prompt:: bash # auto
 
-  $ ceph fs quiesce fs1 --set-id="snapshots" --exclude sub3
+  # ceph fs quiesce fs1 --set-id="snapshots" --exclude sub3
 
 Since removing a member from a set doesn't affect its `QUIESCED` state, the release command `(5)`
 has no reason to fail. It will ack the two unexcluded members sub1 and sub2 and report success.
@@ -1309,25 +2142,25 @@ to the set's db version and the operation will only proceed if the values match.
 will not be executed and the return status will be ``ESTALE``.
 
 It's easy to know which version to expect of a set, since every command that modifies a set will return
-this set on the stdout, regarldess of the exit status. In the examples above one can notice that every
+this set on the stdout, regardless of the exit status. In the examples above one can notice that every
 set carries a ``"version"`` property which gets updated whenever this set is modified, explicitly
-by the user or implicitly during 
+by the user or implicitly during
 
 In the example at the beginning of this subsection, the initial quiesce command `(1)` would have returned
 the newly created set with id ``"snapshots"`` and some version, let's say ``13``. Since we don't expect any other
 changes to the set while we are making snapshots with the commands `(2,3,4)`, the release command `(5)`
 could have looked like
 
-.. prompt:: bash $ auto
+.. prompt:: bash # auto
 
-  $ ceph fs quiesce fs1 --set-id="snapshots" --release --await --if-version=13 # (5)
+  # ceph fs quiesce fs1 --set-id="snapshots" --release --await --if-version=13 # (5)
 
 This way, the result of the release command would have been ``ESTALE`` instead of 0, and we would
 know that something wasn't right with the quiesce set and our snapshots might not be consistent.
 
 .. tip:: When ``--if-version`` and the command returns ``ESTALE``, the requested action is **not** executed.
   It means that the script may want to execute some unconditional command on the set to adjust its state
-  according to the requirements
+  according to the requirements.
 
 There is another use of the ``--if-version`` argument which could come handy for automation software.
 As we have discussed earlier, it is possible to create a new quiesce set with a given set id. Drivers like
@@ -1336,9 +2169,42 @@ to the quiesce set id. However, to guarantee uniqueness, the driver may want to 
 indeed new. For that, ``if-version=0`` may be used, and it will only create the new set if no other
 set with this id was present in the database
 
-.. prompt:: bash $ auto
+.. prompt:: bash # auto
 
-  $ ceph fs quiesce fs1 sub1 sub2 sub3 --set-id="external-id" --if-version=0
+  # ceph fs quiesce fs1 sub1 sub2 sub3 --set-id="external-id" --if-version=0
+
+
+.. _disabling-volumes-plugin:
+
+Disabling Volumes Plugin
+------------------------
+By default the volumes plugin is enabled and set to ``always on``. However, in
+certain cases it might be appropriate to disable it. For example, when a CephFS
+is in a degraded state, the volumes plugin commands may accumulate in the Manager
+instead of getting served. Which eventually causes policy throttles to kick in
+and the Manager becomes unresponsive.
+
+In this event, the volumes plugin can be disabled even though it is an
+``always on`` module in the Manager. To do so, run
+``ceph mgr module force disable volumes --yes-i-really-mean-it`` (Squid 19.2.3
+and later releases). Do note that this command will disable operations and
+remove commands of the volumes plugin since it will disable all CephFS services
+on the cluster accessed through this plugin.
+
+Before resorting to a measure as drastic as this, it is a good idea to try less
+drastic measures and then assess if the file system experience has improved due
+to it. One example of such less drastic measure is to disable asynchronous
+threads launched by volumes plugins for cloning and purging trash. For details
+on these see: :ref:`Pause Purge threads<pause-purge-threads>` and :ref:`Pause Clone Threads<pause-clone-threads>`.
+
+
+
+.. note:: Before Squid 19.2.4, pool namespaces for CephFS subvolumes had names
+   of the form "fsvolumens_<subvol-name>". However, this could lead to a
+   namespace clash when two subvolumes with the same name were located in
+   different subvolume groups. Squid 19.2.4 and later, and all Tentacle and
+   later releases, use the format "fsvolumens__<subvol-grp-name>_<subvol-name>".
+
 
 .. _manila: https://github.com/openstack/manila
 .. _CSI: https://github.com/ceph/ceph-csi

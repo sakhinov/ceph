@@ -1,3 +1,4 @@
+import re
 import time
 import signal
 import logging
@@ -130,6 +131,7 @@ class TestClusterAffinity(CephFSTestCase):
         log.info(f'assigning affinity to cephfs2 for active mds (mds.{active2})')
         self.config_set(f'mds.{active2}', 'mds_join_fs', 'cephfs2')
         self._change_target_state(target, active2, {'join_fscid': fs2.id})
+        self._reach_target(target)
         self.fs.rank_fail()
         self._change_target_state(target, victim, {'state': 'up:active'})
         self._reach_target(target)
@@ -257,14 +259,10 @@ class TestClusterResize(CephFSTestCase):
         """
 
         self.fs.set_down()
-        try:
-            self.wait_for_health("", 30)
-            raise RuntimeError("got health warning?")
-        except RuntimeError as e:
-            if "Timed out after" in str(e):
-                pass
-            else:
-                raise
+
+        # Transient warnings (FS_DEGRADED, MDS_ALL_DOWN) can briefly appear
+        # while monitors process the down state. We wait for them to clear.
+        self.wait_for_health_clear(timeout=30)
 
     def test_down_twice(self):
         """
@@ -341,6 +339,60 @@ class TestClusterResize(CephFSTestCase):
             max_mds = (max_mds+1)%3+1
 
         self.fs.wait_for_daemons(timeout=90)
+
+class TestFailoverBeaconHealth(CephFSTestCase):
+    CLIENTS_REQUIRED = 1
+    MDSS_REQUIRED = 1
+
+    def initiate_journal_replay(self, num_files=100):
+        """ Initiate journal replay by creating files and restarting mds server."""
+
+        self.config_set("mds", "mds_delay_journal_replay_for_testing", "5000")
+        self.mounts[0].test_files = [str(x) for x in range(num_files)]
+        self.mounts[0].create_files()
+        self.fs.fail()
+        self.fs.set_joinable()
+
+    def test_replay_beacon_estimated_time(self):
+        """
+        That beacon emits warning message with estimated time to complete replay
+        """
+        self.initiate_journal_replay()
+        self.wait_for_health("MDS_ESTIMATED_REPLAY_TIME", 60)
+        # remove the config so that replay finishes and the cluster
+        # is HEALTH_OK
+        self.config_rm("mds", "mds_delay_journal_replay_for_testing")
+        self.wait_for_health_clear(timeout=60)
+
+    def test_replay_estimated_time_accuracy(self):
+        self.initiate_journal_replay(250)
+        def replay_complete():
+            health = self.ceph_cluster.mon_manager.get_mon_health(debug=False, detail=True)
+            codes = [s for s in health['checks']]
+            return 'MDS_ESTIMATED_REPLAY_TIME' not in codes
+
+        def get_estimated_time():
+            completion_percentage = 0.0
+            time_duration = pending_duration = 0
+            with safe_while(sleep=5, tries=360) as proceed:
+                while proceed():
+                    health = self.ceph_cluster.mon_manager.get_mon_health(debug=False, detail=True)
+                    codes = [s for s in health['checks']]
+                    if 'MDS_ESTIMATED_REPLAY_TIME' in codes:
+                        message = health['checks']['MDS_ESTIMATED_REPLAY_TIME']['detail'][0]['message']
+                        ### sample warning string: "mds.a(mds.0): replay: 50.0446% complete - elapsed time: 582s, estimated time remaining: 581s"
+                        m = re.match(".* replay: (\d+(\.\d+)?)% complete - elapsed time: (\d+)s, estimated time remaining: (\d+)s", message)
+                        if not m:
+                            continue
+                        completion_percentage = float(m.group(1))
+                        time_duration = int(m.group(3))
+                        pending_duration = int(m.group(4))
+                        log.debug(f"MDS_ESTIMATED_REPLAY_TIME is present in health: {message}, duration: {time_duration}, completion_percentage: {completion_percentage}")
+                        if completion_percentage >= 50:
+                            return (completion_percentage, time_duration, pending_duration)
+        _, _, pending_duration = get_estimated_time()
+        # wait for 25% more time to avoid false negative failures
+        self.wait_until_true(replay_complete, timeout=pending_duration * 1.25)
 
 class TestFailover(CephFSTestCase):
     CLIENTS_REQUIRED = 1
@@ -519,6 +571,54 @@ class TestFailover(CephFSTestCase):
         self.fs.rank_fail(rank=0)
         # rank 0 will get stuck in up:resolve, see https://tracker.ceph.com/issues/53194
         self.fs.wait_for_daemons()
+
+    def test_deferred_weak_rejoin(self):
+        """
+        A rejoining rank must not send OP_WEAK while a peer is still below rejoin.
+
+        Rank 0's rejoin send is held until rank 1 has failed and is replaying.
+        Releasing it then used to deliver OP_WEAK in resolve and trip
+        ceph_assert(mds->is_rejoin()) in handle_cache_rejoin_weak.
+        See https://tracker.ceph.com/issues/54840.
+        """
+        # One sleep at the start of replay. Stays under the 30s
+        # MDS_ESTIMATED_REPLAY_TIME warning and still covers the release below.
+        replay_hold_ms = 20000
+
+        self.fs.set_max_mds(2)
+        self.fs.wait_for_daemons()
+        self.mount_a.run_shell(["touch", "rejoin-file"])
+        self.mount_a.umount_wait()
+
+        self.config_set("mds", "mds_defer_rejoin_send_for_testing", "true")
+        self.addCleanup(self.config_rm, "mds", "mds_defer_rejoin_send_for_testing")
+
+        self.fs.rank_fail(rank=0)
+        self.fs.wait_for_state("up:rejoin", rank=0, timeout=120)
+        time.sleep(5)
+        state = self.fs.get_rank(rank=0)["state"]
+        self.assertEqual(
+            state, "up:rejoin",
+            f"rank 0 left rejoin ({state}) while rejoin send was deferred")
+
+        self.config_set("mds", "mds_delay_journal_replay_for_testing", str(replay_hold_ms))
+        self.addCleanup(self.config_rm, "mds", "mds_delay_journal_replay_for_testing")
+        self.fs.rank_fail(rank=1)
+        self.fs.wait_for_state("up:replay", rank=1, timeout=120)
+
+        # Peer is below rejoin. Clearing the hold retries rank 0's send.
+        self.config_set("mds", "mds_defer_rejoin_send_for_testing", "false")
+        time.sleep(5)
+        self.assertEqual(self.fs.get_rank(rank=0)["state"], "up:rejoin")
+        self.assertIn(
+            self.fs.get_rank(rank=1)["state"],
+            ("up:replay", "up:resolve", "up:reconnect"))
+
+        self.config_set("mds", "mds_delay_journal_replay_for_testing", "0")
+        self.fs.wait_for_daemons(timeout=180)
+        self.mount_a.mount()
+        self.mount_a.wait_until_mounted()
+        self.mount_a.run_shell(["stat", "rejoin-file"])
 
 
 class TestStandbyReplay(CephFSTestCase):

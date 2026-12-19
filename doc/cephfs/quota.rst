@@ -29,6 +29,12 @@ value::
 .. note:: Values will be strictly cast to IEC units even when SI units
    are input, e.g. 1K to 1024 bytes.
 
+.. note:: To enable a client to set a quota by modifying the corresponding
+   extended attribute, in the client's authentication capabilities the ``p``
+   flag needs to be set in addition to ``rw``. See :ref:`CephFS Client
+   Capabilities - Layout and Quota restriction (the 'p'
+   flag)<cephfs-layout-and-quota-restriction>` for more details.
+
 To view quota limit::
 
   $ getfattr -n ceph.quota.max_bytes /some/dir
@@ -45,15 +51,28 @@ To view quota limit::
    system call. Instead, a specific CephFS extended attribute can be viewed by
    running ``getfattr /some/dir -n ceph.<some-xattr>``.
 
-To remove a quota, set the value of extended attribute to ``0``::
+To remove or disable a quota, remove the respective extended attribute or set
+the value to ``0``.
+
+Utilizing remove::
+
+  $ setfattr -x ceph.quota.max_bytes /some/dir
+  $ getfattr /some/dir -n ceph.quota.max_bytes
+  /some/dir/: ceph.quota.max_bytes: No such attribute
+  $
+  $ setfattr -x ceph.quota.max_files /some/dir
+  $ getfattr /some/dir/ -n ceph.quota.max_files
+  /some/dir/: ceph.quota.max_files: No such attribute
+
+Remove by setting value to zero::
 
   $ setfattr -n ceph.quota.max_bytes -v 0 /some/dir
   $ getfattr /some/dir -n ceph.quota.max_bytes
-  dir1/: ceph.quota.max_bytes: No such attribute
+  /some/dir/: ceph.quota.max_bytes: No such attribute
   $
   $ setfattr -n ceph.quota.max_files -v 0 /some/dir
-  $ getfattr dir1/ -n ceph.quota.max_files
-  dir1/: ceph.quota.max_files: No such attribute
+  $ getfattr /some/dir/ -n ceph.quota.max_files
+  /some/dir/: ceph.quota.max_files: No such attribute
 
 Space Usage Reporting and CephFS Quotas
 ---------------------------------------
@@ -82,7 +101,7 @@ Limitations
    reached.  They will inevitably be allowed to write some amount of
    data over the configured limit.  How far over the quota they are
    able to go depends primarily on the amount of time, not the amount
-   of data.  Generally speaking writers will be stopped within 10s of
+   of data.  Generally speaking writers will be stopped within tens of
    seconds of crossing the configured limit.
 
 #. *Quotas are implemented in the kernel client 4.17 and higher.*
@@ -99,8 +118,8 @@ Limitations
    (e.g., ``/home/user``) based on the MDS capability, and a quota is
    configured on an ancestor directory they do not have access to
    (e.g., ``/home``), the client will not enforce it.  When using
-   path-based access restrictions be sure to configure the quota on
-   the directory the client is restricted too (e.g., ``/home/user``)
+   path-based access restrictions, be sure to configure the quota on
+   the directory the client is restricted to (e.g., ``/home/user``)
    or something nested beneath it.
 
    In case of a kernel client, it needs to have access to the parent
@@ -109,11 +128,18 @@ Limitations
    (e.g., ``/home/volumes/group``), the kclient needs to have access
    to the parent (e.g., ``/home/volumes``).
 
-   An example command to create such an user is as below::
+   An example command to create such a user::
 
-     $ ceph auth get-or-create client.guest mds 'allow r path=/home/volumes, allow rw path=/home/volumes/group' mgr 'allow rw' osd 'allow rw tag cephfs metadata=*' mon 'allow r'
+     $ ceph auth get-or-create client.guest mds 'allow r path=/home/volumes, allow rw path=/home/volumes/group' mgr 'allow rw' osd 'allow rw tag cephfs data=*' mon 'allow r'
 
-   See also: https://tracker.ceph.com/issues/55090
+   A related known issue: when the kernel client mounts a subdirectory
+   below the directory on which the quota is set, tools such as ``df``
+   may report the size and usage of the entire file system rather than
+   of the quota, because the client cannot see the quota-bearing
+   ancestor directory. ``ceph-fuse`` is not affected.
 
 #. *Snapshot file data which has since been deleted or changed does not count
-   towards the quota.* See also: http://tracker.ceph.com/issues/24284
+   towards the quota.* As a consequence, snapshots can retain space beyond
+   the configured quota. If this is a concern, the creation of new
+   snapshots can be disabled with ``ceph fs set <fs_name> allow_new_snaps
+   false``.

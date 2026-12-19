@@ -1,7 +1,10 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #include "crimson/osd/pg_shard_manager.h"
+
+#include <functional>
+
 #include "crimson/osd/pg.h"
 
 namespace {
@@ -20,23 +23,27 @@ seastar::future<> PGShardManager::load_pgs(crimson::os::FuturizedStore& store)
     return seastar::parallel_for_each(
       colls_cores,
       [this](auto coll_core) {
-        auto[coll, shard_core] = coll_core;
+        auto[coll, shard_core_index] = coll_core;
+        auto[shard_core, store_index] = shard_core_index;
 	spg_t pgid;
 	if (coll.is_pg(&pgid)) {
           return get_pg_to_shard_mapping().get_or_create_pg_mapping(
-            pgid, shard_core
-          ).then([this, pgid] (auto core) {
-            return this->template with_remote_shard_state(
-              core,
-              [pgid](
+            pgid, shard_core, store_index,
+            get_shard_services().is_mapping_primary(pgid)
+          ).then([this, pgid] (auto core_store) {
+            return this->with_remote_shard_state(
+              core_store.first,
+              [pgid, core_store](
 	      PerShardState &per_shard_state,
 	      ShardServices &shard_services) {
 	      return shard_services.load_pg(
-		pgid
+		pgid, core_store.second
 	      ).then([pgid, &per_shard_state](auto &&pg) {
 		logger().info("load_pgs: loaded {}", pgid);
-		per_shard_state.pg_map.pg_loaded(pgid, std::move(pg));
-		return seastar::now();
+		return pg->clear_temp_objects(
+		).then([&per_shard_state, pg, pgid] {
+		  per_shard_state.pg_map.pg_loaded(pgid, std::move(pg));
+		});
 	      });
 	    });
           });
@@ -112,6 +119,27 @@ seastar::future<> PGShardManager::set_superblock(OSDSuperblock superblock) {
   [superblock = std::move(superblock)](auto &local_service) {
     return local_service.local_state.update_shard_superblock(superblock);
   });
+}
+
+seastar::future<uint64_t>
+PGShardManager::calc_snap_trim_queue_total() const
+{
+  uint64_t total = 0;
+  co_await for_each_pg([&total](const auto&, const auto &pg) {
+    if (pg->is_primary()) {
+      total += pg->get_snap_trimq_size();
+    }
+  });
+  co_return total;
+}
+
+seastar::future<std::size_t> PGShardManager::scrub_purged_snaps(
+  const ceph::osd::purged_snaps::index_t& purged)
+{
+  return shard_services.map_reduce0(
+    [&purged](auto& local) { return local.scrub_purged_snaps(purged); },
+    std::size_t{0},
+    std::plus<>{});
 }
 
 }

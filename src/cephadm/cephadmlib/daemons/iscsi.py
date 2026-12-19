@@ -119,22 +119,31 @@ class CephIscsi(ContainerDaemonForm):
     @staticmethod
     def get_version(ctx, container_id):
         # type: (CephadmContext, str) -> Optional[str]
-        version = None
-        out, err, code = call(
-            ctx,
-            [
-                ctx.container_engine.path,
-                'exec',
-                container_id,
-                '/usr/bin/python3',
-                '-c',
-                "import pkg_resources; print(pkg_resources.require('ceph_iscsi')[0].version)",
-            ],
-            verbosity=CallVerbosity.QUIET,
+        def python(s: str) -> Tuple[str, str, int]:
+            return call(
+                ctx,
+                [
+                    ctx.container_engine.path,
+                    'exec',
+                    container_id,
+                    '/usr/bin/python3',
+                    '-c',
+                    s,
+                ],
+                verbosity=CallVerbosity.QUIET,
+            )
+
+        out, _, code = python(
+            "from importlib.metadata import version; print(version('ceph_iscsi'))"
         )
         if code == 0:
-            version = out.strip()
-        return version
+            return out.strip()
+        out, _, code = python(
+            "import pkg_resources; print(pkg_resources.require('ceph_iscsi')[0].version)"
+        )
+        if code == 0:
+            return out.strip()
+        return None
 
     def validate(self):
         # type: () -> None
@@ -163,6 +172,14 @@ class CephIscsi(ContainerDaemonForm):
         if desc:
             cname = '%s-%s' % (cname, desc)
         return cname
+
+    @staticmethod
+    def shell_load_target_core_user() -> str:
+        """Host shell: ensure target_core_user is loaded if missing."""
+        return (
+            'if ! [ -d /sys/module/target_core_user ]; then '
+            'modprobe target_core_user; fi'
+        )
 
     def create_daemon_dirs(self, data_dir, uid, gid):
         # type: (str, int, int) -> None
@@ -266,6 +283,7 @@ done
     def sidecar_containers(
         self, ctx: CephadmContext
     ) -> List[SidecarContainer]:
+        data_dir = self.identity.data_dir(ctx.data_dir)
         tcmu_sidecar = SidecarContainer.from_primary_and_values(
             ctx,
             self.container(ctx),
@@ -275,5 +293,10 @@ done
             # releases and should eventually be removed in at least squid
             # onward
             entrypoint='/usr/local/scripts/tcmu-runner-entrypoint.sh',
+            pre_start_shell=(
+                CephIscsi.shell_load_target_core_user()
+                + '\n'
+                + CephIscsi.configfs_mount_umount(data_dir, mount=True)
+            ),
         )
         return [tcmu_sidecar]

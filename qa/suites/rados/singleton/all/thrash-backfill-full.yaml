@@ -1,3 +1,8 @@
+# the thrasher's test_backfill_full needs the 'injectfull' admin socket command
+# (see qa/config/crimson_osd_type.yaml)
+teuthology:
+  requires:
+    - injectfull
 roles:
 - - mon.a
   - mgr.x
@@ -51,3 +56,6 @@ tasks:
     time: 1800
     type: rand
     objectsize: 1048576
+    # guardrail: cap the populate run at 32GB (96GB raw on 6x90GB OSDs),
+    # so that its size does not scale with the client's speed
+    max_objects: 32768

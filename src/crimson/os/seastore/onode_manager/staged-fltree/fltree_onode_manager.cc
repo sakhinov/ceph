@@ -1,5 +1,5 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
-// vim: ts=8 sw=2 smarttab
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #include "crimson/os/seastore/logging.h"
 
@@ -12,7 +12,7 @@ namespace crimson::os::seastore::onode {
 void FLTreeOnode::Recorder::apply_value_delta(
   ceph::bufferlist::const_iterator &bliter,
   NodeExtentMutable &value,
-  laddr_t value_addr)
+  laddr_offset_t value_addr_offset)
 {
   LOG_PREFIX(FLTreeOnode::Recorder::apply_value_delta);
   delta_op_t op;
@@ -20,6 +20,18 @@ void FLTreeOnode::Recorder::apply_value_delta(
     ceph::decode(op, bliter);
     auto &mlayout = *reinterpret_cast<onode_layout_t*>(value.get_write());
     switch (op) {
+    case delta_op_t::UNSET_NEED_COW:
+      DEBUG("setting need_cow");
+      bliter.copy(
+	sizeof(mlayout.need_cow),
+	(char *)&mlayout.need_cow);
+      break;
+    case delta_op_t::SET_NEED_COW:
+      DEBUG("setting need_cow");
+      bliter.copy(
+	sizeof(mlayout.need_cow),
+	(char *)&mlayout.need_cow);
+      break;
     case delta_op_t::UPDATE_ONODE_SIZE:
       DEBUG("update onode size");
       bliter.copy(sizeof(mlayout.size), (char *)&mlayout.size);
@@ -76,6 +88,18 @@ void FLTreeOnode::Recorder::encode_update(
   auto &encoded = get_encoded(payload_mut);
   ceph::encode(op, encoded);
   switch(op) {
+  case delta_op_t::UNSET_NEED_COW:
+    DEBUG("setting need_cow");
+    encoded.append(
+      (const char *)&layout.need_cow,
+      sizeof(layout.need_cow));
+    break;
+  case delta_op_t::SET_NEED_COW:
+    DEBUG("setting need_cow");
+    encoded.append(
+      (const char *)&layout.need_cow,
+      sizeof(layout.need_cow));
+    break;
   case delta_op_t::UPDATE_ONODE_SIZE:
     DEBUG("update onode size");
     encoded.append(
@@ -130,71 +154,117 @@ void FLTreeOnode::Recorder::encode_update(
 
 FLTreeOnodeManager::contains_onode_ret FLTreeOnodeManager::contains_onode(
   Transaction &trans,
+  const coll_t &cid,
   const ghobject_t &hoid)
 {
-  return tree.contains(trans, hoid);
+  return tree_for(cid).contains(trans, hoid);
 }
 
 FLTreeOnodeManager::get_onode_ret FLTreeOnodeManager::get_onode(
   Transaction &trans,
+  const coll_t &cid,
   const ghobject_t &hoid)
 {
   LOG_PREFIX(FLTreeOnodeManager::get_onode);
-  return tree.find(
-    trans, hoid
-  ).si_then([this, &hoid, &trans, FNAME](auto cursor)
-              -> get_onode_ret {
-    if (cursor == tree.end()) {
-      DEBUGT("no entry for {}", trans, hoid);
-      return crimson::ct_error::enoent::make();
-    }
-    auto val = OnodeRef(new FLTreeOnode(
-	default_data_reservation,
-	default_metadata_range,
-	cursor.value()));
-    return get_onode_iertr::make_ready_future<OnodeRef>(
-      val
-    );
-  });
+  auto cursor = co_await tree_for(cid).find(trans, hoid);
+  if (cursor.is_end()) {
+    DEBUGT("no entry for {} in {}", trans, hoid, cid);
+    co_await get_onode_iertr::future<>(crimson::ct_error::enoent::make());
+  }
+  auto val = OnodeRef(new FLTreeOnode(hoid.hobj, cursor.value()));
+  assert(val->get_clone_prefix());
+  co_return val;
+}
+
+namespace {
+struct ghobj_cmp_t {
+  bool same_object;
+  bool equal;
+};
+ghobj_cmp_t compare_ghobj(ghobject_t &identity, const ghobject_t &base) {
+  auto normalized = identity;
+  normalized.hobj.snap = base.hobj.snap;
+  normalized.generation = base.generation;
+  bool same_object = (normalized == base);
+  bool equal = (identity == base);
+  return {same_object, equal};
+}
 }
 
 FLTreeOnodeManager::get_or_create_onode_ret
 FLTreeOnodeManager::get_or_create_onode(
   Transaction &trans,
+  const coll_t &cid,
   const ghobject_t &hoid)
 {
   LOG_PREFIX(FLTreeOnodeManager::get_or_create_onode);
-  return tree.insert(
+  auto &tree = tree_for(cid);
+  auto [cursor, created] = co_await tree.insert(
     trans, hoid,
-    OnodeTree::tree_value_config_t{sizeof(onode_layout_t)}
-  ).si_then([this, &trans, &hoid, FNAME](auto p)
-              -> get_or_create_onode_ret {
-    auto [cursor, created] = std::move(p);
-    auto onode = new FLTreeOnode(
-	default_data_reservation,
-	default_metadata_range,
-	cursor.value());
-    if (created) {
-      DEBUGT("created onode for entry for {}", trans, hoid);
-      onode->create_default_layout(trans);
-    }
-    return get_or_create_onode_iertr::make_ready_future<OnodeRef>(onode);
-  });
+    OnodeTree::tree_value_config_t{sizeof(onode_layout_t)});
+
+  auto flonode = new FLTreeOnode(hoid.hobj, cursor.value());
+  if (!created) {
+    DEBUGT("onode exists for {}", trans, hoid);
+    assert(flonode->get_clone_prefix());
+    co_return flonode;
+  }
+  assert(!cursor.is_end());
+  // new onode created
+  DEBUGT("created onode for entry for {}", trans, hoid);
+  flonode->create_default_layout(trans);
+
+  // handle object id from sibling
+  auto onode = OnodeRef(flonode);
+  if (!hoid.hobj.is_head() || !hoid.is_no_gen()) {
+    // cur onode is not head, move to next onode to check if it's
+    // the clone sibling under the same object.
+    auto next_cursor = co_await tree.get_next(trans, cursor);
+    if (!next_cursor.is_end()) {
+      auto nxt_oid = next_cursor.get_ghobj();
+      auto ret = compare_ghobj(nxt_oid, hoid);
+      assert(!ret.equal);
+      if (ret.same_object) {
+        auto nxt_onode = next_cursor.value();
+        auto prefix = nxt_onode.get_clone_prefix();
+        auto object_id = prefix->get_local_object_id();
+        onode->set_sibling_object_id(object_id);
+        co_return onode;
+      } // not same object, fallthrough to search prev onode
+    } // is end, fallthrough to search prev onode
+  } // is head, fallthrough to search prev onode
+
+  auto hint = hoid;
+  hint.hobj.snap = 0;
+  auto prev_cursor = co_await tree.lower_bound(trans, hint);
+
+  assert(!prev_cursor.is_end());
+  auto prv_oid = prev_cursor.get_ghobj();
+  auto ret = compare_ghobj(prv_oid, hoid);
+  if (!ret.equal && ret.same_object) {
+    // sibling clone onode exists
+    auto prv_onode = prev_cursor.value();
+    auto prefix = prv_onode.get_clone_prefix();
+    auto object_id = prefix->get_local_object_id();
+    onode->set_sibling_object_id(object_id);
+  } // else sibling clone onode not found, hoid is the first clone
+  co_return onode;
 }
 
 FLTreeOnodeManager::get_or_create_onodes_ret
 FLTreeOnodeManager::get_or_create_onodes(
   Transaction &trans,
+  const coll_t &cid,
   const std::vector<ghobject_t> &hoids)
 {
   return seastar::do_with(
     std::vector<OnodeRef>(),
-    [this, &hoids, &trans](auto &ret) {
+    [this, &hoids, &trans, &cid](auto &ret) {
       ret.reserve(hoids.size());
       return trans_intr::do_for_each(
         hoids,
-        [this, &trans, &ret](auto &hoid) {
-          return get_or_create_onode(trans, hoid
+        [this, &trans, &cid, &ret](auto &hoid) {
+          return get_or_create_onode(trans, cid, hoid
           ).si_then([&ret](auto &&onoderef) {
             ret.push_back(std::move(onoderef));
           });
@@ -206,71 +276,47 @@ FLTreeOnodeManager::get_or_create_onodes(
 
 FLTreeOnodeManager::erase_onode_ret FLTreeOnodeManager::erase_onode(
   Transaction &trans,
+  const coll_t &cid,
   OnodeRef &onode)
 {
   auto &flonode = static_cast<FLTreeOnode&>(*onode);
   assert(flonode.is_alive());
   flonode.mark_delete();
-  return tree.erase(trans, flonode);
+  return tree_for(cid).erase(trans, flonode);
 }
 
 FLTreeOnodeManager::list_onodes_ret FLTreeOnodeManager::list_onodes(
   Transaction &trans,
-  const ghobject_t& start,
-  const ghobject_t& end,
+  const coll_t cid,
+  const ghobject_t start,
+  const ghobject_t end,
   uint64_t limit)
 {
   LOG_PREFIX(FLTreeOnodeManager::list_onodes);
   DEBUGT("start {}, end {}, limit {}", trans, start, end, limit);
-  return tree.lower_bound(trans, start
-  ).si_then([this, &trans, end, limit] (auto&& cursor) {
-    using crimson::os::seastore::onode::full_key_t;
-    return seastar::do_with(
-        limit,
-        std::move(cursor),
-        list_onodes_bare_ret(),
-        [this, &trans, end] (auto& to_list, auto& current_cursor, auto& ret) {
-      return trans_intr::repeat(
-          [this, &trans, end, &to_list, &current_cursor, &ret] ()
-          -> eagain_ifuture<seastar::stop_iteration> {
-	LOG_PREFIX(FLTreeOnodeManager::list_onodes);
-        if (current_cursor.is_end()) {
-	  DEBUGT("reached the onode tree end", trans);
-          std::get<1>(ret) = ghobject_t::get_max();
-          return seastar::make_ready_future<seastar::stop_iteration>(
-            seastar::stop_iteration::yes);
-        } else if (current_cursor.get_ghobj() >= end) {
-	  DEBUGT("reached the end {} > {}",
-	    trans, current_cursor.get_ghobj(), end);
-          std::get<1>(ret) = end;
-          return seastar::make_ready_future<seastar::stop_iteration>(
-            seastar::stop_iteration::yes);
-        }
-        if (to_list == 0) {
-	  DEBUGT("reached the limit", trans);
-          std::get<1>(ret) = current_cursor.get_ghobj();
-          return seastar::make_ready_future<seastar::stop_iteration>(
-            seastar::stop_iteration::yes);
-        }
-	auto ghobj = current_cursor.get_ghobj();
-	DEBUGT("found onode for {}", trans, ghobj);
-        std::get<0>(ret).emplace_back(std::move(ghobj));
-        return tree.get_next(trans, current_cursor
-        ).si_then([&to_list, &current_cursor] (auto&& next_cursor) mutable {
-          // we intentionally hold the current_cursor during get_next() to
-          // accelerate tree lookup.
-          --to_list;
-          current_cursor = next_cursor;
-          return seastar::make_ready_future<seastar::stop_iteration>(
-	        seastar::stop_iteration::no);
-        });
-      }).si_then([&ret] () mutable {
-        return seastar::make_ready_future<list_onodes_bare_ret>(
-            std::move(ret));
-       //  return ret;
-      });
-    });
-  });
+  auto &tree = tree_for(cid);
+  std::vector<ghobject_t> objects;
+  auto cursor = co_await tree.lower_bound(trans, start);
+  for (auto to_list = limit; ; --to_list) {
+    if (cursor.is_end()) {
+      DEBUGT("reached the onode tree end", trans);
+      co_return list_onodes_bare_ret{std::move(objects), ghobject_t::get_max()};
+    }
+    auto ghobj = cursor.get_ghobj();
+    if (ghobj >= end) {
+      DEBUGT("reached the end {} >= {}", trans, ghobj, end);
+      co_return list_onodes_bare_ret{std::move(objects), end};
+    }
+    if (to_list == 0) {
+      DEBUGT("reached the limit", trans);
+      co_return list_onodes_bare_ret{std::move(objects), std::move(ghobj)};
+    }
+    DEBUGT("found onode for {}", trans, ghobj);
+    objects.emplace_back(std::move(ghobj));
+    // we intentionally hold the current cursor during get_next() to
+    // accelerate tree lookup.
+    cursor = co_await tree.get_next(trans, cursor);
+  }
 }
 
 FLTreeOnodeManager::~FLTreeOnodeManager() {}

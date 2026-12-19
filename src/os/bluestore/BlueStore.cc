@@ -1,5 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
 /*
  * Ceph - scalable distributed file system
  *
@@ -13,6 +14,10 @@
  */
 
 #include <bit>
+#include <iomanip>  // for std::fixed, std::setprecision
+#include <random>
+#include <utility>
+#include <memory>
 #include <unistd.h>
 #include <stdlib.h>
 #include <sys/types.h>
@@ -22,12 +27,18 @@
 
 #include <boost/container/flat_set.hpp>
 #include <boost/algorithm/string.hpp>
+#include <boost/endian/conversion.hpp>
 #include <boost/random/mersenne_twister.hpp>
 #include <boost/random/uniform_real.hpp>
 
+#include "common/dout.h"
+#include "include/ceph_assert.h"
 #include "include/cpp-btree/btree_set.h"
 
 #include "BlueStore.h"
+#include "BlueStore_objects.h"
+#include "BlueStore_inlines.h"
+#include "BlueStore_components.h"
 #include "bluestore_common.h"
 #include "simple_bitmap.h"
 #include "os/kv.h"
@@ -36,7 +47,9 @@
 #include "include/stringify.h"
 #include "include/str_map.h"
 #include "include/util.h"
+#include "common/debug.h"
 #include "common/errno.h"
+#include "common/JSONFormatter.h"
 #include "common/safe_io.h"
 #include "common/PriorityCache.h"
 #include "common/url_escape.h"
@@ -52,6 +65,14 @@
 #include "common/pretty_binary.h"
 #include "common/WorkQueue.h"
 #include "kv/KeyValueHistogram.h"
+#include "Writer.h"
+#include "Compression.h"
+#include "BlueAdmin.h"
+#include "extblkdev/ExtBlkDevPlugin.h"
+
+#ifdef WITH_CPUTRACE
+#include "common/cputrace.h"
+#endif
 
 #if defined(WITH_LTTNG)
 #define TRACEPOINT_DEFINE
@@ -65,8 +86,6 @@
 
 #define dout_context cct
 #define dout_subsys ceph_subsys_bluestore
-
-using bid_t = decltype(BlueStore::Blob::id);
 
 // bluestore_cache_onode
 MEMPOOL_DEFINE_OBJECT_FACTORY(BlueStore::Onode, bluestore_onode,
@@ -115,65 +134,38 @@ using ceph::mono_clock;
 using ceph::mono_time;
 using ceph::timespan_str;
 
+using namespace std::literals;
+using namespace bluestore;
+
 // kv store prefixes
-const string PREFIX_SUPER = "S";       // field -> value
-const string PREFIX_STAT = "T";        // field -> value(int64 array)
-const string PREFIX_COLL = "C";        // collection name -> cnode_t
-const string PREFIX_OBJ = "O";         // object name -> onode_t
-const string PREFIX_OMAP = "M";        // u64 + keyname -> value
-const string PREFIX_PGMETA_OMAP = "P"; // u64 + keyname -> value(for meta coll)
-const string PREFIX_PERPOOL_OMAP = "m"; // s64 + u64 + keyname -> value
-const string PREFIX_PERPG_OMAP = "p";   // u64(pool) + u32(hash) + u64(id) + keyname -> value
-const string PREFIX_DEFERRED = "L";    // id -> deferred_transaction_t
-const string PREFIX_ALLOC = "B";       // u64 offset -> u64 length (freelist)
-const string PREFIX_ALLOC_BITMAP = "b";// (see BitmapFreelistManager)
-const string PREFIX_SHARED_BLOB = "X"; // u64 SB id -> shared_blob_t
+const std::string PREFIX_SUPER = "S";       // field -> value
+const std::string PREFIX_STAT = "T";        // field -> value(int64 array)
+const std::string PREFIX_COLL = "C";        // collection name -> cnode_t
+const std::string PREFIX_OBJ = "O";         // object name -> onode_t
+const std::string PREFIX_OMAP = "M";        // u64 + keyname -> value
+const std::string PREFIX_PGMETA_OMAP = "P"; // u64 + keyname -> value(for meta coll)
+const std::string PREFIX_PERPOOL_OMAP = "m"; // s64 + u64 + keyname -> value
+const std::string PREFIX_PERPG_OMAP = "p";   // u64(pool) + u32(hash) + u64(id) + keyname -> value
+const std::string PREFIX_DEFERRED = "L";    // id -> deferred_transaction_t
+const std::string PREFIX_ALLOC = "B";       // u64 offset -> u64 length (freelist)
+const std::string PREFIX_ALLOC_BITMAP = "b";// (see BitmapFreelistManager)
+const std::string PREFIX_SHARED_BLOB = "X"; // u64 SB id -> shared_blob_t
 
-const string BLUESTORE_GLOBAL_STATFS_KEY = "bluestore_statfs";
+const std::string BLUESTORE_GLOBAL_STATFS_KEY = "bluestore_statfs";
 
-#define OBJECT_MAX_SIZE 0xffffffff // 32 bits
+// Label offsets where they might be replicated. It is possible on previous versions where these offsets
+// were already used so labels won't exist there.
+static constexpr uint64_t _1G = uint64_t(1024)*1024*1024;
+const vector<uint64_t> bdev_label_positions = {
+  BDEV_FIRST_LABEL_POSITION,
+  _1G,
+  10*_1G,
+  100*_1G,
+  1000*_1G};
 
-
-/*
- * extent map blob encoding
- *
- * we use the low bits of the blobid field to indicate some common scenarios
- * and spanning vs local ids.  See ExtentMap::{encode,decode}_some().
- */
-#define BLOBID_FLAG_CONTIGUOUS 0x1  // this extent starts at end of previous
-#define BLOBID_FLAG_ZEROOFFSET 0x2  // blob_offset is 0
-#define BLOBID_FLAG_SAMELENGTH 0x4  // length matches previous extent
-#define BLOBID_FLAG_SPANNING   0x8  // has spanning blob id
-#define BLOBID_SHIFT_BITS        4
-
-/*
- * object name key structure
- *
- * encoded u8: shard + 2^7 (so that it sorts properly)
- * encoded u64: poolid + 2^63 (so that it sorts properly)
- * encoded u32: hash (bit reversed)
- *
- * escaped string: namespace
- *
- * escaped string: key or object name
- * 1 char: '<', '=', or '>'.  if =, then object key == object name, and
- *         we are done.  otherwise, we are followed by the object name.
- * escaped string: object name (unless '=' above)
- *
- * encoded u64: snap
- * encoded u64: generation
- * 'o'
- */
-#define ONODE_KEY_SUFFIX 'o'
-
-/*
- * extent shard key
- *
- * object prefix key
- * u32
- * 'x'
- */
-#define EXTENT_SHARD_KEY_SUFFIX 'x'
+#ifdef BLUESTORE_COMMON_CPUTRACE
+cpucounter_group BlueStore::cputrace_bluestore("bluestore");
+#endif
 
 /*
  * string encoding in the key
@@ -324,21 +316,6 @@ static void get_coll_range(const coll_t& cid, int bits,
   temp_end->generation = 0;
 }
 
-static void get_shared_blob_key(uint64_t sbid, string *key)
-{
-  key->clear();
-  _key_encode_u64(sbid, key);
-}
-
-static int get_key_shared_blob(const string& key, uint64_t *sbid)
-{
-  const char *p = key.c_str();
-  if (key.length() < sizeof(uint64_t))
-    return -1;
-  _key_decode_u64(p, sbid);
-  return 0;
-}
-
 template<typename S>
 static void _key_encode_prefix(const ghobject_t& oid, S *key)
 {
@@ -416,7 +393,7 @@ static int _get_key_object(const char *p, ghobject_t *oid)
 }
 
 template<typename S>
-static int get_key_object(const S& key, ghobject_t *oid)
+int get_key_object(const S& key, ghobject_t *oid)
 {
   if (key.length() < ENCODED_KEY_PREFIX_LEN)
     return -1;
@@ -425,6 +402,8 @@ static int get_key_object(const S& key, ghobject_t *oid)
   const char *p = key.c_str();
   return _get_key_object(p, oid);
 }
+
+template int get_key_object(const string& key, ghobject_t *oid);
 
 template<typename S>
 static void _get_object_key(const ghobject_t& oid, S *key)
@@ -466,7 +445,7 @@ static void _get_object_key(const ghobject_t& oid, S *key)
 }
 
 template<typename S>
-static void get_object_key(CephContext *cct, const ghobject_t& oid, S *key)
+void get_object_key(CephContext *cct, const ghobject_t& oid, S *key)
 {
   key->clear();
   _get_object_key(oid, key);
@@ -507,7 +486,7 @@ static void rewrite_extent_shard_key(uint32_t offset, string *key)
 }
 
 template<typename S>
-static void generate_extent_shard_key_and_apply(
+void generate_extent_shard_key_and_apply(
   const S& onode_key,
   uint32_t offset,
   string *key,
@@ -520,22 +499,6 @@ static void generate_extent_shard_key_and_apply(
     rewrite_extent_shard_key(offset, key);
   }
   apply(*key);
-}
-
-int get_key_extent_shard(const string& key, string *onode_key, uint32_t *offset)
-{
-  ceph_assert(key.size() > sizeof(uint32_t) + 1);
-  ceph_assert(*key.rbegin() == EXTENT_SHARD_KEY_SUFFIX);
-  int okey_len = key.size() - sizeof(uint32_t) - 1;
-  *onode_key = key.substr(0, okey_len);
-  const char *p = key.data() + okey_len;
-  _key_decode_u32(p, offset);
-  return 0;
-}
-
-static bool is_extent_shard_key(const string& key)
-{
-  return *key.rbegin() == EXTENT_SHARD_KEY_SUFFIX;
 }
 
 static void get_deferred_key(uint64_t seq, string *out)
@@ -556,67 +519,6 @@ static int get_key_pool_stat(const string& key, uint64_t* pool_id)
     return -1;
   _key_decode_u64(p, pool_id);
   return 0;
-}
-
-
-template <int LogLevelV>
-void _dump_extent_map(CephContext *cct, const BlueStore::ExtentMap &em)
-{
-  uint64_t pos = 0;
-  for (auto& s : em.shards) {
-    dout(LogLevelV) << __func__ << "  shard " << *s.shard_info
-		    << (s.loaded ? " (loaded)" : "")
-		    << (s.dirty ? " (dirty)" : "")
-		    << dendl;
-  }
-  for (auto& e : em.extent_map) {
-    dout(LogLevelV) << __func__ << "  " << e << dendl;
-    ceph_assert(e.logical_offset >= pos);
-    pos = e.logical_offset + e.length;
-    const bluestore_blob_t& blob = e.blob->get_blob();
-    if (blob.has_csum()) {
-      vector<uint64_t> v;
-      unsigned n = blob.get_csum_count();
-      for (unsigned i = 0; i < n; ++i)
-	v.push_back(blob.get_csum_item(i));
-      dout(LogLevelV) << __func__ << "      csum: " << std::hex << v << std::dec
-		      << dendl;
-    }
-    std::lock_guard l(e.blob->get_cache()->lock);
-    for (auto& i : e.blob->get_bc().buffer_map) {
-      dout(LogLevelV) << __func__ << "       0x" << std::hex << i.first
-		      << "~" << i.second.length << std::dec
-		      << " " << i.second << dendl;
-    }
-  }
-}
-
-template <int LogLevelV>
-void _dump_onode(CephContext *cct, const BlueStore::Onode& o)
-{
-  if (!cct->_conf->subsys.should_gather<ceph_subsys_bluestore, LogLevelV>())
-    return;
-  dout(LogLevelV) << __func__ << " " << &o << " " << o.oid
-		  << " nid " << o.onode.nid
-		  << " size 0x" << std::hex << o.onode.size
-		  << " (" << std::dec << o.onode.size << ")"
-		  << " expected_object_size " << o.onode.expected_object_size
-		  << " expected_write_size " << o.onode.expected_write_size
-		  << " in " << o.onode.extent_map_shards.size() << " shards"
-		  << ", " << o.extent_map.spanning_blob_map.size()
-		  << " spanning blobs"
-		  << dendl;
-  for (auto& [zone, offset] : o.onode.zone_offset_refs) {
-    dout(LogLevelV) << __func__ << " zone ref 0x" << std::hex << zone
-		    << " offset 0x" << offset << std::dec << dendl;
-  }
-  for (auto p = o.onode.attrs.begin();
-       p != o.onode.attrs.end();
-       ++p) {
-    dout(LogLevelV) << __func__ << "  attr " << p->first
-		    << " len " << p->second.length() << dendl;
-  }
-  _dump_extent_map<LogLevelV>(cct, o.extent_map);
 }
 
 template <int LogLevelV>
@@ -876,334 +778,6 @@ private:
 
 } // anonymous namespace
 
-// Garbage Collector
-
-void BlueStore::GarbageCollector::process_protrusive_extents(
-  const BlueStore::ExtentMap& extent_map, 
-  uint64_t start_offset,
-  uint64_t end_offset,
-  uint64_t start_touch_offset,
-  uint64_t end_touch_offset,
-  uint64_t min_alloc_size)
-{
-  ceph_assert(start_offset <= start_touch_offset && end_offset>= end_touch_offset);
-
-  uint64_t lookup_start_offset = p2align(start_offset, min_alloc_size);
-  uint64_t lookup_end_offset = round_up_to(end_offset, min_alloc_size);
-
-  dout(30) << __func__ << " (hex): [" << std::hex
-           << lookup_start_offset << ", " << lookup_end_offset 
-           << ")" << std::dec << dendl;
-
-  for (auto it = extent_map.seek_lextent(lookup_start_offset);
-       it != extent_map.extent_map.end() &&
-         it->logical_offset < lookup_end_offset;
-       ++it) {
-    uint64_t alloc_unit_start = it->logical_offset / min_alloc_size;
-    uint64_t alloc_unit_end = (it->logical_end() - 1) / min_alloc_size;
-
-    dout(30) << __func__ << " " << *it
-             << "alloc_units: " << alloc_unit_start << ".." << alloc_unit_end
-             << dendl;
-
-    Blob* b = it->blob.get();
-
-    if (it->logical_offset >=start_touch_offset &&
-        it->logical_end() <= end_touch_offset) {
-      // Process extents within the range affected by 
-      // the current write request.
-      // Need to take into account if existing extents
-      // can be merged with them (uncompressed case)
-      if (!b->get_blob().is_compressed()) {
-        if (blob_info_counted && used_alloc_unit == alloc_unit_start) {
-	  --blob_info_counted->expected_allocations; // don't need to allocate
-                                                     // new AU for compressed
-                                                     // data since another
-                                                     // collocated uncompressed
-                                                     // blob already exists
-          dout(30) << __func__  << " --expected:"
-                   << alloc_unit_start << dendl;
-        }
-        used_alloc_unit = alloc_unit_end;
-        blob_info_counted =  nullptr;
-      }
-    } else if (b->get_blob().is_compressed()) {
-
-      // additionally we take compressed blobs that were not impacted
-      // by the write into account too
-      BlobInfo& bi =
-        affected_blobs.emplace(
-          b, BlobInfo(b->get_referenced_bytes())).first->second;
-
-      int adjust =
-       (used_alloc_unit && used_alloc_unit == alloc_unit_start) ? 0 : 1;
-      bi.expected_allocations += alloc_unit_end - alloc_unit_start + adjust;
-      dout(30) << __func__  << " expected_allocations=" 
-               << bi.expected_allocations << " end_au:"
-               << alloc_unit_end << dendl;
-
-      blob_info_counted =  &bi;
-      used_alloc_unit = alloc_unit_end;
-
-      ceph_assert(it->length <= bi.referenced_bytes);
-       bi.referenced_bytes -= it->length;
-      dout(30) << __func__ << " affected_blob:" << *b
-               << " unref 0x" << std::hex << it->length
-               << " referenced = 0x" << bi.referenced_bytes
-               << std::dec << dendl;
-      // NOTE: we can't move specific blob to resulting GC list here
-      // when reference counter == 0 since subsequent extents might
-      // decrement its expected_allocation. 
-      // Hence need to enumerate all the extents first.
-      if (!bi.collect_candidate) {
-        bi.first_lextent = it;
-        bi.collect_candidate = true;
-      }
-      bi.last_lextent = it;
-    } else {
-      if (blob_info_counted && used_alloc_unit == alloc_unit_start) {
-        // don't need to allocate new AU for compressed data since another
-        // collocated uncompressed blob already exists
-    	--blob_info_counted->expected_allocations;
-        dout(30) << __func__  << " --expected_allocations:"
-		 << alloc_unit_start << dendl;
-      }
-      used_alloc_unit = alloc_unit_end;
-      blob_info_counted = nullptr;
-    }
-  }
-
-  for (auto b_it = affected_blobs.begin();
-       b_it != affected_blobs.end();
-       ++b_it) {
-    Blob* b = b_it->first;
-    BlobInfo& bi = b_it->second;
-    if (bi.referenced_bytes == 0) {
-      uint64_t len_on_disk = b_it->first->get_blob().get_ondisk_length();
-      int64_t blob_expected_for_release =
-        round_up_to(len_on_disk, min_alloc_size) / min_alloc_size;
-
-      dout(30) << __func__ << " " << *(b_it->first)
-               << " expected4release=" << blob_expected_for_release
-               << " expected_allocations=" << bi.expected_allocations
-               << dendl;
-      int64_t benefit = blob_expected_for_release - bi.expected_allocations;
-      if (benefit >= g_conf()->bluestore_gc_enable_blob_threshold) {
-        if (bi.collect_candidate) {
-          auto it = bi.first_lextent;
-          bool bExit = false;
-          do {
-            if (it->blob.get() == b) {
-              extents_to_collect.insert(it->logical_offset, it->length);
-            }
-            bExit = it == bi.last_lextent;
-            ++it;
-          } while (!bExit);
-        }
-        expected_for_release += blob_expected_for_release;
-        expected_allocations += bi.expected_allocations;
-      }
-    }
-  }
-}
-
-int64_t BlueStore::GarbageCollector::estimate(
-  uint64_t start_offset,
-  uint64_t length,
-  const BlueStore::ExtentMap& extent_map,
-  const BlueStore::old_extent_map_t& old_extents,
-  uint64_t min_alloc_size)
-{
-
-  affected_blobs.clear();
-  extents_to_collect.clear();
-  used_alloc_unit = boost::optional<uint64_t >();
-  blob_info_counted = nullptr;
-
-  uint64_t gc_start_offset = start_offset;
-  uint64_t gc_end_offset = start_offset + length;
-
-  uint64_t end_offset = start_offset + length;
-
-  for (auto it = old_extents.begin(); it != old_extents.end(); ++it) {
-    Blob* b = it->e.blob.get();
-    if (b->get_blob().is_compressed()) {
-
-      // update gc_start_offset/gc_end_offset if needed
-      gc_start_offset = min(gc_start_offset, (uint64_t)it->e.blob_start());
-      gc_end_offset = std::max(gc_end_offset, (uint64_t)it->e.blob_end());
-
-      auto o = it->e.logical_offset;
-      auto l = it->e.length;
-
-      uint64_t ref_bytes = b->get_referenced_bytes();
-      // micro optimization to bypass blobs that have no more references
-      if (ref_bytes != 0) {
-        dout(30) << __func__ << " affected_blob:" << *b
-                 << " unref 0x" << std::hex << o << "~" << l
-                 << std::dec << dendl;
-	affected_blobs.emplace(b, BlobInfo(ref_bytes));
-      }
-    }
-  }
-  dout(30) << __func__ << " gc range(hex): [" << std::hex
-           << gc_start_offset << ", " << gc_end_offset 
-           << ")" << std::dec << dendl;
-
-  // enumerate preceeding extents to check if they reference affected blobs
-  if (gc_start_offset < start_offset || gc_end_offset > end_offset) {
-    process_protrusive_extents(extent_map,
-                               gc_start_offset,
-			       gc_end_offset,
-			       start_offset,
-			       end_offset,
-			       min_alloc_size);
-  }
-  return expected_for_release - expected_allocations;
-}
-
-// LruOnodeCacheShard
-struct LruOnodeCacheShard : public BlueStore::OnodeCacheShard {
-  typedef boost::intrusive::list<
-    BlueStore::Onode,
-    boost::intrusive::member_hook<
-      BlueStore::Onode,
-      boost::intrusive::list_member_hook<>,
-      &BlueStore::Onode::lru_item> > list_t;
-
-  list_t lru;
-
-  explicit LruOnodeCacheShard(CephContext *cct) : BlueStore::OnodeCacheShard(cct) {}
-
-  void _add(BlueStore::Onode* o, int level) override
-  {
-    o->set_cached();
-    if (o->pin_nref == 1) {
-      (level > 0) ? lru.push_front(*o) : lru.push_back(*o);
-      o->cache_age_bin = age_bins.front();
-      *(o->cache_age_bin) += 1;
-    }
-    ++num; // we count both pinned and unpinned entries
-    dout(20) << __func__ << " " << this << " " << o->oid << " added, num="
-             << num << dendl;
-  }
-  void _rm(BlueStore::Onode* o) override
-  {
-    o->clear_cached();
-    if (o->lru_item.is_linked()) {
-      *(o->cache_age_bin) -= 1;
-      lru.erase(lru.iterator_to(*o));
-    }
-    ceph_assert(num);
-    --num;
-    dout(20) << __func__ << " " << this << " " << " " << o->oid << " removed, num=" << num << dendl;
-  }
-
-  void maybe_unpin(BlueStore::Onode* o) override
-  {
-    OnodeCacheShard* ocs = this;
-    ocs->lock.lock();
-    // It is possible that during waiting split_cache moved us to different OnodeCacheShard.
-    while (ocs != o->c->get_onode_cache()) {
-      ocs->lock.unlock();
-      ocs = o->c->get_onode_cache();
-      ocs->lock.lock();
-    }
-    if (o->is_cached() && o->pin_nref == 1) {
-      if(!o->lru_item.is_linked()) {
-        if (o->exists) {
-	  lru.push_front(*o);
-	  o->cache_age_bin = age_bins.front();
-	  *(o->cache_age_bin) += 1;
-	  dout(20) << __func__ << " " << this << " " << o->oid << " unpinned"
-                   << dendl;
-        } else {
-	  ceph_assert(num);
-	  --num;
-	  o->clear_cached();
-	  dout(20) << __func__ << " " << this << " " << o->oid << " removed"
-                   << dendl;
-          // remove will also decrement nref
-          o->c->onode_space._remove(o->oid);
-        }
-      } else if (o->exists) {
-        // move onode within LRU
-        lru.erase(lru.iterator_to(*o));
-        lru.push_front(*o);
-        if (o->cache_age_bin != age_bins.front()) {
-          *(o->cache_age_bin) -= 1;
-          o->cache_age_bin = age_bins.front();
-          *(o->cache_age_bin) += 1;
-        }
-        dout(20) << __func__ << " " << this << " " << o->oid << " touched"
-                 << dendl;
-      }
-    }
-    ocs->lock.unlock();
-  }
-
-  void _trim_to(uint64_t new_size) override
-  {
-    if (new_size >= lru.size()) {
-      return; // don't even try
-    } 
-    uint64_t n = num - new_size; // note: we might get empty LRU
-                                 // before n == 0 due to pinned
-                                 // entries. And hence being unable
-                                 // to reach new_size target.
-    while (n-- > 0 && lru.size() > 0) {
-      BlueStore::Onode *o = &lru.back();
-      lru.pop_back();
-
-      dout(20) << __func__ << "  rm " << o->oid << " "
-               << o->nref << " " << o->cached << dendl;
-
-      *(o->cache_age_bin) -= 1;
-      if (o->pin_nref > 1) {
-        dout(20) << __func__ << " " << this << " " << " " << " " << o->oid << dendl;
-      } else {
-	ceph_assert(num);
-        --num;
-        o->clear_cached();
-        o->c->onode_space._remove(o->oid);
-      }
-    }
-  }
-  void _move_pinned(OnodeCacheShard *to, BlueStore::Onode *o) override
-  {
-    if (to == this) {
-      return;
-    }
-    _rm(o);
-    ceph_assert(o->nref > 1);
-    to->_add(o, 0);
-  }
-  void add_stats(uint64_t *onodes, uint64_t *pinned_onodes) override
-  {
-    std::lock_guard l(lock);
-    *onodes += num;
-    *pinned_onodes += num - lru.size();
-  }
-#ifdef DEBUG_CACHE
-  void _audit(const char *when) override
-  {
-  }
-#endif
-};
-
-// OnodeCacheShard
-BlueStore::OnodeCacheShard *BlueStore::OnodeCacheShard::create(
-    CephContext* cct,
-    string type,
-    PerfCounters *logger)
-{
-  BlueStore::OnodeCacheShard *c = nullptr;
-  // Currently we only implement an LRU cache for onodes
-  c = new LruOnodeCacheShard(cct);
-  c->logger = logger;
-  return c;
-}
-
 // LruBufferCacheShard
 struct LruBufferCacheShard : public BlueStore::BufferCacheShard {
   typedef boost::intrusive::list<
@@ -1214,10 +788,10 @@ struct LruBufferCacheShard : public BlueStore::BufferCacheShard {
       &BlueStore::Buffer::lru_item> > list_t;
   list_t lru;
 
-  explicit LruBufferCacheShard(CephContext *cct) : BlueStore::BufferCacheShard(cct) {}
+  explicit LruBufferCacheShard(BlueStore* store) : BlueStore::BufferCacheShard(store) {}
 
   void _add(BlueStore::Buffer *b, int level, BlueStore::Buffer *near) override {
-    if (near) {
+    if (near && !near->is_writing()) {
       auto q = lru.iterator_to(*near);
       lru.insert(q, *b);
     } else if (level > 0) {
@@ -1233,7 +807,7 @@ struct LruBufferCacheShard : public BlueStore::BufferCacheShard {
   void _rm(BlueStore::Buffer *b) override {
     ceph_assert(buffer_bytes >= b->length);
     buffer_bytes -= b->length;
-    assert(*(b->cache_age_bin) >= b->length);
+    ceph_assert(*(b->cache_age_bin) >= b->length);
     *(b->cache_age_bin) -= b->length;
     auto q = lru.iterator_to(*b);
     lru.erase(q);
@@ -1246,7 +820,7 @@ struct LruBufferCacheShard : public BlueStore::BufferCacheShard {
   void _adjust_size(BlueStore::Buffer *b, int64_t delta) override {
     ceph_assert((int64_t)buffer_bytes + delta >= 0);
     buffer_bytes += delta;
-    assert(*(b->cache_age_bin) + delta >= 0);
+    ceph_assert(*(b->cache_age_bin) + delta >= 0);
     *(b->cache_age_bin) += delta;
   }
   void _touch(BlueStore::Buffer *b) override {
@@ -1272,8 +846,6 @@ struct LruBufferCacheShard : public BlueStore::BufferCacheShard {
       BlueStore::Buffer *b = &*i;
       ceph_assert(b->is_clean());
       dout(20) << __func__ << " rm " << *b << dendl;
-      assert(*(b->cache_age_bin) >= b->length);
-      *(b->cache_age_bin) -= b->length;
       b->space->_rm_buffer(this, b);
     }
     num = lru.size();
@@ -1335,15 +907,18 @@ struct TwoQBufferCacheShard : public BlueStore::BufferCacheShard {
   uint64_t list_bytes[BUFFER_TYPE_MAX] = {0}; ///< bytes per type
 
 public:
-  explicit TwoQBufferCacheShard(CephContext *cct) : BufferCacheShard(cct) {}
+  explicit TwoQBufferCacheShard(BlueStore* store) : BufferCacheShard(store) {}
 
   void _add(BlueStore::Buffer *b, int level, BlueStore::Buffer *near) override
   {
     dout(20) << __func__ << " level " << level << " near " << near
              << " on " << *b
              << " which has cache_private " << b->cache_private << dendl;
+    ceph_assert(b->is_clean() || b->is_empty());
     if (near) {
       b->cache_private = near->cache_private;
+    }
+    if (near && !near->is_writing()) {
       switch (b->cache_private) {
       case BUFFER_WARM_IN:
         warm_in.insert(warm_in.iterator_to(*near), *b);
@@ -1358,17 +933,18 @@ public:
       default:
         ceph_abort_msg("bad cache_private");
       }
-    } else if (b->cache_private == BUFFER_NEW) {
-      b->cache_private = BUFFER_WARM_IN;
-      if (level > 0) {
-        warm_in.push_front(*b);
-      } else {
-        // take caller hint to start at the back of the warm queue
-        warm_in.push_back(*b);
-      }
     } else {
       // we got a hint from discard
       switch (b->cache_private) {
+      case BUFFER_NEW:
+        b->cache_private = BUFFER_WARM_IN;
+        if (level > 0) {
+          warm_in.push_front(*b);
+        } else {
+          // take caller hint to start at the back of the warm queue
+          warm_in.push_back(*b);
+        }
+        break;
       case BUFFER_WARM_IN:
         // stay in warm_in.  move to front, even though 2Q doesn't actually
         // do this.
@@ -1403,7 +979,7 @@ public:
       buffer_bytes -= b->length;
       ceph_assert(list_bytes[b->cache_private] >= b->length);
       list_bytes[b->cache_private] -= b->length;
-      assert(*(b->cache_age_bin) >= b->length);
+      ceph_assert(*(b->cache_age_bin) >= b->length);
       *(b->cache_age_bin) -= b->length;
     }
     switch (b->cache_private) {
@@ -1444,6 +1020,9 @@ public:
     default:
       ceph_abort_msg("bad cache_private");
     }
+    // It is technically possible to preserve original depth of age bin, but
+    // it is not worth it. This puts the buffer in our newest age bin.
+    b->cache_age_bin = age_bins.front();
     if (!b->is_empty()) {
       buffer_bytes += b->length;
       list_bytes[b->cache_private] += b->length;
@@ -1460,7 +1039,7 @@ public:
       buffer_bytes += delta;
       ceph_assert((int64_t)list_bytes[b->cache_private] + delta >= 0);
       list_bytes[b->cache_private] += delta;
-      assert(*(b->cache_age_bin) + delta >= 0);
+      ceph_assert(*(b->cache_age_bin) + delta >= 0);
       *(b->cache_age_bin) += delta;
     }
   }
@@ -1530,7 +1109,7 @@ public:
         buffer_bytes -= b->length;
         ceph_assert(list_bytes[BUFFER_WARM_IN] >= b->length);
         list_bytes[BUFFER_WARM_IN] -= b->length;
-        assert(*(b->cache_age_bin) >= b->length);
+        ceph_assert(*(b->cache_age_bin) >= b->length);
         *(b->cache_age_bin) -= b->length;
 	to_evict_bytes -= b->length;
         evicted += b->length;
@@ -1599,7 +1178,7 @@ public:
 #ifdef DEBUG_CACHE
   void _audit(const char *when) override
   {
-    dout(10) << __func__ << " " << when << " start" << dendl;
+    dout(10) << __func__ << " " << when <<  " start" << dendl;
     uint64_t s = 0;
     for (auto i = hot.begin(); i != hot.end(); ++i) {
       ceph_assert(i->cache_private == BUFFER_HOT);
@@ -1648,47 +1227,122 @@ public:
 // BuferCacheShard
 
 BlueStore::BufferCacheShard *BlueStore::BufferCacheShard::create(
-    CephContext* cct,
+    BlueStore* store,
     string type,
     PerfCounters *logger)
 {
   BufferCacheShard *c = nullptr;
   if (type == "lru")
-    c = new LruBufferCacheShard(cct);
+    c = new LruBufferCacheShard(store);
   else if (type == "2q")
-    c = new TwoQBufferCacheShard(cct);
+    c = new TwoQBufferCacheShard(store);
   else
     ceph_abort_msg("unrecognized cache type");
   c->logger = logger;
   return c;
 }
 
+// Buffer
+std::atomic<uint64_t> BlueStore::Buffer::total = 0;
+
 // BufferSpace
 
 #undef dout_prefix
 #define dout_prefix *_dout << "bluestore.BufferSpace(" << this << " in " << cache << ") "
+
+void BlueStore::BufferSpace::_add_buffer(BufferCacheShard* cache,
+                                         Buffer* b,
+                                         uint16_t cache_private, int level,
+                                         Buffer *near)
+{
+  ldout(cache->cct, 20) << __func__ << "? " << b << dendl;
+  cache->_audit("_add_buffer start");
+  ceph_assert(!b->set_item.is_linked());
+  // illegal to provide both near and cache_private
+  ceph_assert(!(near && cache_private != 0));
+  bool add_to_map = true;
+  if (b->is_writing()) {
+    ceph_assert(b->txc);
+    // we might get already cached data for which resetting mempool is inppropriate
+    // hence calling try_assign_to_mempool
+    if (b->txc->add_writing(&onode, b->offset, b->length)) {
+      b->data.try_assign_to_mempool(mempool::mempool_bluestore_writing);
+    } else if (b->flags & Buffer::FLAG_NOCACHE) {
+      //txc is being finished and hence it hasn't added us to writing list.
+      // And we don't need to cache this buffer.
+      // So we delete it.
+      ldout(cache->cct, 20) << __func__ <<
+                            " not added to writing, releasing " << b
+                            << dendl;
+      delete b;
+      b = nullptr;
+      add_to_map = false;
+    } else {
+      //txc is being finished and hence it hasn't added us to writing list.
+      // So we can cache it
+      b->state = Buffer::STATE_CLEAN;
+      b->txc = nullptr;
+      b->maybe_rebuild();
+    }
+  }
+  if (add_to_map) {
+    ldout(cache->cct, 20) << __func__ << " added " << b << dendl;
+    b->cache_private = cache_private;
+    buffer_map.insert(*b);
+    if (!b->is_writing()) {
+      b->data.reassign_to_mempool(mempool::mempool_bluestore_cache_data);
+      cache->_add(b, level, near);
+    }
+  }
+  cache->_audit("_add_buffer end");
+}
+
+void BlueStore::BufferSpace::__rm_buffer(BufferCacheShard* cache,
+                                         Buffer* b)
+{
+  ceph_assert(b);
+  cache->_audit("_rm_buffer start");
+  if (!b->is_writing()) {
+    cache->_rm(b);
+  }
+  ldout(cache->cct, 20) << __func__ << " erasing " << b << dendl;
+  __erase_from_map(b);
+  cache->_audit("_rm_buffer end");
+}
+
+void BlueStore::BufferSpace::__erase_from_map(Buffer* b)
+{
+  ceph_assert(b);
+  buffer_map.erase(buffer_map.iterator_to(*b));
+  delete b;
+}
 
 void BlueStore::BufferSpace::_clear(BufferCacheShard* cache)
 {
   // note: we already hold cache->lock
   ldout(cache->cct, 20) << __func__ << dendl;
   while (!buffer_map.empty()) {
-    _rm_buffer(cache, buffer_map.begin());
+    __rm_buffer(cache, &*buffer_map.begin());
   }
 }
 
-int BlueStore::BufferSpace::_discard(BufferCacheShard* cache, uint32_t offset, uint32_t length)
+int BlueStore::BufferSpace::_discard(BufferCacheShard* cache,
+                                     uint32_t offset, uint32_t length)
 {
   // note: we already hold cache->lock
-  ldout(cache->cct, 20) << __func__ << std::hex << " 0x" << offset << "~" << length
-           << std::dec << dendl;
+  ldout(cache->cct, 20) << __func__ << std::hex << " 0x" << offset << "~" << length 
+                        << std::dec << dendl;
   int cache_private = 0;
   cache->_audit("discard start");
   auto i = _data_lower_bound(offset);
   uint32_t end = offset + length;
   while (i != buffer_map.end()) {
-    Buffer *b = &i->second;
-    if (b->offset >= end) {
+    Buffer* b = &*i;
+    // First iteration either finds a buffer that contains the offset or the next buffer after it.
+    // Subsequent iterations are either buffers inside range or after the range.
+    // If we already found a buffer that doesn't overlaps with the range, we can break, as it must be next to the range.
+    bool overlaps = offset < b->end() && end > b->offset;
+    if (!overlaps) {
       break;
     }
     if (b->cache_private > cache_private) {
@@ -1702,9 +1356,13 @@ int BlueStore::BufferSpace::_discard(BufferCacheShard* cache, uint32_t offset, u
 	if (b->data.length()) {
 	  bufferlist bl;
 	  bl.substr_of(b->data, b->length - tail, tail);
-	  _add_buffer(cache, this, Buffer(this, b->state, b->seq, end, bl, b->flags), 0, 0, b);
+	  _add_buffer(cache,
+	              new Buffer(this, b->state, b->txc, end, bl, b->flags),
+	              0, 0, b);
 	} else {
-	  _add_buffer(cache, this, Buffer(this, b->state, b->seq, end, tail, b->flags), 0, 0, b);
+	  _add_buffer(cache,
+	              new Buffer(this, b->state, b->txc, end, tail, b->flags),
+	              0, 0, b);
 	}
 	if (!b->is_writing()) {
 	  cache->_adjust_size(b, front - (int64_t)b->length);
@@ -1726,7 +1384,8 @@ int BlueStore::BufferSpace::_discard(BufferCacheShard* cache, uint32_t offset, u
     }
     if (b->end() <= end) {
       // drop entire buffer
-      _rm_buffer(cache, i++);
+      auto i0 = i++;
+      __rm_buffer(cache, &*i0);
       continue;
     }
     // drop front
@@ -1734,13 +1393,13 @@ int BlueStore::BufferSpace::_discard(BufferCacheShard* cache, uint32_t offset, u
     if (b->data.length()) {
       bufferlist bl;
       bl.substr_of(b->data, b->length - keep, keep);
-      _add_buffer(cache, this,
-                  Buffer(this, b->state, b->seq, end, bl, b->flags), 0, 0, b);
+      _add_buffer(cache,
+                  new Buffer(this, b->state, b->txc, end, bl, b->flags), 0, 0, b);
     } else {
-      _add_buffer(cache, this,
-                  Buffer(this, b->state, b->seq, end, keep, b->flags), 0, 0, b);
+      _add_buffer(cache,
+                  new Buffer(this, b->state, b->txc, end, keep, b->flags), 0, 0, b);
     }
-    _rm_buffer(cache, i);
+    __rm_buffer(cache, &*i);
     cache->_audit("discard end 2");
     break;
   }
@@ -1763,8 +1422,8 @@ void BlueStore::BufferSpace::read(
   {
     std::lock_guard l(cache->lock);
     for (auto i = _data_lower_bound(offset);
-         i != buffer_map.end() && offset < end && i->first < end; ++i) {
-      Buffer *b = &i->second;
+         i != buffer_map.end() && offset < end && i->offset < end; ++i) {
+      Buffer* b = &*i;
       ceph_assert(b->end() > offset);
 
       bool val = false;
@@ -1819,3420 +1478,137 @@ void BlueStore::BufferSpace::read(
   cache->logger->inc(l_bluestore_buffer_miss_bytes, miss_bytes);
 }
 
-void BlueStore::BufferSpace::_finish_write(BufferCacheShard* cache, uint64_t seq)
+void BlueStore::BufferSpace::_finish_write(BufferCacheShard* cache,
+                                           TransContext* txc,
+                                           uint32_t offset, uint32_t len)
 {
-  auto i = writing.begin();
-  while (i != writing.end()) {
-    if (i->seq > seq) {
-      break;
-    }
-    if (i->seq < seq) {
-      ++i;
-      continue;
-    }
+  ldout(cache->cct, 10) << __func__ << " txc " << txc
+                        << std::hex << " 0x" << offset << "~" << len << std::dec
+                        << dendl;
 
-    Buffer *b = &*i;
-    ceph_assert(b->is_writing());
-
-    if (b->flags & Buffer::FLAG_NOCACHE) {
-      writing.erase(i++);
-      ldout(cache->cct, 20) << __func__ << " discard " << *b << dendl;
-      buffer_map.erase(b->offset);
-    } else {
-      b->state = Buffer::STATE_CLEAN;
-      writing.erase(i++);
-      b->maybe_rebuild();
-      b->data.reassign_to_mempool(mempool::mempool_bluestore_cache_data);
-      cache->_add(b, 1, nullptr);
-      ldout(cache->cct, 20) << __func__ << " added " << *b << dendl;
+  uint32_t end = offset + len;
+  std::lock_guard l(cache->lock);
+  auto i = _data_lower_bound(offset);
+  while (i != buffer_map.end() && offset < end && i->offset < end) {
+    Buffer* b = &*i;
+    i++;
+    ceph_assert(b->end() > offset);
+    if (b->txc == txc && b->is_writing()) {
+      ldout(cache->cct, 20) << __func__ << " finish " << *b
+                            << dendl;
+      if (b->flags & Buffer::FLAG_NOCACHE) {
+        __erase_from_map(b);
+      } else {
+        b->state = Buffer::STATE_CLEAN;
+        b->txc = nullptr;
+        b->maybe_rebuild();
+        b->data.reassign_to_mempool(mempool::mempool_bluestore_cache_data);
+        cache->_add(b, 1, nullptr);
+      }
     }
   }
   cache->_trim();
   cache->_audit("finish_write end");
+ ldout(cache->cct, 20) << __func__ << " done." << dendl;
 }
 
 /*
   copy Buffers that are in writing queue
-  returns:
-  true  if something copied
-  false if nothing copied
 */
-bool BlueStore::BufferSpace::_dup_writing(BufferCacheShard* cache, BufferSpace* to)
+void BlueStore::BufferSpace::_dup_writing(TransContext* txc, Collection* collection, OnodeRef onode, uint32_t offset, uint32_t length)
 {
-  bool copied = false;
-  if (!writing.empty()) {
-    copied = true;
-    for (auto it = writing.begin(); it != writing.end(); ++it) {
-      Buffer& b = *it;
-      ceph_assert(b.is_writing());
-      to->_add_buffer(cache, to,
-                      Buffer(to, b.state, b.seq, b.offset, b.data, b.flags), 0,
-                      0, nullptr);
+  uint64_t end = offset + length;
+  BufferSpace &to = onode->bc;
+  BufferCacheShard *cache = collection->cache;
+  ldout(cache->cct, 20) << __func__ << " offset=" << std::hex << offset << " length=" << std::hex << length << dendl; 
+  for (auto i = _data_lower_bound(offset);
+       i != buffer_map.end() && offset < end && i->offset < end; ++i) {
+    Buffer *b = &*i;
+    if (!b->is_writing()) {
+      continue;
     }
-  }
-  return copied;
-}
 
-void BlueStore::BufferSpace::split(BufferCacheShard* cache, size_t pos, BlueStore::BufferSpace &r)
-{
-  std::lock_guard lk(cache->lock);
-  if (buffer_map.empty())
-    return;
-
-  auto p = --buffer_map.end();
-  while (true) {
-    if (p->second.end() <= pos) break;
-
-    if (p->second.offset < pos) {
-      ldout(cache->cct, 30) << __func__ << " cut " << p->second << dendl;
-      size_t left = pos - p->second.offset;
-      size_t right = p->second.length - left;
-      if (p->second.data.length()) {
-        bufferlist bl;
-        bl.substr_of(p->second.data, left, right);
-        r._add_buffer(
-            cache, &r,
-            Buffer(&r, p->second.state, p->second.seq, 0, bl, p->second.flags),
-            0, 0, &p->second);
+    bufferlist buffer_to_copy;
+    uint32_t offset_to_copy = 0;
+    if (b->offset >= offset) {
+      if (b->end() > end) {
+        // take head
+        uint64_t tail = b->end() - end;
+        auto new_length = b->data.length() - tail;
+        buffer_to_copy.substr_of(b->data, 0, new_length);
+        offset_to_copy = b->offset;
       } else {
-        r._add_buffer(cache, &r, Buffer(&r, p->second.state, p->second.seq, 0, right,
-                      p->second.flags), 0, 0, &p->second);
+        // take whole buffer
+        buffer_to_copy = b->data;
+        offset_to_copy = b->offset;
       }
-      cache->_adjust_size(&p->second, -right);
-      p->second.truncate(left);
-      break;
-    }
-
-    ceph_assert(p->second.end() > pos);
-    ldout(cache->cct, 30) << __func__ << " move " << p->second << dendl;
-    if (p->second.data.length()) {
-      r._add_buffer(cache, &r,
-                    Buffer(&r, p->second.state, p->second.seq,
-                                     p->second.offset - pos, p->second.data,
-                                     p->second.flags),
-                    0, 0, &p->second);
     } else {
-      r._add_buffer(cache, &r,
-                    Buffer(&r, p->second.state, p->second.seq,
-                                     p->second.offset - pos, p->second.length,
-                                     p->second.flags),
-                    0, 0, &p->second);
+      if (b->end() > end) {
+        uint64_t front = offset - b->offset;
+        uint64_t tail = b->end() - end;
+        // take middle
+        uint64_t new_length = b->data.length() - front - tail;
+        buffer_to_copy.substr_of(b->data, front, new_length);
+        offset_to_copy = b->offset + front;
+      } else {
+        // take tail
+        uint64_t front = offset - b->offset;
+        uint64_t new_length = b->data.length() - front;
+        buffer_to_copy.substr_of(b->data, front, new_length);
+        offset_to_copy = b->offset + front;
+      }
     }
-    if (p == buffer_map.begin()) {
-      _rm_buffer(cache, p);
-      break;
-    } else {
-      _rm_buffer(cache, p--);
-    }
-  }
-  ceph_assert(writing.empty());
-  cache->_trim();
+    Buffer* to_b = new Buffer(&onode->bc, b->state, b->txc, offset_to_copy,
+                              std::move(buffer_to_copy), b->flags);
+    ldout(cache->cct, 20) << __func__ << " offset=" << std::hex << offset
+                          << " length=" << std::hex << length << " buffer=" << *to_b << dendl;
+    ceph_assert(to_b->is_writing());
+    to._discard(collection->cache, to_b->offset, to_b->length);
+    to._add_buffer(collection->cache, to_b, to_b->cache_private, 0, nullptr);
+  } // for
 }
 
 // lists content of BufferSpace
 // BufferSpace must be under exclusive access
 std::ostream& operator<<(std::ostream& out, const BlueStore::BufferSpace& bc)
 {
-  for (auto& [i, j] : bc.buffer_map) {
-    out << " [0x" << std::hex << i << "]=" << j << std::dec;
-  }
-  if (!bc.writing.empty()) {
-    out << " writing:";
-    for (auto i = bc.writing.begin(); i != bc.writing.end(); ++i) {
-      out << " " << *i;
-    }
+  for (auto& b : bc.buffer_map) {
+    out << " [0x" << std::hex << b.offset << "]=" << b << std::dec;
   }
   return out;
-}
-
-
-// OnodeSpace
-
-#undef dout_prefix
-#define dout_prefix *_dout << "bluestore.OnodeSpace(" << this << " in " << cache << ") "
-
-BlueStore::OnodeRef BlueStore::OnodeSpace::add_onode(const ghobject_t& oid,
-  OnodeRef& o)
-{
-  std::lock_guard l(cache->lock);
-  // add entry or return existing one
-  auto p = onode_map.emplace(oid, o);
-  if (!p.second) {
-    ldout(cache->cct, 30) << __func__ << " " << oid << " " << o
-			  << " raced, returning existing " << p.first->second
-			  << dendl;
-    return p.first->second;
-  }
-  ldout(cache->cct, 20) << __func__ << " " << oid << " " << o << dendl;
-  cache->_add(o.get(), 1);
-  cache->_trim();
-  return o;
-}
-
-void BlueStore::OnodeSpace::_remove(const ghobject_t& oid)
-{
-  ldout(cache->cct, 20) << __func__ << " " << oid << " " << dendl;
-  onode_map.erase(oid);
-}
-
-BlueStore::OnodeRef BlueStore::OnodeSpace::lookup(const ghobject_t& oid)
-{
-  ldout(cache->cct, 30) << __func__ << dendl;
-  OnodeRef o;
-
-  {
-    std::lock_guard l(cache->lock);
-    ceph::unordered_map<ghobject_t,OnodeRef>::iterator p = onode_map.find(oid);
-    if (p == onode_map.end()) {
-      ldout(cache->cct, 30) << __func__ << " " << oid << " miss" << dendl;
-      cache->logger->inc(l_bluestore_onode_misses);
-    } else {
-      ldout(cache->cct, 30) << __func__ << " " << oid << " hit " << p->second
-                            << " " << p->second->nref
-                            << " " << p->second->cached
-			    << dendl;
-      // This will pin onode and implicitly touch the cache when Onode
-      // eventually will become unpinned
-      o = p->second;
-
-      cache->logger->inc(l_bluestore_onode_hits);
-    }
-  }
-
-  return o;
-}
-
-void BlueStore::OnodeSpace::clear()
-{
-  std::lock_guard l(cache->lock);
-  ldout(cache->cct, 10) << __func__ << " " << onode_map.size()<< dendl;
-  for (auto &p : onode_map) {
-    cache->_rm(p.second.get());
-  }
-  onode_map.clear();
-}
-
-bool BlueStore::OnodeSpace::empty()
-{
-  std::lock_guard l(cache->lock);
-  return onode_map.empty();
-}
-
-void BlueStore::OnodeSpace::rename(
-  OnodeRef& oldo,
-  const ghobject_t& old_oid,
-  const ghobject_t& new_oid,
-  const mempool::bluestore_cache_meta::string& new_okey)
-{
-  std::lock_guard l(cache->lock);
-  ldout(cache->cct, 30) << __func__ << " " << old_oid << " -> " << new_oid
-			<< dendl;
-  ceph::unordered_map<ghobject_t,OnodeRef>::iterator po, pn;
-  po = onode_map.find(old_oid);
-  pn = onode_map.find(new_oid);
-  ceph_assert(po != pn);
-
-  ceph_assert(po != onode_map.end());
-  if (pn != onode_map.end()) {
-    ldout(cache->cct, 30) << __func__ << "  removing target " << pn->second
-			  << dendl;
-    cache->_rm(pn->second.get());
-    onode_map.erase(pn);
-  }
-  OnodeRef o = po->second;
-
-  // install a non-existent onode at old location
-  oldo.reset(new Onode(o->c, old_oid, o->key));
-  po->second = oldo;
-  cache->_add(oldo.get(), 1);
-  // add at new position and fix oid, key.
-  // This will pin 'o' and implicitly touch cache
-  // when it will eventually become unpinned
-  onode_map.insert(make_pair(new_oid, o));
-
-  o->oid = new_oid;
-  o->key = new_okey;
-  cache->_trim();
-}
-
-bool BlueStore::OnodeSpace::map_any(std::function<bool(Onode*)> f)
-{
-  std::lock_guard l(cache->lock);
-  ldout(cache->cct, 20) << __func__ << dendl;
-  for (auto& i : onode_map) {
-    if (f(i.second.get())) {
-      return true;
-    }
-  }
-  return false;
-}
-
-template <int LogLevelV = 30>
-void BlueStore::OnodeSpace::dump(CephContext *cct)
-{
-  for (auto& i : onode_map) {
-    ldout(cct, LogLevelV) << i.first << " : " << i.second
-      << " " << i.second->nref
-      << " " << i.second->cached
-      << dendl;
-  }
-}
-
-// SharedBlob
-
-#undef dout_prefix
-#define dout_prefix *_dout << "bluestore.sharedblob(" << this << ") "
-#undef dout_context
-#define dout_context collection->store->cct
-
-void BlueStore::SharedBlob::dump(Formatter* f) const
-{
-  f->dump_bool("loaded", loaded);
-  if (loaded) {
-    persistent->dump(f);
-  } else {
-    f->dump_unsigned("sbid_unloaded", sbid_unloaded);
-  }
-}
-
-ostream& operator<<(ostream& out, const BlueStore::SharedBlob& sb)
-{
-  out << "SharedBlob(" << &sb;
-  
-  if (sb.loaded) {
-    out << " loaded " << *sb.persistent;
-  } else {
-    out << " sbid 0x" << std::hex << sb.sbid_unloaded << std::dec;
-  }
-  return out << ")";
-}
-
-BlueStore::SharedBlob::SharedBlob(uint64_t i, Collection *_coll)
-  : collection(_coll), sbid_unloaded(i)
-{
-  ceph_assert(sbid_unloaded > 0);
-}
-
-BlueStore::SharedBlob::~SharedBlob()
-{
-  if (loaded && persistent) {
-    delete persistent; 
-  }
-}
-
-void BlueStore::SharedBlob::put()
-{
-  if (--nref == 0) {
-    dout(20) << __func__ << " " << this
-	     << " removing self from set " << get_parent()
-	     << dendl;
-  again:
-    auto coll_snap = collection;
-    if (coll_snap) {
-      std::lock_guard l(coll_snap->cache->lock);
-      if (coll_snap != collection) {
-	goto again;
-      }
-      if (!coll_snap->shared_blob_set.remove(this, true)) {
-	// race with lookup
-	return;
-      }
-    }
-    delete this;
-  }
-}
-
-void BlueStore::SharedBlob::get_ref(uint64_t offset, uint32_t length)
-{
-  ceph_assert(persistent);
-  persistent->ref_map.get(offset, length);
-}
-
-void BlueStore::SharedBlob::put_ref(uint64_t offset, uint32_t length,
-				    PExtentVector *r,
-				    bool *unshare)
-{
-  ceph_assert(persistent);
-  persistent->ref_map.put(offset, length, r,
-    unshare && !*unshare ? unshare : nullptr);
-}
-
-// SharedBlobSet
-
-#undef dout_prefix
-#define dout_prefix *_dout << "bluestore.sharedblobset(" << this << ") "
-
-template <int LogLevelV = 30>
-void BlueStore::SharedBlobSet::dump(CephContext *cct)
-{
-  std::lock_guard l(lock);
-  for (auto& i : sb_map) {
-    ldout(cct, LogLevelV) << i.first << " : " << *i.second << dendl;
-  }
-}
-
-// Blob
-
-#undef dout_prefix
-#define dout_prefix *_dout << "bluestore.blob(" << this << ") "
-
-BlueStore::Blob::~Blob()
-{
- again:
-  auto coll_cache = get_cache();
-  if (coll_cache) {
-    std::lock_guard l(coll_cache->lock);
-    if (coll_cache != get_cache()) {
-      goto again;
-    }
-    bc._clear(coll_cache);
-    coll_cache->rm_blob();
-  }
-  SharedBlob* sb = shared_blob.get();
-  ceph_assert(sb || (!sb && bc.buffer_map.empty()));
-}
-
-void BlueStore::Blob::dump(Formatter* f) const
-{
-  if (is_spanning()) {
-    f->dump_unsigned("spanning_id ", id);
-  }
-  blob.dump(f);
-  if (shared_blob) {
-    f->dump_object("shared", *shared_blob);
-  }
-}
-
-ostream& operator<<(ostream& out, const BlueStore::Blob& b)
-{
-  out << "Blob(" << &b;
-  if (b.is_spanning()) {
-    out << " spanning " << b.id;
-  }
-  out << " " << b.get_blob() << " " << b.get_blob_use_tracker();
-  if (b.shared_blob) {
-    out << " " << *b.shared_blob;
-  } else {
-    out << " (shared_blob=NULL)";
-  }
-  out << ")";
-  return out;
-}
-
-void BlueStore::Blob::discard_unallocated(Collection *coll)
-{
-  if (get_blob().is_shared()) {
-    return;
-  }
-  if (get_blob().is_compressed()) {
-    bool discard = false;
-    bool all_invalid = true;
-    for (auto e : get_blob().get_extents()) {
-      if (!e.is_valid()) {
-        discard = true;
-      } else {
-        all_invalid = false;
-      }
-    }
-    ceph_assert(discard == all_invalid); // in case of compressed blob all
-				    // or none pextents are invalid.
-    if (discard) {
-      dirty_bc().discard(get_cache(), 0,
-                              get_blob().get_logical_length());
-    }
-  } else {
-    size_t pos = 0;
-    for (auto e : get_blob().get_extents()) {
-      if (!e.is_valid()) {
-	dout(20) << __func__ << " 0x" << std::hex << pos
-		 << "~" << e.length
-		 << std::dec << dendl;
-	dirty_bc().discard(get_cache(), pos, e.length);
-      }
-      pos += e.length;
-    }
-    if (get_blob().can_prune_tail()) {
-      dirty_blob().prune_tail();
-      used_in_blob.prune_tail(get_blob().get_ondisk_length());
-      dout(20) << __func__ << " pruned tail, now " << get_blob() << dendl;
-    }
-  }
-}
-
-void BlueStore::Blob::get_ref(
-  Collection *coll,
-  uint32_t offset,
-  uint32_t length)
-{
-  // Caller has to initialize Blob's logical length prior to increment 
-  // references.  Otherwise one is neither unable to determine required
-  // amount of counters in case of per-au tracking nor obtain min_release_size
-  // for single counter mode.
-  ceph_assert(get_blob().get_logical_length() != 0);
-  dout(20) << __func__ << " 0x" << std::hex << offset << "~" << length
-           << std::dec << " " << *this << dendl;
-
-  if (used_in_blob.is_empty()) {
-    uint32_t min_release_size =
-      get_blob().get_release_size(coll->store->min_alloc_size);
-    uint64_t l = get_blob().get_logical_length();
-    dout(20) << __func__ << " init 0x" << std::hex << l << ", "
-             << min_release_size << std::dec << dendl;
-    used_in_blob.init(l, min_release_size);
-  }
-  used_in_blob.get(
-    offset,
-    length);
-}
-
-bool BlueStore::Blob::put_ref(
-  Collection *coll,
-  uint32_t offset,
-  uint32_t length,
-  PExtentVector *r)
-{
-  PExtentVector logical;
-
-  dout(20) << __func__ << " 0x" << std::hex << offset << "~" << length
-           << std::dec << " " << *this << dendl;
-  
-  bool empty = used_in_blob.put(
-    offset,
-    length,
-    &logical);
-  r->clear();
-  // nothing to release
-  if (!empty && logical.empty()) {
-    return false;
-  }
-
-  bluestore_blob_t& b = dirty_blob();
-  return b.release_extents(empty, logical, r);
-}
-
-bool BlueStore::Blob::can_reuse_blob(uint32_t min_alloc_size,
-                		     uint32_t target_blob_size,
-		                     uint32_t b_offset,
-		                     uint32_t *length0) {
-  ceph_assert(min_alloc_size);
-  ceph_assert(target_blob_size);
-  if (!get_blob().is_mutable()) {
-    return false;
-  }
-
-  uint32_t length = *length0;
-  uint32_t end = b_offset + length;
-
-  // Currently for the sake of simplicity we omit blob reuse if data is
-  // unaligned with csum chunk. Later we can perform padding if needed.
-  if (get_blob().has_csum() &&
-     ((b_offset % get_blob().get_csum_chunk_size()) != 0 ||
-      (end % get_blob().get_csum_chunk_size()) != 0)) {
-    return false;
-  }
-
-  auto blen = get_blob().get_logical_length();
-  uint32_t new_blen = blen;
-
-  // make sure target_blob_size isn't less than current blob len
-  target_blob_size = std::max(blen, target_blob_size);
-
-  if (b_offset >= blen) {
-    // new data totally stands out of the existing blob
-    new_blen = end;
-  } else {
-    // new data overlaps with the existing blob
-    new_blen = std::max(blen, end);
-
-    uint32_t overlap = 0;
-    if (new_blen > blen) {
-      overlap = blen - b_offset;
-    } else {
-      overlap = length;
-    }
-
-    if (!get_blob().is_unallocated(b_offset, overlap)) {
-      // abort if any piece of the overlap has already been allocated
-      return false;
-    }
-  }
-
-  if (new_blen > blen) {
-    int64_t overflow = int64_t(new_blen) - target_blob_size;
-    // Unable to decrease the provided length to fit into max_blob_size
-    if (overflow >= length) {
-      return false;
-    }
-
-    // FIXME: in some cases we could reduce unused resolution
-    if (get_blob().has_unused()) {
-      return false;
-    }
-
-    if (overflow > 0) {
-      new_blen -= overflow;
-      length -= overflow;
-      *length0 = length;
-    }
-
-    if (new_blen > blen) {
-      ceph_assert(dirty_blob().is_mutable());
-      dirty_blob().add_tail(new_blen);
-      used_in_blob.add_tail(new_blen,
-                            get_blob().get_release_size(min_alloc_size));
-    }
-  }
-  return true;
-}
-
-#undef dout_prefix
-#define dout_prefix *_dout << "bluestore.blob(" << this << ") "
-#undef dout_context
-#define dout_context cct
-
-// Cut Buffers that are not covered by extents.
-// It happens when we punch hole in Blob, but not refill with new data.
-// Normally it is not a problem (other then wasted memory),
-// but when 2 Blobs are merged Buffers might collide.
-// Todo: in future cut Buffers when we delete extents from Blobs,
-//       and get rid of this function.
-void BlueStore::Blob::discard_unused_buffers(CephContext* cct, BufferCacheShard* cache)
-{
-  dout(25) << __func__ << " input " << *this << " bc=" << bc << dendl;
-  const PExtentVector& extents = get_blob().get_extents();
-  uint32_t epos = 0;
-  auto e = extents.begin();
-  while(e != extents.end()) {
-    if (!e->is_valid()) {
-      bc._discard(cache, epos, e->length);
-    }
-    epos += e->length;
-    ++e;
-  }
-  ceph_assert(epos <= blob.get_logical_length());
-  // Preferably, we would trim up to blob.get_logical_length(),
-  // but we copied writing buffers (see _dup_writing) before blob logical_length is fixed.
-  bc._discard(cache, epos, OBJECT_MAX_SIZE - epos);
-  dout(25) << __func__ << " output bc=" << bc << dendl;
-}
-
-void BlueStore::Blob::dup(const Blob& from, bool copy_used_in_blob)
-{
-  set_shared_blob(from.shared_blob);
-  blob.dup(from.blob);
-  if (copy_used_in_blob) {
-    used_in_blob = from.used_in_blob;
-  } else {
-    ceph_assert(from.blob.is_compressed());
-    ceph_assert(from.used_in_blob.num_au <= 1);
-    used_in_blob.init(from.used_in_blob.au_size, from.used_in_blob.au_size);
-  }
-  for (auto p : blob.get_extents()) {
-    if (p.is_valid()) {
-      shared_blob->get_ref(p.offset, p.length);
-    }
-  }
-}
-
-// copies part of a Blob
-// it is used to create a consistent blob out of parts of other blobs
-void BlueStore::Blob::copy_from(
-  CephContext* cct, const Blob& from, uint32_t min_release_size, uint32_t start, uint32_t len)
-{
-  dout(20) << __func__ << " to=" << *this << " from=" << from
-	   << " [" << std::hex << start << "~" << len
-	   << "] min_release=" << min_release_size << std::dec << dendl;
-
-  auto& bto = blob;
-  auto& bfrom = from.blob;
-  ceph_assert(!bfrom.is_compressed()); // not suitable for compressed (immutable) blobs
-  ceph_assert(!bfrom.has_unused());
-  // below to asserts are not required to make function work
-  // they check if it is run in desired context
-  ceph_assert(bfrom.is_shared());
-  ceph_assert(shared_blob);
-  ceph_assert(shared_blob == from.shared_blob);
-
-  // split len to pre_len, main_len, post_len
-  uint32_t start_aligned = p2align(start, min_release_size);
-  uint32_t start_roundup = p2roundup(start, min_release_size);
-  uint32_t end_aligned = p2align(start + len, min_release_size);
-  uint32_t end_roundup = p2roundup(start + len, min_release_size);
-  dout(25) << __func__ << " extent split:"
-	   << std::hex << start_aligned << "~" << start_roundup << "~"
-	   << end_aligned << "~" << end_roundup << std::dec << dendl;
-
-  if (bto.get_logical_length() == 0) {
-    // this is initialization
-    bto.adjust_to(from.blob, end_roundup);
-    ceph_assert(min_release_size == from.used_in_blob.au_size);
-    used_in_blob.init(end_roundup, min_release_size);
-  } else if (bto.get_logical_length() < end_roundup) {
-    ceph_assert(!bto.is_compressed());
-    bto.add_tail(end_roundup);
-    used_in_blob.add_tail(end_roundup, used_in_blob.au_size);
-  }
-
-  if (end_aligned >= start_roundup) {
-    copy_extents(cct, from, start_aligned,
-		 start_roundup - start_aligned,/*pre_len*/
-		 end_aligned - start_roundup,/*main_len*/
-		 end_roundup - end_aligned/*post_len*/);
-  } else {
-    // it is uncommon case that <start, start + len) in single allocation unit
-    copy_extents(cct, from, start_aligned,
-		 start_roundup - start_aligned,/*pre_len*/
-		 0 /*main_len*/, 0/*post_len*/);
-  }
-  // copy relevant csum items
-  if (bto.has_csum()) {
-    size_t csd_value_size = bto.get_csum_value_size();
-    size_t csd_item_start = p2align(start, uint32_t(1 << bto.csum_chunk_order)) >> bto.csum_chunk_order;
-    size_t csd_item_end = p2roundup(start + len, uint32_t(1 << bto.csum_chunk_order)) >> bto.csum_chunk_order;
-    ceph_assert(bto.  csum_data.length() >= csd_item_end * csd_value_size);
-    ceph_assert(bfrom.csum_data.length() >= csd_item_end * csd_value_size);
-    memcpy(bto.  csum_data.c_str() + csd_item_start * csd_value_size,
-	   bfrom.csum_data.c_str() + csd_item_start * csd_value_size,
-	   (csd_item_end - csd_item_start) * csd_value_size);
-  }
-  used_in_blob.get(start, len);
-  dout(20) << __func__ << " result=" << *this << dendl;
-}
-
-void BlueStore::Blob::copy_extents(
-  CephContext* cct, const Blob& from, uint32_t start,
-  uint32_t pre_len, uint32_t main_len, uint32_t post_len)
-{
-  // There are 2 valid states:
-  // 1) `to` is not defined on [pos~len] range
-  //    (need to copy this region - return true)
-  // 2) `from` and `to` are exact on [pos~len] range
-  //    (no need to copy region - return false)
-  // Otherwise just assert.
-  auto check_sane_need_copy = [&](
-    const PExtentVector& from,
-    const PExtentVector& to,
-    uint32_t pos, uint32_t len) -> bool
-  {
-    uint32_t pto = pos;
-    auto ito = to.begin();
-    while (ito != to.end() && pto >= ito->length) {
-      pto -= ito->length;
-      ++ito;
-    }
-    if (ito == to.end()) return true; // case 1 - obviously empty
-    if (!ito->is_valid()) {
-      // now sanity check that all the rest is invalid too
-      pto += len;
-      while (ito != to.end() && pto >= ito->length) {
-        ceph_assert(!ito->is_valid());
-        pto -= ito->length;
-        ++ito;
-      }
-      return true;
-    }
-    uint32_t pfrom = pos;
-    auto ifrom = from.begin();
-    while (ifrom != from.end() && pfrom >= ifrom->length) {
-      pfrom -= ifrom->length;
-      ++ifrom;
-    }
-    ceph_assert(ifrom != from.end());
-    ceph_assert(ifrom->is_valid());
-    // here we require from and to be the same
-    while (len > 0) {
-      ceph_assert(ifrom->offset + pfrom == ito->offset + pto);
-      uint32_t jump = std::min(len, ifrom->length - pfrom);
-      jump = std::min(jump, ito->length - pto);
-      pfrom += jump;
-      if (pfrom == ifrom->length) {
-        pfrom = 0;
-        ++ifrom;
-      }
-      pto += jump;
-      if (pto == ito->length) {
-        pto = 0;
-        ++ito;
-      }
-      len -= jump;
-    }
-    return false;
-  };
-  const PExtentVector& exfrom = from.blob.get_extents();
-  PExtentVector& exto = blob.dirty_extents();
-  dout(20) << __func__ << " 0x" << std::hex << start << " "
-	   << pre_len << "/" << main_len << "/" << post_len << std::dec << dendl;
-
-  // the extents that cover same area must be the same
-  if (pre_len > 0) {
-    if (check_sane_need_copy(exfrom, exto, start, pre_len)) {
-      main_len += pre_len; // also copy pre_len
-    } else {
-      start += pre_len; // skip, already there
-    }
-  }
-  if (post_len > 0) {
-    if (check_sane_need_copy(exfrom, exto, start + main_len, post_len)) {
-      main_len += post_len; // also copy post_len
-    } else {
-      // skip, already there
-    }
-  }
-  // it is possible that here is nothing to copy
-  if (main_len > 0) {
-    copy_extents_over_empty(cct, from, start, main_len);
-  }
-}
-
-// assumes that target (this->extents) has hole in relevant location
-void BlueStore::Blob::copy_extents_over_empty(
-  CephContext* cct, const Blob& from, uint32_t start, uint32_t len)
-{
-  dout(20) << __func__ << " to=" << *this << " from=" << from
-	   << "[0x" << std::hex << start << "~" << len << std::dec << "]" << dendl;
-  uint32_t padding;
-  auto& exto = blob.dirty_extents();
-  auto ito = exto.begin();
-  PExtentVector::iterator prev = exto.end();
-  uint32_t sto = start;
-
-  auto try_append = [&](PExtentVector::iterator& it, uint64_t disk_offset, uint32_t disk_len) {
-    if (prev != exto.end()) {
-      if (prev->is_valid()) {
-	if (prev->offset + prev->length == disk_offset) {
-	  shared_blob->get_ref(disk_offset, disk_len);
-	  prev->length += disk_len;
-	  return;
-	}
-      }
-    }
-    it = exto.insert(it, bluestore_pextent_t(disk_offset, disk_len));
-    prev = it;
-    ++it;
-    shared_blob->get_ref(disk_offset, disk_len);
-  };
-
-  while (ito != exto.end() && sto >= ito->length) {
-    sto -= ito->length;
-    prev = ito;
-    ++ito;
-  }
-  if (ito == exto.end()) {
-    // putting data after end, just expand / push back
-    if (sto > 0) {
-      exto.emplace_back(bluestore_pextent_t::INVALID_OFFSET, sto);
-      ito = exto.end();
-      prev = ito;
-    }
-    padding = 0;
-  } else {
-    ceph_assert(!ito->is_valid()); // there can be no collision
-    ceph_assert(ito->length >= sto + len); // for at least len, starting with remainder sto
-    padding = ito->length - (sto + len); // add this much after copying
-    ito = exto.erase(ito); // cut a hole
-    if (sto > 0) {
-      ito = exto.insert(ito, bluestore_pextent_t(bluestore_pextent_t::INVALID_OFFSET, sto));
-      prev = ito;
-      ++ito;
-    }
-  }
-
-  const auto& exfrom = from.blob.get_extents();
-  auto itf = exfrom.begin();
-  uint32_t sf = start;
-  while (itf != exfrom.end() && sf >= itf->length) {
-    sf -= itf->length;
-    ++itf;
-  }
-
-  uint32_t skip_on_first = sf;
-  while (itf != exfrom.end() && len > 0) {
-    ceph_assert(itf->is_valid());
-    uint32_t to_copy = std::min<uint32_t>(itf->length - skip_on_first, len);
-    try_append(ito, itf->offset + skip_on_first, to_copy);
-    len -= to_copy;
-    skip_on_first = 0;
-    ++itf;
-  }
-  ceph_assert(len == 0);
-
-  if (padding > 0) {
-    exto.insert(ito, bluestore_pextent_t(bluestore_pextent_t::INVALID_OFFSET, padding));
-  }
-  dout(20) << __func__ << " result=" << *this << dendl;
-}
-
-// Checks if two Blobs can be joined together.
-// The important (unchecked) condition is that both Blobs belong to the same object.
-// Verifies if 'other' Blob can be deleted but its content moved to 'this' Blob.
-// Requirements:
-// 1) checksums: same type and size
-// 2) tracker: same au size
-// 3) extents: must be disjointed
-// 4) unused: ignored, will be cleared
-//
-// Returns:
-// false - Blobs are incompatible
-// true - Blobs can be merged
-//
-// Returned blob_width is a distance between 'other' Blob's blob_start() and last logical_offset
-// that can refer to 'other' Blob extents. It is used to limit iteration on ExtentMap.
-bool BlueStore::Blob::can_merge_blob(const Blob* other, uint32_t& blob_width) const
-{
-  const Blob* x = other;
-  const Blob* y = this;
-  // checksums
-  const bluestore_blob_t& xb = x->get_blob();
-  const bluestore_blob_t& yb = y->get_blob();
-  if (xb.has_csum() != yb.has_csum()) return false;
-  if (xb.has_csum()) {
-    if (xb.csum_type != yb.csum_type) return false;
-    if (xb.csum_chunk_order != yb.csum_chunk_order) return false;
-  }
-  // trackers
-  const bluestore_blob_use_tracker_t& xtr = x->get_blob_use_tracker();
-  const bluestore_blob_use_tracker_t& ytr = y->get_blob_use_tracker();
-  if (xtr.au_size != ytr.au_size) return false;
-  // unused
-  // ignore unused, we will clear it up anyway
-  // extents
-  // the success is when there is no offset that is used by both blobs
-  auto skip_empty = [&](const PExtentVector& list, PExtentVector::const_iterator& it, uint32_t& pos) {
-    while (it != list.end() && !it->is_valid()) {
-      pos += it->length;
-      ++it;
-    }
-  };
-  bool can_merge = true;
-  const PExtentVector& xe = x->get_blob().get_extents();
-  const PExtentVector& ye = y->get_blob().get_extents();
-  PExtentVector::const_iterator xi = xe.begin();
-  PExtentVector::const_iterator yi = ye.begin();
-  uint32_t xp = 0;
-  uint32_t yp = 0;
-
-  skip_empty(xe, xi, xp);
-  skip_empty(ye, yi, yp);
-
-  while (xi != xe.end() && yi != ye.end()) {
-    if (xp <= yp) {
-      if (yp < xp + xi->length) {
-	// collision
-	can_merge = false;
-	break;
-      }
-      xp += xi->length;
-      ++xi;
-      skip_empty(xe, xi, xp);
-    } else {
-      if (xp < yp + yi->length) {
-	// collision
-	can_merge = false;
-	break;
-      }
-      yp += yi->length;
-      ++yi;
-      skip_empty(ye, yi, yp);
-    }
-  }
-  if (can_merge) {
-    // scan remaining extents in x
-    while (xi != xe.end()) {
-      xp += xi->length;
-      ++xi;
-    }
-    blob_width = xp;
-  }
-  return can_merge;
-}
-
-// Merges 2 blobs together. Move extents, csum, tracker from src to dst.
-uint32_t BlueStore::Blob::merge_blob(CephContext* cct, Blob* blob_to_dissolve)
-{
-  Blob* dst = this;
-  Blob* src = blob_to_dissolve;
-  const bluestore_blob_t& src_blob = src->get_blob();
-  bluestore_blob_t& dst_blob = dst->dirty_blob();
-  dout(20) << __func__ << " to=" << *dst << " from" << *src << dendl;
-
-  // drop unused, do not recalc it, unlikely those chunks could be used in future
-  dst_blob.clear_flag(bluestore_blob_t::FLAG_HAS_UNUSED);
-  if (dst_blob.get_logical_length() < src_blob.get_logical_length()) {
-    // expand to accomodate
-    ceph_assert(!dst_blob.is_compressed());
-    dst_blob.add_tail(src_blob.get_logical_length());
-    used_in_blob.add_tail(src_blob.get_logical_length(), used_in_blob.au_size);
-  }
-  const PExtentVector& src_extents = src_blob.get_extents();
-  const PExtentVector& dst_extents = dst_blob.get_extents();
-  PExtentVector tmp_extents;
-  tmp_extents.reserve(src_extents.size() + dst_extents.size());
-
-  uint32_t csum_chunk_order = src_blob.csum_chunk_order;
-  uint32_t csum_value_size = 0;
-  const char* src_csum_ptr = nullptr;
-  char* dst_csum_ptr = nullptr;
-  if (src_blob.has_csum()) {
-    ceph_assert(src_blob.csum_type == dst_blob.csum_type);
-    ceph_assert(src_blob.csum_chunk_order == dst_blob.csum_chunk_order);
-    csum_value_size = src_blob.get_csum_value_size();
-    src_csum_ptr = src_blob.csum_data.c_str();
-    dst_csum_ptr = dst_blob.csum_data.c_str();
-  }
-  const bluestore_blob_use_tracker_t& src_tracker = src->get_blob_use_tracker();
-  bluestore_blob_use_tracker_t& dst_tracker = dst->dirty_blob_use_tracker();
-  ceph_assert(src_tracker.au_size == dst_tracker.au_size);
-  uint32_t tracker_au_size = src_tracker.au_size;
-  const uint32_t* src_tracker_aus = src_tracker.get_au_array();
-  uint32_t* dst_tracker_aus = dst_tracker.dirty_au_array();
-
-  auto skip_empty = [&](const PExtentVector& list, PExtentVector::const_iterator& it, uint32_t& pos) {
-    while (it != list.end()) {
-      if (it->is_valid()) {
-	return;
-      }
-      pos += it->length;
-      ++it;
-    }
-    pos = std::numeric_limits<uint32_t>::max();
-    return;
-  };
-
-  auto move_data = [&](uint32_t pos, uint32_t len) {
-    if (src_blob.has_csum()) {
-      // copy csum
-      ceph_assert((pos % (1 << csum_chunk_order)) == 0);
-      ceph_assert((len % (1 << csum_chunk_order)) == 0);
-      uint32_t start = p2align(pos, uint32_t(1 << csum_chunk_order));
-      uint32_t end = p2roundup(pos + len, uint32_t(1 << csum_chunk_order));
-      uint32_t item_no = start >> csum_chunk_order;
-      uint32_t item_cnt = (end - start) >> csum_chunk_order;
-      ceph_assert(dst_blob.csum_data.length() >= (item_no + item_cnt) * csum_value_size);
-      memcpy(dst_csum_ptr + item_no * csum_value_size,
-	     src_csum_ptr + item_no * csum_value_size,
-	     item_cnt * csum_value_size);
-    }
-    uint32_t start = p2align(pos, tracker_au_size) / tracker_au_size;
-    uint32_t end = p2roundup(pos + len, tracker_au_size) / tracker_au_size;
-    for (uint32_t i = start; i < end; i++) {
-      ceph_assert(i < dst_tracker.get_num_au());
-      dst_tracker_aus[i] += src_tracker_aus[i];
-    }
-  };
-
-  // Main loop creates new PExtentVector by merging src and dst PExtentVectors.
-  // It will replace dst's PExtentVector.
-  // When we process extent from dst, csum and tracer data is already in place.
-  // When we process extent from src, we need to copy csum and tracer to dst.
-
-  uint32_t src_pos = 0; //offset of next non-empty extent
-  uint32_t dst_pos = 0;
-  uint32_t pos = 0; //already processed amount
-  auto src_it = src_extents.begin(); // iterator to next non-empty extent
-  auto dst_it = dst_extents.begin();
-
-  skip_empty(src_extents, src_it, src_pos);
-  skip_empty(dst_extents, dst_it, dst_pos);
-  while (src_it != src_extents.end() || dst_it != dst_extents.end()) {
-    if (src_pos > pos) {
-      if (dst_pos > pos) {
-	// empty space
-	uint32_t m = std::min(src_pos - pos, dst_pos - pos);
-	// emit empty
-	tmp_extents.emplace_back(bluestore_pextent_t::INVALID_OFFSET, m);
-	pos += m;
-      } else {
-	// copy from dst, src must not have conflicting extent
-	ceph_assert(src_pos >= dst_pos + dst_it->length);
-	// use extent from destination
-	tmp_extents.push_back(*dst_it);
-	dst_pos += dst_it->length;
-	pos = dst_pos;
-	++dst_it;
-	skip_empty(dst_extents, dst_it, dst_pos);
-      }
-    } else {
-      // copy from src, dst must not have conflicting extent
-      ceph_assert(dst_pos >= src_pos + src_it->length);
-      // use extent from source
-      tmp_extents.push_back(*src_it);
-      // copy blob data
-      move_data(src_pos, src_it->length);
-      src_pos += src_it->length;
-      pos = src_pos;
-      ++src_it;
-      skip_empty(src_extents, src_it, src_pos);
-    }
-  }
-  if (pos < dst_blob.get_logical_length()) {
-    // this is a candidate for improvement;
-    // instead of artifically add extents, trim blob
-    tmp_extents.emplace_back(bluestore_pextent_t::INVALID_OFFSET, dst_blob.get_logical_length() - pos);
-  }
-  // now apply freshly merged tmp_extents into dst blob
-  dst_blob.dirty_extents().swap(tmp_extents);
-
-  // move BufferSpace buffers
-  while(!src->bc.buffer_map.empty()) {
-    auto buf = src->bc.buffer_map.extract(src->bc.buffer_map.cbegin());
-    buf.mapped().space = &dst->bc;
-    if (dst->bc.buffer_map.count(buf.key()) == 0) {
-      dst->bc.buffer_map.emplace(buf.key(), std::move(buf.mapped()));
-    }
-  }
-  // move BufferSpace writing
-  auto wrt_dst_it = dst->bc.writing.begin();
-  while(!src->bc.writing.empty()) {
-    Buffer& buf = src->bc.writing.front();
-    src->bc.writing.pop_front();
-    while (wrt_dst_it != dst->bc.writing.end() && wrt_dst_it->seq < buf.seq) {
-      ++wrt_dst_it;
-    }
-    dst->bc.writing.insert(wrt_dst_it, buf);
-  }
-  dout(20) << __func__ << " result=" << *dst << dendl;
-  return dst_blob.get_logical_length();
-}
-
-#undef dout_context
-#define dout_context collection->store->cct
-
-void BlueStore::Blob::finish_write(uint64_t seq)
-{
-  while (true) {
-    auto coll = get_collection();
-    BufferCacheShard *cache = coll->cache;
-    std::lock_guard l(cache->lock);
-    if (coll->cache != cache) {
-      dout(20) << __func__
-	       << " raced with sb cache update, was " << cache
-	       << ", now " << coll->cache << ", retrying"
-	       << dendl;
-      continue;
-    }
-    bc._finish_write(cache, seq);
-    break;
-  }
-}
-
-void BlueStore::Blob::split(Collection *coll, uint32_t blob_offset, Blob *r)
-{
-  dout(10) << __func__ << " 0x" << std::hex << blob_offset << std::dec
-	   << " start " << *this << dendl;
-  ceph_assert(blob.can_split());
-  ceph_assert(used_in_blob.can_split());
-  bluestore_blob_t &lb = dirty_blob();
-  bluestore_blob_t &rb = r->dirty_blob();
-
-  used_in_blob.split(
-    blob_offset,
-    &(r->used_in_blob));
-
-  lb.split(blob_offset, rb);
-  dirty_bc().split(get_cache(), blob_offset, r->dirty_bc());
-
-  dout(10) << __func__ << " 0x" << std::hex << blob_offset << std::dec
-	   << " finish " << *this << dendl;
-  dout(10) << __func__ << " 0x" << std::hex << blob_offset << std::dec
-	   << "    and " << *r << dendl;
-}
-
-#ifndef CACHE_BLOB_BL
-void BlueStore::Blob::decode(
-  bufferptr::const_iterator& p,
-  uint64_t struct_v,
-  uint64_t* sbid,
-  bool include_ref_map,
-  Collection *coll)
-{
-  denc(blob, p, struct_v);
-  if (blob.is_shared()) {
-    denc(*sbid, p);
-  }
-  if (include_ref_map) {
-    if (struct_v > 1) {
-      used_in_blob.decode(p);
-    } else {
-      used_in_blob.clear();
-      bluestore_extent_ref_map_t legacy_ref_map;
-      legacy_ref_map.decode(p);
-      if (coll) {
-        for (auto r : legacy_ref_map.ref_map) {
-          get_ref(
-            coll,
-            r.first,
-            r.second.refs * r.second.length);
-        }
-      }
-    }
-  }
-}
-#endif
-
-// Extent
-
-void BlueStore::Extent::dump(Formatter* f) const
-{
-  f->dump_unsigned("logical_offset", logical_offset);
-  f->dump_unsigned("length", length);
-  f->dump_unsigned("blob_offset", blob_offset);
-  f->dump_object("blob", *blob);
-}
-
-ostream& operator<<(ostream& out, const BlueStore::Extent& e)
-{
-  return out << std::hex << "0x" << e.logical_offset << "~" << e.length
-	     << ": 0x" << e.blob_offset << "~" << e.length << std::dec
-	     << " " << *e.blob;
-}
-
-// OldExtent
-BlueStore::OldExtent* BlueStore::OldExtent::create(CollectionRef c,
-						   uint32_t lo,
-						   uint32_t o,
-						   uint32_t l,
-						   BlobRef& b) {
-  OldExtent* oe = new OldExtent(lo, o, l, b);
-  b->put_ref(c.get(), o, l, &(oe->r));
-  oe->blob_empty = !b->is_referenced();
-  return oe;
-}
-
-// ExtentMap
-
-#undef dout_prefix
-#define dout_prefix *_dout << "bluestore.extentmap(" << this << ") "
-#undef dout_context
-#define dout_context onode->c->store->cct
-
-BlueStore::ExtentMap::ExtentMap(Onode *o, size_t inline_shard_prealloc_size)
-  : onode(o),
-    inline_bl(inline_shard_prealloc_size) {
-}
-
-void BlueStore::ExtentMap::dump(Formatter* f) const
-{
-  f->open_array_section("extents");
-
-  for (auto& e : extent_map) {
-      f->dump_object("extent", e);
-  }
-  f->close_section();
-}
-
-void BlueStore::ExtentMap::scan_shared_blobs(
-  uint64_t start, uint64_t length,
-  std::multimap<uint64_t /*blob.logical_offset*/, Blob*>& candidates)
-{
-  Collection* c = onode->c;
-  uint64_t end = start + length;
-  // last_encoded_id will be used to process each blob only once
-  // so reset them first
-  auto ep_start = seek_lextent(start);
-  for (auto ep = ep_start; ep != extent_map.end(); ++ep) {
-    // ep->logical_offset and ep->blob_start() are different
-    // ep->blob_start() allows us to include blobs that do have some empty space in the beginning
-    if (ep->blob_start() >= end) {
-      break;
-    }
-    ep->blob->last_encoded_id = -1;
-  }
-
-  // reuse, extent_map could not change
-  for (auto ep = ep_start; ep != extent_map.end(); ++ep) {
-    if (ep->blob_start() >= end) {
-      break;
-    }
-    if (ep->blob->last_encoded_id == -1) {
-      const bluestore_blob_t& blob = ep->blob->get_blob();
-      if (blob.is_shared()) {
-        // excellent time to load the blob
-        c->load_shared_blob(ep->blob->get_shared_blob());
-        if (!blob.is_compressed()) {
-          // Restrict elastic shared blobs to non-compressed blobs.
-          // Fsck cannot handle case when one shared blob contains refs to
-          // both shared and non-shared blobs.
-
-	  // todo consider change to emplace_hint
-	  candidates.emplace(ep->blob_start(), ep->blob.get());
-	}
-      }
-      // mark as processed
-      ep->blob->last_encoded_id = 0;
-    }
-  }
-}
-
-BlueStore::Blob* BlueStore::ExtentMap::find_mergable_companion(
-  Blob* blob_to_dissolve, uint32_t blob_start, uint32_t& blob_width,
-  std::multimap<uint64_t /*blob_start*/, Blob*>& candidates)
-{
-  dout(30) << __func__ << std::hex << " blob_start=0x" << blob_start << std::dec << dendl;
-  Blob* result = nullptr;
-  for (auto it = candidates.find(blob_start);
-       it != candidates.end() && it->first == blob_start;
-       ++it) {
-    dout(30) << __func__ << " trying " << it->second << dendl;
-    if (it->second->can_merge_blob(blob_to_dissolve, blob_width)) {
-      dout(20) << __func__ << " merging " << blob_to_dissolve << " to " << it->second << dendl;
-      result = it->second;
-      break;
-    }
-  }
-  return result;
-}
-
-void BlueStore::ExtentMap::reblob_extents(uint32_t blob_start, uint32_t blob_end,
-					  BlobRef from_blob, BlobRef to_blob)
-{
-  if (from_blob->is_spanning()) {
-    // Mark spanning blobs no longer spanning.
-    // If needed will be re-spanned again in reshard().
-    dout(20) << __func__ << " removing spanning blob" << dendl;
-    spanning_blob_map.erase(from_blob->id);
-    from_blob->id = -1;
-  }
-  auto prev = extent_map.end();
-  for (auto ep = seek_lextent(blob_start); ep != extent_map.end();) {
-    Extent* e = &(*ep);
-    if (e->logical_offset > blob_end) break;
-    if (e->blob == from_blob) {
-      e->blob = to_blob;
-    }
-    if (prev != extent_map.end()) {
-      if (prev->blob == e->blob &&
-	  prev->blob_offset + prev->length == e->blob_offset &&
-	  prev->logical_offset + prev->length == e->logical_offset) {
-	prev->length += e->length;
-	ep = extent_map.erase(ep);
-	// we have to manually delete Extent, otherwise memory leak
-	delete e;
-	// prev still the same
-	continue;
-      }
-    }
-    prev = ep;
-    ++ep;
-  }
-}
-
-// Convert blobs in selected range to shared blobs.
-void BlueStore::ExtentMap::make_range_shared_maybe_merge(
-  TransContext* txc, OnodeRef& onoderef, uint64_t srcoff, uint64_t length)
-{
-  ceph_assert(onoderef == onode);
-  uint64_t end = srcoff + length;
-  uint32_t dirty_range_begin = OBJECT_MAX_SIZE;
-  uint32_t dirty_range_end = 0;
-  Collection* c = onode->c;
-  BlueStore* store = c->store;
-  // load entire object; in most cases we clone entire object anyway
-  fault_range(store->db, 0, OBJECT_MAX_SIZE);
-  std::multimap<uint64_t /*blob_start*/, Blob*> candidates;
-  scan_shared_blobs(srcoff, length, candidates);
-
-  for (auto ep = seek_lextent(srcoff);
-    ep != extent_map.end(); ) {
-    auto& e = *ep;
-    if (e.logical_offset >= end) {
-      break;
-    }
-    dout(25) << __func__ << " src " << e
-	     << " bc=" << e.blob->bc << dendl;
-    const bluestore_blob_t& blob = e.blob->get_blob();
-    // make sure it is shared
-    if (!blob.is_shared()) {
-      dirty_range_begin = std::min<uint32_t>(dirty_range_begin, e.blob_start());
-      // first try to find a shared blob nearby
-      // that can accomodate extra extents
-      uint32_t blob_width; //to signal when extents end
-      dout(20) << __func__ << std::hex
-	       << " e.blob_start=" << e.blob_start()
-	       << " e.logical_offset=" << e.logical_offset
-	       << std::dec << dendl;
-      Blob* b = blob.is_compressed() ? nullptr :
-	find_mergable_companion(e.blob.get(), e.blob_start(), blob_width, candidates);
-      if (b) {
-	dout(20) << __func__ << " merging to: " << *b << " bc=" << b->bc << dendl;
-	e.blob->discard_unused_buffers(store->cct, c->cache);
-	b->discard_unused_buffers(store->cct, c->cache);
-	uint32_t b_logical_length = b->merge_blob(store->cct, e.blob.get());
-	for (auto p : blob.get_extents()) {
-	  if (p.is_valid()) {
-	    b->get_shared_blob()->get_ref(p.offset, p.length);
-	  }
-	}
-	// reblob extents might erase e
-	dirty_range_end = std::max<uint32_t>(dirty_range_end, e.blob_start() + b_logical_length);
-	uint32_t goto_logical_offset = e.logical_offset + e.length;
-	reblob_extents(e.blob_start(), e.blob_start() + blob_width,
-		       e.blob, b);
-	ep = seek_lextent(goto_logical_offset);
-	dout(20) << __func__ << " merged: " << *b << dendl;
-      } else {
-	// no candidate, has to convert to shared
-	c->make_blob_shared(store->_assign_blobid(txc), e.blob);
-	ceph_assert(e.logical_end() > 0);
-	dirty_range_end = std::max<uint32_t>(dirty_range_end, e.logical_end());
-	++ep;
-      }
-    } else {
-      c->load_shared_blob(e.blob->get_shared_blob());
-      ++ep;
-    }
-  }
-  if (dirty_range_begin < dirty_range_end) {
-    // source onode got modified in the process
-    dirty_range(dirty_range_begin, dirty_range_end - dirty_range_begin);
-    maybe_reshard(dirty_range_begin, dirty_range_end);
-    txc->write_onode(onoderef);
-  }
-}
-
-void BlueStore::ExtentMap::dup(BlueStore* b, TransContext* txc,
-  CollectionRef& c, OnodeRef& oldo, OnodeRef& newo, uint64_t& srcoff,
-  uint64_t& length, uint64_t& dstoff) {
-  //_dup_writing needs cache lock
-  BufferCacheShard* bcs = c->cache;
-  bcs->lock.lock();
-  while(bcs != c->cache) {
-    bcs->lock.unlock();
-    bcs = c->cache;
-    bcs->lock.lock();
-  }
-
-  vector<BlobRef> id_to_blob(oldo->extent_map.extent_map.size());
-  for (auto& e : oldo->extent_map.extent_map) {
-    e.blob->last_encoded_id = -1;
-  }
-
-  int n = 0;
-  uint64_t end = srcoff + length;
-  uint32_t dirty_range_begin = 0;
-  uint32_t dirty_range_end = 0;
-  bool src_dirty = false;
-  for (auto ep = oldo->extent_map.seek_lextent(srcoff);
-    ep != oldo->extent_map.extent_map.end();
-    ++ep) {
-    auto& e = *ep;
-    if (e.logical_offset >= end) {
-      break;
-    }
-    dout(20) << __func__ << "  src " << e << dendl;
-    BlobRef cb;
-    bool blob_duped = true;
-    if (e.blob->last_encoded_id >= 0) {
-      cb = id_to_blob[e.blob->last_encoded_id];
-      blob_duped = false;
-    } else {
-      // dup the blob
-      const bluestore_blob_t& blob = e.blob->get_blob();
-      // make sure it is shared
-      if (!blob.is_shared()) {
-        c->make_blob_shared(b->_assign_blobid(txc), e.blob);
-	if (!src_dirty) {
-          src_dirty = true;
-          dirty_range_begin = e.logical_offset;
-	}
-        ceph_assert(e.logical_end() > 0);
-        // -1 to exclude next potential shard
-        dirty_range_end = e.logical_end() - 1;
-      } else {
-        c->load_shared_blob(e.blob->get_shared_blob());
-      }
-      cb = c->new_blob();
-      e.blob->last_encoded_id = n;
-      id_to_blob[n] = cb;
-      e.blob->dup(*cb);
-      // By default do not copy buffers to clones, and let them read data by themselves.
-      // The exception are 'writing' buffers, which are not yet stable on device.
-      bool some_copied = e.blob->bc._dup_writing(cb->get_cache(), &cb->bc);
-      if (some_copied) {
-	// Pretend we just wrote those buffers;
-	// we need to get _finish_write called, so we can clear then from writing list.
-	// Otherwise it will be stuck until someone does write-op on clone.
-	txc->blobs_written.insert(cb);
-      }
-
-      // bump the extent refs on the copied blob's extents
-      for (auto p : blob.get_extents()) {
-        if (p.is_valid()) {
-          e.blob->get_shared_blob()->get_ref(p.offset, p.length);
-        }
-      }
-      txc->write_shared_blob(e.blob->get_shared_blob());
-      dout(20) << __func__ << "    new " << *cb << dendl;
-    }
-
-    int skip_front, skip_back;
-    if (e.logical_offset < srcoff) {
-      skip_front = srcoff - e.logical_offset;
-    } else {
-      skip_front = 0;
-    }
-    if (e.logical_end() > end) {
-      skip_back = e.logical_end() - end;
-    } else {
-      skip_back = 0;
-    }
-
-    Extent* ne = new Extent(e.logical_offset + skip_front + dstoff - srcoff,
-      e.blob_offset + skip_front, e.length - skip_front - skip_back, cb);
-    newo->extent_map.extent_map.insert(*ne);
-    ne->blob->get_ref(c.get(), ne->blob_offset, ne->length);
-    // fixme: we may leave parts of new blob unreferenced that could
-    // be freed (relative to the shared_blob).
-    txc->statfs_delta.stored() += ne->length;
-    if (e.blob->get_blob().is_compressed()) {
-      txc->statfs_delta.compressed_original() += ne->length;
-      if (blob_duped) {
-        txc->statfs_delta.compressed() +=
-          cb->get_blob().get_compressed_payload_length();
-      }
-    }
-    dout(20) << __func__ << "  dst " << *ne << dendl;
-    ++n;
-  }
-  if (src_dirty) {
-    oldo->extent_map.dirty_range(dirty_range_begin,
-      dirty_range_end - dirty_range_begin);
-    txc->write_onode(oldo);
-  }
-  txc->write_onode(newo);
-
-  if (dstoff + length > newo->onode.size) {
-    newo->onode.size = dstoff + length;
-  }
-  newo->extent_map.dirty_range(dstoff, length);
-  //_dup_writing needs cache lock
-  bcs->lock.unlock();
-}
-
-void BlueStore::ExtentMap::dup_esb(BlueStore* b, TransContext* txc,
-  CollectionRef& c, OnodeRef& oldo, OnodeRef& newo, uint64_t& srcoff,
-  uint64_t& length, uint64_t& dstoff) {
-  ceph_assert(onode == oldo);
-  ceph_assert(onode->c == c);
-  BufferCacheShard* bcs = c->cache;
-  bcs->lock.lock();
-  while(bcs != c->cache) {
-    bcs->lock.unlock();
-    bcs = c->cache;
-    bcs->lock.lock();
-  }
-
-  dout(25) << __func__ << " start oldo=" << dendl;
-  _dump_onode<25>(onode->c->store->cct, *oldo);
-  dout(25) << __func__ << " start newo=" << dendl;
-  _dump_onode<25>(onode->c->store->cct, *newo);
-
-  make_range_shared_maybe_merge(txc, oldo, srcoff, length);
-  vector<BlobRef> id_to_blob(extent_map.size());
-  for (auto& e : extent_map) {
-    e.blob->last_encoded_id = -1;
-  }
-
-  int n = 0;
-  uint64_t end = srcoff + length;
-  uint32_t dirty_range_begin = 0;
-  uint32_t dirty_range_end = 0;
-  bool src_dirty = false;
-  for (auto ep = seek_lextent(srcoff); ep != extent_map.end(); ++ep) {
-    auto& e = *ep;
-    if (e.logical_offset >= end) {
-      break;
-    }
-    dout(20) << __func__ << "  src " << e << dendl;
-    BlobRef cb;
-    bool blob_duped = true;
-    if (e.blob->last_encoded_id >= 0) {
-      cb = id_to_blob[e.blob->last_encoded_id];
-      blob_duped = false;
-    } else {
-      // dup the blob
-      const bluestore_blob_t& blob = e.blob->get_blob();
-      ceph_assert(blob.is_shared());
-      ceph_assert(e.blob->is_shared_loaded());
-      ceph_assert(!blob.has_unused());
-      cb = c->new_blob();
-      e.blob->last_encoded_id = n;
-      id_to_blob[n] = cb;
-      ceph_assert(ep->blob_start() < end);
-      // dup entire blob or dup parts only
-      if (blob.is_compressed()) {
-	// copy whole blob, but without used_in_blob
-	cb->dup(*e.blob, false);
-      } else if (e.blob_start() >= srcoff && e.blob_end() <= end) {
-	// copy whole blob, including used_in_blob
-	cb->dup(*e.blob, true);
-      } else {
-	// we must copy source blob diligently region-by-region
-	// initialize shared_blob
-	cb->dirty_blob().set_flag(bluestore_blob_t::FLAG_SHARED);
-	cb->set_shared_blob(e.blob->get_shared_blob());
-      }
-      // By default do not copy buffers to clones, and let them read data by themselves.
-      // The exception are 'writing' buffers, which are not yet stable on device.
-      bool some_copied = e.blob->bc._dup_writing(cb->get_cache(), &cb->bc);
-      if (some_copied) {
-	// Pretend we just wrote those buffers;
-	// we need to get _finish_write called, so we can clear then from writing list.
-	// Otherwise it will be stuck until someone does write-op on the clone.
-	txc->blobs_written.insert(cb);
-      }
-
-      txc->write_shared_blob(e.blob->get_shared_blob());
-      dout(20) << __func__ << "    new " << *cb << dendl;
-    }
-
-    int skip_front, skip_back;
-    if (e.logical_offset < srcoff) {
-      skip_front = srcoff - e.logical_offset;
-    } else {
-      skip_front = 0;
-    }
-    if (e.logical_end() > end) {
-      skip_back = e.logical_end() - end;
-    } else {
-      skip_back = 0;
-    }
-
-    Extent* ne = new Extent(e.logical_offset + skip_front + dstoff - srcoff,
-      e.blob_offset + skip_front, e.length - skip_front - skip_back, cb);
-    newo->extent_map.extent_map.insert(*ne);
-    if (e.blob->get_blob().is_compressed()) {
-      // blob itself was copied, but used_in_blob was not
-      cb->get_ref(c.get(), e.blob_offset + skip_front, e.length - skip_front - skip_back);
-    } else
-      if (e.blob_start() >= srcoff && e.blob_end() <= end) {
-      // blob already copied
-    } else {
-      // copy part
-      uint32_t min_release_size = e.blob->get_blob().get_release_size(c->store->min_alloc_size);
-      cb->copy_from(b->cct, *e.blob, min_release_size,
-		    e.blob_offset + skip_front, e.length - skip_front - skip_back);
-    }
-
-    // fixme: we may leave parts of new blob unreferenced that could
-    // be freed (relative to the shared_blob).
-    txc->statfs_delta.stored() += ne->length;
-    if (e.blob->get_blob().is_compressed()) {
-      txc->statfs_delta.compressed_original() += ne->length;
-      if (blob_duped) {
-        txc->statfs_delta.compressed() +=
-          cb->get_blob().get_compressed_payload_length();
-      }
-    }
-    dout(20) << __func__ << "  dst " << *ne << dendl;
-    ++n;
-  }
-  if (src_dirty) {
-    dirty_range(dirty_range_begin, dirty_range_end - dirty_range_begin);
-    txc->write_onode(oldo);
-  }
-
-  if (dstoff + length > newo->onode.size) {
-    newo->onode.size = dstoff + length;
-  }
-  newo->extent_map.dirty_range(dstoff, length);
-  newo->extent_map.maybe_reshard(dstoff, dstoff + length);
-  txc->write_onode(newo);
-  dout(25) << __func__ << " end oldo=" << dendl;
-  _dump_onode<25>(onode->c->store->cct, *oldo);
-  dout(25) << __func__ << " end newo=" << dendl;
-  _dump_onode<25>(onode->c->store->cct, *newo);
-  bcs->lock.unlock();
-}
-
-void BlueStore::ExtentMap::update(KeyValueDB::Transaction t,
-                                  bool force)
-{
-  auto cct = onode->c->store->cct; //used by dout
-  dout(20) << __func__ << " " << onode->oid << (force ? " force" : "") << dendl;
-  if (onode->onode.extent_map_shards.empty()) {
-    if (inline_bl.length() == 0) {
-      unsigned n;
-      // we need to encode inline_bl to measure encoded length
-      bool never_happen = encode_some(0, OBJECT_MAX_SIZE, inline_bl, &n);
-      inline_bl.reassign_to_mempool(mempool::mempool_bluestore_inline_bl);
-      ceph_assert(!never_happen);
-      size_t len = inline_bl.length();
-      dout(20) << __func__ << "  inline shard " << len << " bytes from " << n
-	       << " extents" << dendl;
-      if (!force && len > cct->_conf->bluestore_extent_map_shard_max_size) {
-	request_reshard(0, OBJECT_MAX_SIZE);
-	return;
-      }
-    }
-    // will persist in the onode key.
-  } else {
-    // pending shard update
-    struct dirty_shard_t {
-      Shard *shard;
-      bufferlist bl;
-      dirty_shard_t(Shard *s) : shard(s) {}
-    };
-    vector<dirty_shard_t> encoded_shards;
-    // allocate slots for all shards in a single call instead of
-    // doing multiple allocations - one per each dirty shard
-    encoded_shards.reserve(shards.size());
-
-    auto p = shards.begin();
-    auto prev_p = p;
-    while (p != shards.end()) {
-      ceph_assert(p->shard_info->offset >= prev_p->shard_info->offset);
-      auto n = p;
-      ++n;
-      if (p->dirty) {
-	uint32_t endoff;
-	if (n == shards.end()) {
-	  endoff = OBJECT_MAX_SIZE;
-	} else {
-	  endoff = n->shard_info->offset;
-	}
-	encoded_shards.emplace_back(dirty_shard_t(&(*p)));
-        bufferlist& bl = encoded_shards.back().bl;
-	if (encode_some(p->shard_info->offset, endoff - p->shard_info->offset,
-			bl, &p->extents)) {
-	  if (force) {
-	    _dump_extent_map<-1>(cct, *this);
-	    derr << __func__ << "  encode_some needs reshard" << dendl;
-	    ceph_assert(!force);
-	  }
-	}
-        size_t len = bl.length();
-
-	dout(20) << __func__ << "  shard 0x" << std::hex
-		 << p->shard_info->offset << std::dec << " is " << len
-		 << " bytes (was " << p->shard_info->bytes << ") from "
-		 << p->extents << " extents" << dendl;
-
-        if (!force) {
-	  if (len > cct->_conf->bluestore_extent_map_shard_max_size) {
-	    // we are big; reshard ourselves
-	    request_reshard(p->shard_info->offset, endoff);
-	  }
-	  // avoid resharding the trailing shard, even if it is small
-	  else if (n != shards.end() &&
-		   len < g_conf()->bluestore_extent_map_shard_min_size) {
-            ceph_assert(endoff != OBJECT_MAX_SIZE);
-	    if (p == shards.begin()) {
-	      // we are the first shard, combine with next shard
-	      request_reshard(p->shard_info->offset, endoff + 1);
-	    } else {
-	      // combine either with the previous shard or the next,
-	      // whichever is smaller
-	      if (prev_p->shard_info->bytes > n->shard_info->bytes) {
-		request_reshard(p->shard_info->offset, endoff + 1);
-	      } else {
-		request_reshard(prev_p->shard_info->offset, endoff);
-	      }
-	    }
-	  }
-        }
-      }
-      prev_p = p;
-      p = n;
-    }
-    if (needs_reshard()) {
-      return;
-    }
-
-    // schedule DB update for dirty shards
-    string key;
-    for (auto& it : encoded_shards) {
-      dout(20) << __func__ << "  encoding key for shard 0x" << std::hex
-	       << it.shard->shard_info->offset << std::dec << dendl;
-      it.shard->dirty = false;
-      it.shard->shard_info->bytes = it.bl.length();
-      generate_extent_shard_key_and_apply(
-	onode->key,
-	it.shard->shard_info->offset,
-	&key,
-        [&](const string& final_key) {
-          t->set(PREFIX_OBJ, final_key, it.bl);
-        }
-      );
-    }
-  }
-}
-
-bid_t BlueStore::ExtentMap::allocate_spanning_blob_id()
-{
-  if (spanning_blob_map.empty())
-    return 0;
-  bid_t bid = spanning_blob_map.rbegin()->first + 1;
-  // bid is valid and available.
-  if (bid >= 0)
-    return bid;
-  // Find next unused bid;
-  bid = rand() % (numeric_limits<bid_t>::max() + 1);
-  const auto begin_bid = bid;
-  do {
-    if (!spanning_blob_map.count(bid))
-      return bid;
-    else {
-      bid++;
-      if (bid < 0) bid = 0;
-    }
-  } while (bid != begin_bid);
-  auto cct = onode->c->store->cct; // used by dout
-  _dump_onode<0>(cct, *onode);
-  ceph_abort_msg("no available blob id");
-}
-
-void BlueStore::ExtentMap::reshard(
-  KeyValueDB *db,
-  KeyValueDB::Transaction t)
-{
-  auto cct = onode->c->store->cct; // used by dout
-
-  dout(10) << __func__ << " 0x[" << std::hex << needs_reshard_begin << ","
-	   << needs_reshard_end << ")" << std::dec
-	   << " of " << onode->onode.extent_map_shards.size()
-	   << " shards on " << onode->oid << dendl;
-  for (auto& p : spanning_blob_map) {
-    dout(20) << __func__ << "   spanning blob " << p.first << " " << *p.second
-	     << dendl;
-  }
-  // determine shard index range
-  unsigned si_begin = 0, si_end = 0;
-  if (!shards.empty()) {
-    while (si_begin + 1 < shards.size() &&
-	   shards[si_begin + 1].shard_info->offset <= needs_reshard_begin) {
-      ++si_begin;
-    }
-    needs_reshard_begin = shards[si_begin].shard_info->offset;
-    for (si_end = si_begin; si_end < shards.size(); ++si_end) {
-      if (shards[si_end].shard_info->offset >= needs_reshard_end) {
-	needs_reshard_end = shards[si_end].shard_info->offset;
-	break;
-      }
-    }
-    if (si_end == shards.size()) {
-      needs_reshard_end = OBJECT_MAX_SIZE;
-    }
-    dout(20) << __func__ << "   shards [" << si_begin << "," << si_end << ")"
-	     << " over 0x[" << std::hex << needs_reshard_begin << ","
-	     << needs_reshard_end << ")" << std::dec << dendl;
-  } else {
-    // When sharding is not applied yet, it is an error to request reshard on range.
-    // The problem is that reshard() function will not touch any extent outside the range.
-    // Thus initial reshard() must encompass whole object.
-    needs_reshard_begin = 0;
-    needs_reshard_end = OBJECT_MAX_SIZE;
-  }
-
-  fault_range(db, needs_reshard_begin, (needs_reshard_end - needs_reshard_begin));
-
-  // we may need to fault in a larger interval later must have all
-  // referring extents for spanning blobs loaded in order to have
-  // accurate use_tracker values.
-  uint32_t spanning_scan_begin = needs_reshard_begin;
-  uint32_t spanning_scan_end = needs_reshard_end;
-
-  // remove old keys
-  string key;
-  for (unsigned i = si_begin; i < si_end; ++i) {
-    generate_extent_shard_key_and_apply(
-      onode->key, shards[i].shard_info->offset, &key,
-      [&](const string& final_key) {
-	t->rmkey(PREFIX_OBJ, final_key);
-      }
-      );
-  }
-
-  // calculate average extent size
-  unsigned bytes = 0;
-  unsigned extents = 0;
-  if (onode->onode.extent_map_shards.empty()) {
-    bytes = inline_bl.length();
-    extents = extent_map.size();
-  } else {
-    for (unsigned i = si_begin; i < si_end; ++i) {
-      bytes += shards[i].shard_info->bytes;
-      extents += shards[i].extents;
-    }
-  }
-  unsigned target = cct->_conf->bluestore_extent_map_shard_target_size;
-  unsigned slop = target *
-    cct->_conf->bluestore_extent_map_shard_target_size_slop;
-  unsigned extent_avg = bytes / std::max(1u, extents);
-  dout(20) << __func__ << "  extent_avg " << extent_avg << ", target " << target
-	   << ", slop " << slop << dendl;
-
-  // reshard
-  unsigned estimate = 0;
-  unsigned offset = needs_reshard_begin;
-  vector<bluestore_onode_t::shard_info> new_shard_info;
-  unsigned max_blob_end = 0;
-  Extent dummy(needs_reshard_begin);
-  for (auto e = extent_map.lower_bound(dummy);
-       e != extent_map.end();
-       ++e) {
-    if (e->logical_offset >= needs_reshard_end) {
-      break;
-    }
-    dout(30) << " extent " << *e << dendl;
-
-    // disfavor shard boundaries that span a blob
-    bool would_span = (e->logical_offset < max_blob_end) || e->blob_offset;
-    if (estimate &&
-	estimate + extent_avg > target + (would_span ? slop : 0)) {
-      // new shard
-      if (offset == needs_reshard_begin) {
-	new_shard_info.emplace_back(bluestore_onode_t::shard_info());
-	new_shard_info.back().offset = offset;
-	dout(20) << __func__ << "  new shard 0x" << std::hex << offset
-                 << std::dec << dendl;
-      }
-      offset = e->logical_offset;
-      new_shard_info.emplace_back(bluestore_onode_t::shard_info());
-      new_shard_info.back().offset = offset;
-      dout(20) << __func__ << "  new shard 0x" << std::hex << offset
-	       << std::dec << dendl;
-      estimate = 0;
-    }
-    estimate += extent_avg;
-    unsigned bs = e->blob_start();
-    if (bs < spanning_scan_begin) {
-      spanning_scan_begin = bs;
-    }
-    uint32_t be = e->blob_end();
-    if (be > max_blob_end) {
-      max_blob_end = be;
-    }
-    if (be > spanning_scan_end) {
-      spanning_scan_end = be;
-    }
-  }
-  if (new_shard_info.empty() && (si_begin > 0 ||
-				 si_end < shards.size())) {
-    // we resharded a partial range; we must produce at least one output
-    // shard
-    new_shard_info.emplace_back(bluestore_onode_t::shard_info());
-    new_shard_info.back().offset = needs_reshard_begin;
-    dout(20) << __func__ << "  new shard 0x" << std::hex << needs_reshard_begin
-	     << std::dec << " (singleton degenerate case)" << dendl;
-  }
-
-  auto& sv = onode->onode.extent_map_shards;
-  dout(20) << __func__ << "  new " << new_shard_info << dendl;
-  dout(20) << __func__ << "  old " << sv << dendl;
-  if (sv.empty()) {
-    // no old shards to keep
-    sv.swap(new_shard_info);
-    init_shards(true, true);
-  } else {
-    // splice in new shards
-    sv.erase(sv.begin() + si_begin, sv.begin() + si_end);
-    shards.erase(shards.begin() + si_begin, shards.begin() + si_end);
-    sv.insert(
-      sv.begin() + si_begin,
-      new_shard_info.begin(),
-      new_shard_info.end());
-    shards.insert(shards.begin() + si_begin, new_shard_info.size(), Shard());
-    si_end = si_begin + new_shard_info.size();
-
-    ceph_assert(sv.size() == shards.size());
-
-    // note that we need to update every shard_info of shards here,
-    // as sv might have been totally re-allocated above
-    for (unsigned i = 0; i < shards.size(); i++) {
-      shards[i].shard_info = &sv[i];
-    }
-
-    // mark newly added shards as dirty
-    for (unsigned i = si_begin; i < si_end; ++i) {
-      shards[i].loaded = true;
-      shards[i].dirty = true;
-    }
-  }
-  dout(20) << __func__ << "  fin " << sv << dendl;
-  inline_bl.clear();
-
-  if (sv.empty()) {
-    // no more shards; unspan all previously spanning blobs
-    auto p = spanning_blob_map.begin();
-    while (p != spanning_blob_map.end()) {
-      p->second->id = -1;
-      dout(30) << __func__ << " un-spanning " << *p->second << dendl;
-      p = spanning_blob_map.erase(p);
-    }
-  } else {
-    // identify new spanning blobs
-    dout(20) << __func__ << " checking spanning blobs 0x[" << std::hex
-	     << spanning_scan_begin << "," << spanning_scan_end << ")" << dendl;
-    if (spanning_scan_begin < needs_reshard_begin) {
-      fault_range(db, spanning_scan_begin,
-		  needs_reshard_begin - spanning_scan_begin);
-    }
-    if (spanning_scan_end > needs_reshard_end) {
-      fault_range(db, needs_reshard_end,
-		  spanning_scan_end - needs_reshard_end);
-    }
-    auto sp = sv.begin() + si_begin;
-    auto esp = sv.end();
-    unsigned shard_start = sp->offset;
-    unsigned shard_end;
-    ++sp;
-    if (sp == esp) {
-      shard_end = OBJECT_MAX_SIZE;
-    } else {
-      shard_end = sp->offset;
-    }
-    Extent dummy(needs_reshard_begin);
-
-    bool was_too_many_blobs_check = false;
-    auto too_many_blobs_threshold =
-      g_conf()->bluestore_debug_too_many_blobs_threshold;
-    auto& dumped_onodes = onode->c->onode_space.cache->dumped_onodes;
-    decltype(onode->c->onode_space.cache->dumped_onodes)::value_type* oid_slot = nullptr;
-    decltype(onode->c->onode_space.cache->dumped_onodes)::value_type* oldest_slot = nullptr;
-
-    for (auto e = extent_map.lower_bound(dummy); e != extent_map.end(); ++e) {
-      if (e->logical_offset >= needs_reshard_end) {
-	break;
-      }
-      dout(30) << " extent " << *e << dendl;
-      while (e->logical_offset >= shard_end) {
-	shard_start = shard_end;
-	ceph_assert(sp != esp);
-	++sp;
-	if (sp == esp) {
-	  shard_end = OBJECT_MAX_SIZE;
-	} else {
-	  shard_end = sp->offset;
-	}
-	dout(30) << __func__ << "  shard 0x" << std::hex << shard_start
-		 << " to 0x" << shard_end << std::dec << dendl;
-      }
-
-      if (e->blob_escapes_range(shard_start, shard_end - shard_start)) {
-	if (!e->blob->is_spanning()) {
-	  // We have two options: (1) split the blob into pieces at the
-	  // shard boundaries (and adjust extents accordingly), or (2)
-	  // mark it spanning.  We prefer to cut the blob if we can.  Note that
-	  // we may have to split it multiple times--potentially at every
-	  // shard boundary.
-	  bool must_span = false;
-	  BlobRef b = e->blob;
-	  if (b->can_split()) {
-	    uint32_t bstart = e->blob_start();
-	    uint32_t bend = e->blob_end();
-	    for (const auto& sh : shards) {
-	      if (bstart < sh.shard_info->offset &&
-		  bend > sh.shard_info->offset) {
-		uint32_t blob_offset = sh.shard_info->offset - bstart;
-		if (b->can_split_at(blob_offset)) {
-		  dout(20) << __func__ << "    splitting blob, bstart 0x"
-			   << std::hex << bstart << " blob_offset 0x"
-			   << blob_offset << std::dec << " " << *b << dendl;
-		  b = split_blob(b, blob_offset, sh.shard_info->offset);
-		  // switch b to the new right-hand side, in case it
-		  // *also* has to get split.
-		  bstart += blob_offset;
-		  onode->c->store->logger->inc(l_bluestore_blob_split);
-		} else {
-		  must_span = true;
-		  break;
-		}
-	      }
-	    }
-	  } else {
-	    must_span = true;
-	  }
-	  if (must_span) {
-            auto bid = allocate_spanning_blob_id();
-            b->id = bid;
-	    spanning_blob_map[b->id] = b;
-	    dout(20) << __func__ << "    adding spanning " << *b << dendl;
-	    if (!was_too_many_blobs_check &&
-	      too_many_blobs_threshold &&
-	      spanning_blob_map.size() >= size_t(too_many_blobs_threshold)) {
-
-	      was_too_many_blobs_check = true;
-	      for (size_t i = 0; i < dumped_onodes.size(); ++i) {
-		if (dumped_onodes[i].first == onode->oid) {
-		  oid_slot = &dumped_onodes[i];
-		  break;
-		}
-		if (!oldest_slot || (oldest_slot &&
-		    dumped_onodes[i].second < oldest_slot->second)) {
-		  oldest_slot = &dumped_onodes[i];
-		}
-	      }
-	    }
-	  }
-	}
-      } else {
-	if (e->blob->is_spanning()) {
-	  spanning_blob_map.erase(e->blob->id);
-	  e->blob->id = -1;
-	  dout(30) << __func__ << "    un-spanning " << *e->blob << dendl;
-	}
-      }
-    }
-    bool do_dump = (!oid_slot && was_too_many_blobs_check) ||
-      (oid_slot &&
-	(mono_clock::now() - oid_slot->second >= make_timespan(5 * 60)));
-    if (do_dump) {
-      dout(0) << __func__
-	      << " spanning blob count exceeds threshold, "
-	      << spanning_blob_map.size() << " spanning blobs"
-	      << dendl;
-      _dump_onode<0>(cct, *onode);
-      if (oid_slot) {
-	oid_slot->second = mono_clock::now();
-      } else {
-	ceph_assert(oldest_slot);
-	oldest_slot->first = onode->oid;
-	oldest_slot->second = mono_clock::now();
-      }
-    }
-  }
-
-  clear_needs_reshard();
-}
-
-bool BlueStore::ExtentMap::encode_some(
-  uint32_t offset,
-  uint32_t length,
-  bufferlist& bl,
-  unsigned *pn)
-{
-  Extent dummy(offset);
-  auto start = extent_map.lower_bound(dummy);
-  uint32_t end = offset + length;
-
-  __u8 struct_v = 2; // Version 2 differs from v1 in blob's ref_map
-                     // serialization only. Hence there is no specific
-                     // handling at ExtentMap level.
-
-  unsigned n = 0;
-  size_t bound = 0;
-  bool must_reshard = false;
-  for (auto p = start;
-       p != extent_map.end() && p->logical_offset < end;
-       ++p, ++n) {
-    ceph_assert(p->logical_offset >= offset);
-    p->blob->last_encoded_id = -1;
-    if (!p->blob->is_spanning() && p->blob_escapes_range(offset, length)) {
-      dout(30) << __func__ << " 0x" << std::hex << offset << "~" << length
-	       << std::dec << " hit new spanning blob " << *p << dendl;
-      request_reshard(p->blob_start(), p->blob_end());
-      must_reshard = true;
-    }
-    if (!must_reshard) {
-      denc_varint(0, bound); // blobid
-      denc_varint(0, bound); // logical_offset
-      denc_varint(0, bound); // len
-      denc_varint(0, bound); // blob_offset
-
-      p->blob->bound_encode(
-        bound,
-        struct_v,
-        p->blob->get_sbid(),
-        false);
-    }
-  }
-  if (must_reshard) {
-    return true;
-  }
-
-  denc(struct_v, bound);
-  denc_varint(0, bound); // number of extents
-
-  {
-    auto app = bl.get_contiguous_appender(bound);
-    denc(struct_v, app);
-    denc_varint(n, app);
-    if (pn) {
-      *pn = n;
-    }
-
-    n = 0;
-    uint64_t pos = 0;
-    uint64_t prev_len = 0;
-    for (auto p = start;
-	 p != extent_map.end() && p->logical_offset < end;
-	 ++p, ++n) {
-      unsigned blobid;
-      bool include_blob = false;
-      if (p->blob->is_spanning()) {
-	blobid = p->blob->id << BLOBID_SHIFT_BITS;
-	blobid |= BLOBID_FLAG_SPANNING;
-      } else if (p->blob->last_encoded_id < 0) {
-	p->blob->last_encoded_id = n + 1;  // so it is always non-zero
-	include_blob = true;
-	blobid = 0;  // the decoder will infer the id from n
-      } else {
-	blobid = p->blob->last_encoded_id << BLOBID_SHIFT_BITS;
-      }
-      if (p->logical_offset == pos) {
-	blobid |= BLOBID_FLAG_CONTIGUOUS;
-      }
-      if (p->blob_offset == 0) {
-	blobid |= BLOBID_FLAG_ZEROOFFSET;
-      }
-      if (p->length == prev_len) {
-	blobid |= BLOBID_FLAG_SAMELENGTH;
-      } else {
-	prev_len = p->length;
-      }
-      denc_varint(blobid, app);
-      if ((blobid & BLOBID_FLAG_CONTIGUOUS) == 0) {
-	denc_varint_lowz(p->logical_offset - pos, app);
-      }
-      if ((blobid & BLOBID_FLAG_ZEROOFFSET) == 0) {
-	denc_varint_lowz(p->blob_offset, app);
-      }
-      if ((blobid & BLOBID_FLAG_SAMELENGTH) == 0) {
-	denc_varint_lowz(p->length, app);
-      }
-      pos = p->logical_end();
-      if (include_blob) {
-	p->blob->encode(app, struct_v, p->blob->get_sbid(), false);
-      }
-    }
-  }
-  /*derr << __func__ << bl << dendl;
-  derr << __func__ << ":";
-  bl.hexdump(*_dout);
-  *_dout << dendl;
-  */
-  return false;
-}
-
-/////////////////// BlueStore::ExtentMap::DecoderExtent ///////////
-void BlueStore::ExtentMap::ExtentDecoder::decode_extent(
-  Extent* le,
-  __u8 struct_v,
-  bptr_c_it_t& p,
-  Collection* c)
-{
-  uint64_t blobid;
-  denc_varint(blobid, p);
-  if ((blobid & BLOBID_FLAG_CONTIGUOUS) == 0) {
-    uint64_t gap;
-    denc_varint_lowz(gap, p);
-    pos += gap;
-  }
-  le->logical_offset = pos;
-  if ((blobid & BLOBID_FLAG_ZEROOFFSET) == 0) {
-    denc_varint_lowz(le->blob_offset, p);
-  } else {
-    le->blob_offset = 0;
-  }
-  if ((blobid & BLOBID_FLAG_SAMELENGTH) == 0) {
-    denc_varint_lowz(prev_len, p);
-  }
-  le->length = prev_len;
-  if (blobid & BLOBID_FLAG_SPANNING) {
-    consume_blobid(le, true, blobid >> BLOBID_SHIFT_BITS);
-  } else {
-    blobid >>= BLOBID_SHIFT_BITS;
-    if (blobid) {
-      consume_blobid(le, false, blobid - 1);
-    } else {
-      // dummy onodes might not have collections, we need a check for it.
-      BlobRef b = c ? c->new_blob() : new Blob(nullptr);
-      uint64_t sbid = 0;
-      b->decode(p, struct_v, &sbid, false, c);
-      consume_blob(le, extent_pos, sbid, b);
-    }
-  }
-  pos += prev_len;
-  ++extent_pos;
-}
-
-unsigned BlueStore::ExtentMap::ExtentDecoder::decode_some(
-  const bufferlist& bl, Collection* c)
-{
-  __u8 struct_v;
-  uint32_t num;
-
-  ceph_assert(bl.get_num_buffers() <= 1);
-  auto p = bl.front().begin_deep();
-  denc(struct_v, p);
-  // Version 2 differs from v1 in blob's ref_map
-  // serialization only. Hence there is no specific
-  // handling at ExtentMap level below.
-  ceph_assert(struct_v == 1 || struct_v == 2);
-  denc_varint(num, p);
-
-  extent_pos = 0;
-  while (!p.end()) {
-    Extent* le = get_next_extent();
-    decode_extent(le, struct_v, p, c);
-    add_extent(le);
-  }
-  ceph_assert(extent_pos == num);
-  return num;
-}
-
-void BlueStore::ExtentMap::ExtentDecoder::decode_spanning_blobs(
-  bptr_c_it_t& p, Collection* c)
-{
-  __u8 struct_v;
-  denc(struct_v, p);
-  // Version 2 differs from v1 in blob's ref_map
-  // serialization only. Hence there is no specific
-  // handling at ExtentMap level.
-  ceph_assert(struct_v == 1 || struct_v == 2);
-
-  unsigned n;
-  denc_varint(n, p);
-  while (n--) {
-    BlobRef b = c ? c->new_blob() : new Blob(nullptr);
-    denc_varint(b->id, p);
-    uint64_t sbid = 0;
-    b->decode(p, struct_v, &sbid, true, c);
-    consume_spanning_blob(sbid, b);
-  }
-}
-
-/////////////////// BlueStore::ExtentMap::DecoderExtentFull ///////////
-void BlueStore::ExtentMap::ExtentDecoderFull::consume_blobid(
-  BlueStore::Extent* le, bool spanning, uint64_t blobid) {
-  ceph_assert(le);
-  if (spanning) {
-    le->assign_blob(extent_map.get_spanning_blob(blobid));
-  } else {
-    ceph_assert(blobid < blobs.size());
-    le->assign_blob(blobs[blobid]);
-    // we build ref_map dynamically for non-spanning blobs
-    le->blob->get_ref(
-      extent_map.onode->c,
-      le->blob_offset,
-      le->length);
-  }
-}
-
-void BlueStore::ExtentMap::ExtentDecoderFull::consume_blob(
-  BlueStore::Extent* le, uint64_t extent_no, uint64_t sbid, BlobRef b) {
-  ceph_assert(le);
-  blobs.resize(extent_no + 1);
-  blobs[extent_no] = b;
-  extent_map.onode->c->open_shared_blob(sbid, b);
-  le->assign_blob(b);
-  le->blob->get_ref(
-    extent_map.onode->c,
-    le->blob_offset,
-    le->length);
-}
-
-void BlueStore::ExtentMap::ExtentDecoderFull::consume_spanning_blob(
-  uint64_t sbid, BlueStore::BlobRef b) {
-  extent_map.spanning_blob_map[b->id] = b;
-  extent_map.onode->c->open_shared_blob(sbid, b);
-}
-
-BlueStore::Extent* BlueStore::ExtentMap::ExtentDecoderFull::get_next_extent()
-{
-  return new Extent();
-}
-
-void BlueStore::ExtentMap::ExtentDecoderFull::add_extent(BlueStore::Extent* le)
-{
-  extent_map.extent_map.insert(*le);
-}
-
-unsigned BlueStore::ExtentMap::decode_some(bufferlist& bl)
-{
-  ExtentDecoderFull edecoder(*this);
-  unsigned n = edecoder.decode_some(bl, onode->c);
-  return n;
-}
-
-void BlueStore::ExtentMap::bound_encode_spanning_blobs(size_t& p)
-{
-  // Version 2 differs from v1 in blob's ref_map
-  // serialization only. Hence there is no specific
-  // handling at ExtentMap level.
-  __u8 struct_v = 2;
-
-  denc(struct_v, p);
-  denc_varint((uint32_t)0, p);
-  size_t key_size = 0;
-  denc_varint((uint32_t)0, key_size);
-  p += spanning_blob_map.size() * key_size;
-  for (const auto& i : spanning_blob_map) {
-    i.second->bound_encode(p, struct_v, i.second->get_sbid(), true);
-  }
-}
-
-void BlueStore::ExtentMap::encode_spanning_blobs(
-  bufferlist::contiguous_appender& p)
-{
-  // Version 2 differs from v1 in blob's ref_map
-  // serialization only. Hence there is no specific
-  // handling at ExtentMap level.
-  __u8 struct_v = 2;
-
-  denc(struct_v, p);
-  denc_varint(spanning_blob_map.size(), p);
-  for (auto& i : spanning_blob_map) {
-    denc_varint(i.second->id, p);
-    i.second->encode(p, struct_v, i.second->get_sbid(), true);
-  }
-}
-
-void BlueStore::ExtentMap::init_shards(bool loaded, bool dirty)
-{
-  shards.resize(onode->onode.extent_map_shards.size());
-  unsigned i = 0;
-  for (auto &s : onode->onode.extent_map_shards) {
-    shards[i].shard_info = &s;
-    shards[i].loaded = loaded;
-    shards[i].dirty = dirty;
-    ++i;
-  }
-}
-
-void BlueStore::ExtentMap::fault_range(
-  KeyValueDB *db,
-  uint32_t offset,
-  uint32_t length)
-{
-  dout(30) << __func__ << " 0x" << std::hex << offset << "~" << length
-	   << std::dec << dendl;
-  if (shards.size() == 0) {
-    // no sharding yet; everyting is loaded
-    return;
-  }
-  auto start = seek_shard(offset);
-  auto last = seek_shard(offset + length);
-  ceph_assert(last >= start);
-  ceph_assert(start >= 0);
-
-  string key;
-  while (start <= last) {
-    ceph_assert((size_t)start < shards.size());
-    auto p = &shards[start];
-    if (!p->loaded) {
-      dout(30) << __func__ << " opening shard 0x" << std::hex
-	       << p->shard_info->offset << std::dec << dendl;
-      bufferlist v;
-      generate_extent_shard_key_and_apply(
-	onode->key, p->shard_info->offset, &key,
-        [&](const string& final_key) {
-          int r = db->get(PREFIX_OBJ, final_key, &v);
-          if (r < 0) {
-	    derr << __func__ << " missing shard 0x" << std::hex
-		 << p->shard_info->offset << std::dec << " for " << onode->oid
-		 << dendl;
-	    ceph_assert(r >= 0);
-          }
-        }
-      );
-      p->extents = decode_some(v);
-      p->loaded = true;
-      dout(20) << __func__ << " open shard 0x" << std::hex
-	       << p->shard_info->offset
-	       << " for range 0x" << offset << "~" << length << std::dec
-	       << " (" << v.length() << " bytes)" << dendl;
-      ceph_assert(p->dirty == false);
-      ceph_assert(v.length() == p->shard_info->bytes);
-      onode->c->store->logger->inc(l_bluestore_onode_shard_misses);
-    } else {
-      onode->c->store->logger->inc(l_bluestore_onode_shard_hits);
-    }
-    ++start;
-  }
-}
-
-void BlueStore::ExtentMap::dirty_range(
-  uint32_t offset,
-  uint32_t length)
-{
-  dout(20) << __func__ << " 0x" << std::hex << offset << "~" << length
-	   << std::dec << dendl;
-  if (shards.empty()) {
-    dout(20) << __func__ << " mark inline shard dirty" << dendl;
-    inline_bl.clear();
-    return;
-  }
-  auto start = seek_shard(offset);
-  if (length == 0) {
-    length = 1;
-  }
-  auto last = seek_shard(offset + length - 1);
-  if (start < 0)
-    return;
-
-  ceph_assert(last >= start);
-  while (start <= last) {
-    ceph_assert((size_t)start < shards.size());
-    auto p = &shards[start];
-    if (!p->loaded) {
-      derr << __func__ << "on write 0x" << std::hex << offset
-	   << "~" << length << " shard 0x" << p->shard_info->offset
-	   << std::dec << " is not loaded, can't mark dirty" << dendl;
-      ceph_abort_msg("can't mark unloaded shard dirty");
-    }
-    if (!p->dirty) {
-      dout(20) << __func__ << " mark shard 0x" << std::hex
-	       << p->shard_info->offset << std::dec << " dirty" << dendl;
-      p->dirty = true;
-    }
-    ++start;
-  }
-}
-
-BlueStore::extent_map_t::iterator BlueStore::ExtentMap::find(
-  uint64_t offset)
-{
-  Extent dummy(offset);
-  return extent_map.find(dummy);
-}
-
-BlueStore::extent_map_t::iterator BlueStore::ExtentMap::seek_lextent(
-  uint64_t offset)
-{
-  Extent dummy(offset);
-  auto fp = extent_map.lower_bound(dummy);
-  if (fp != extent_map.begin()) {
-    --fp;
-    if (fp->logical_end() <= offset) {
-      ++fp;
-    }
-  }
-  return fp;
-}
-
-BlueStore::extent_map_t::const_iterator BlueStore::ExtentMap::seek_lextent(
-  uint64_t offset) const
-{
-  Extent dummy(offset);
-  auto fp = extent_map.lower_bound(dummy);
-  if (fp != extent_map.begin()) {
-    --fp;
-    if (fp->logical_end() <= offset) {
-      ++fp;
-    }
-  }
-  return fp;
-}
-
-bool BlueStore::ExtentMap::has_any_lextents(uint64_t offset, uint64_t length)
-{
-  auto fp = seek_lextent(offset);
-  if (fp == extent_map.end() || fp->logical_offset >= offset + length) {
-    return false;
-  }
-  return true;
-}
-
-int BlueStore::ExtentMap::compress_extent_map(
-  uint64_t offset,
-  uint64_t length)
-{
-  if (extent_map.empty())
-    return 0;
-  int removed = 0;
-  auto p = seek_lextent(offset);
-  if (p != extent_map.begin()) {
-    --p;  // start to the left of offset
-  }
-  // the caller should have just written to this region
-  ceph_assert(p != extent_map.end());
-
-  // identify the *next* shard
-  auto pshard = shards.begin();
-  while (pshard != shards.end() &&
-	 p->logical_offset >= pshard->shard_info->offset) {
-    ++pshard;
-  }
-  uint64_t shard_end;
-  if (pshard != shards.end()) {
-    shard_end = pshard->shard_info->offset;
-  } else {
-    shard_end = OBJECT_MAX_SIZE;
-  }
-
-  auto n = p;
-  for (++n; n != extent_map.end(); p = n++) {
-    if (n->logical_offset > offset + length) {
-      break;  // stop after end
-    }
-    while (n != extent_map.end() &&
-	   p->logical_end() == n->logical_offset &&
-	   p->blob == n->blob &&
-	   p->blob_offset + p->length == n->blob_offset &&
-	   n->logical_offset < shard_end) {
-      dout(20) << __func__ << " 0x" << std::hex << offset << "~" << length
-	       << " next shard 0x" << shard_end << std::dec
-	       << " merging " << *p << " and " << *n << dendl;
-      p->length += n->length;
-      rm(n++);
-      ++removed;
-    }
-    if (n == extent_map.end()) {
-      break;
-    }
-    if (n->logical_offset >= shard_end) {
-      ceph_assert(pshard != shards.end());
-      ++pshard;
-      if (pshard != shards.end()) {
-	shard_end = pshard->shard_info->offset;
-      } else {
-	shard_end = OBJECT_MAX_SIZE;
-      }
-    }
-  }
-  if (removed) {
-    onode->c->store->logger->inc(l_bluestore_extent_compress, removed);
-  }
-  return removed;
-}
-
-void BlueStore::ExtentMap::punch_hole(
-  CollectionRef &c, 
-  uint64_t offset,
-  uint64_t length,
-  old_extent_map_t *old_extents)
-{
-  auto p = seek_lextent(offset);
-  uint64_t end = offset + length;
-  while (p != extent_map.end()) {
-    if (p->logical_offset >= end) {
-      break;
-    }
-    if (p->logical_offset < offset) {
-      if (p->logical_end() > end) {
-	// split and deref middle
-	uint64_t front = offset - p->logical_offset;
-	OldExtent* oe = OldExtent::create(c, offset, p->blob_offset + front, 
-					  length, p->blob);
-	old_extents->push_back(*oe);
-	add(end,
-	    p->blob_offset + front + length,
-	    p->length - front - length,
-	    p->blob);
-	p->length = front;
-	break;
-      } else {
-	// deref tail
-	ceph_assert(p->logical_end() > offset); // else seek_lextent bug
-	uint64_t keep = offset - p->logical_offset;
-	OldExtent* oe = OldExtent::create(c, offset, p->blob_offset + keep,
-					  p->length - keep, p->blob);
-	old_extents->push_back(*oe);
-	p->length = keep;
-	++p;
-	continue;
-      }
-    }
-    if (p->logical_offset + p->length <= end) {
-      // deref whole lextent
-      OldExtent* oe = OldExtent::create(c, p->logical_offset, p->blob_offset,
-				        p->length, p->blob);
-      old_extents->push_back(*oe);
-      rm(p++);
-      continue;
-    }
-    // deref head
-    uint64_t keep = p->logical_end() - end;
-    OldExtent* oe = OldExtent::create(c, p->logical_offset, p->blob_offset,
-				      p->length - keep, p->blob);
-    old_extents->push_back(*oe);
-
-    add(end, p->blob_offset + p->length - keep, keep, p->blob);
-    rm(p);
-    break;
-  }
-}
-
-BlueStore::Extent *BlueStore::ExtentMap::set_lextent(
-  CollectionRef &c,
-  uint64_t logical_offset,
-  uint64_t blob_offset, uint64_t length, BlobRef b,
-  old_extent_map_t *old_extents)
-{
-  // We need to have completely initialized Blob to increment its ref counters.
-  ceph_assert(b->get_blob().get_logical_length() != 0);
-
-  // Do get_ref prior to punch_hole to prevent from putting reused blob into 
-  // old_extents list if we overwre the blob totally
-  // This might happen during WAL overwrite.
-  b->get_ref(onode->c, blob_offset, length);
-
-  if (old_extents) {
-    punch_hole(c, logical_offset, length, old_extents);
-  }
-
-  Extent *le = new Extent(logical_offset, blob_offset, length, b);
-  extent_map.insert(*le);
-  maybe_reshard(logical_offset, logical_offset + length);
-  return le;
-}
-
-BlueStore::BlobRef BlueStore::ExtentMap::split_blob(
-  BlobRef lb,
-  uint32_t blob_offset,
-  uint32_t pos)
-{
-  uint32_t end_pos = pos + lb->get_blob().get_logical_length() - blob_offset;
-  dout(20) << __func__ << " 0x" << std::hex << pos << " end 0x" << end_pos
-	   << " blob_offset 0x" << blob_offset << std::dec << " " << *lb
-	   << dendl;
-  BlobRef rb = onode->c->new_blob();
-  lb->split(onode->c, blob_offset, rb.get());
-
-  for (auto ep = seek_lextent(pos);
-       ep != extent_map.end() && ep->logical_offset < end_pos;
-       ++ep) {
-    if (ep->blob != lb) {
-      continue;
-    }
-    if (ep->logical_offset < pos) {
-      // split extent
-      size_t left = pos - ep->logical_offset;
-      Extent *ne = new Extent(pos, 0, ep->length - left, rb);
-      extent_map.insert(*ne);
-      ep->length = left;
-      dout(30) << __func__ << "  split " << *ep << dendl;
-      dout(30) << __func__ << "     to " << *ne << dendl;
-    } else {
-      // switch blob
-      ceph_assert(ep->blob_offset >= blob_offset);
-
-      ep->blob = rb;
-      ep->blob_offset -= blob_offset;
-      dout(30) << __func__ << "  adjusted " << *ep << dendl;
-    }
-  }
-  return rb;
-}
-
-BlueStore::ExtentMap::debug_au_vector_t
-BlueStore::ExtentMap::debug_list_disk_layout()
-{
-  BlueStore::ExtentMap::debug_au_vector_t res;
-  uint32_t l_pos = 0;
-  for (auto ep = extent_map.begin(); ep != extent_map.end(); ++ep) {
-    if (l_pos < ep->logical_offset) {
-      // a hole in logical mapping, mark it
-      res.emplace_back(-1ULL, ep->logical_offset - l_pos, 0, 0);
-    }
-    l_pos = ep->logical_offset + ep->length;
-    const bluestore_blob_t& bblob = ep->blob->get_blob();
-    uint32_t chunk_size = bblob.get_chunk_size(onode->c->store->block_size);
-    uint32_t length_left = ep->length;
-
-    bluestore_extent_ref_map_t* ref_map = nullptr;
-    if (bblob.is_shared()) {
-      ceph_assert(ep->blob->is_shared_loaded());
-      bluestore_shared_blob_t* bsblob = ep->blob->get_shared_blob()->persistent;
-      ref_map = &bsblob->ref_map;
-    }
-
-    unsigned csum_i = 0;
-    size_t csum_cnt = 0;
-    uint32_t length;
-    if (bblob.has_csum()) {
-      csum_cnt = bblob.get_csum_count();
-      uint32_t csum_chunk_size = bblob.get_csum_chunk_size();
-      uint64_t csum_offset_align = p2align(ep->blob_offset, csum_chunk_size);
-      csum_i = csum_offset_align / csum_chunk_size;
-      // size of first chunk
-      length = p2align(ep->blob_offset + csum_chunk_size, csum_chunk_size) - ep->blob_offset;
-      length = std::min<uint32_t>(length_left, length);
-      if (csum_chunk_size < chunk_size) {
-	chunk_size = csum_chunk_size;
-      }
-    } else {
-      length = p2align(ep->blob_offset + chunk_size, chunk_size) - ep->blob_offset;
-      length = std::min<uint32_t>(length_left, length);
-    }
-
-    uint32_t bo = ep->blob_offset;
-    while (length_left > 0) {
-      uint64_t csum_val = 0;
-      if (bblob.has_csum()) {
-	ceph_assert(csum_cnt > csum_i);
-	csum_val = bblob.get_csum_item(csum_i);
-	++csum_i;
-      }
-      //extract AU from extents
-      uint64_t disk_extent_left; // length till the end of disk extent
-      uint64_t disk_offset = bblob.calc_offset(bo, &disk_extent_left);
-      bluestore_extent_ref_map_t::debug_len_cnt l_c = {0, std::numeric_limits<uint32_t>::max()};
-      if (bblob.is_shared()) {
-	l_c = ref_map->debug_peek(disk_offset);
-	if (l_c.len < length) {
-	  length = l_c.len;
-	}
-      }
-      res.emplace_back(disk_offset, length, csum_val, l_c.cnt);
-      bo += length;
-      length_left -= length;
-      length = chunk_size;
-    };
-  }
-  return res;
-}
-
-std::ostream& operator<<(std::ostream& out, const BlueStore::ExtentMap::debug_au_vector_t& auv)
-{
-  out << "[";
-  for (size_t i = 0; i < auv.size(); ++i) {
-    if (i != 0) {
-      out << " ";
-    }
-    out << "0x" << std::hex;
-    if (auv[i].disk_offset != -1ULL) {
-      out << auv[i].disk_offset << "~" << auv[i].disk_length
-	  << "(" << std::dec << int32_t(auv[i].ref_cnts)
-	  << "):" << std::hex << auv[i].chksum;
-    } else {
-      out << "~" << auv[i].disk_length << std::dec;
-    }
-  }
-  out << "]" << std::dec;
-  return out;
-}
-
-// Onode
-//
-// Mapping blobs over Onode's logical offsets.
-//
-// Blob is always continous. Blobs may overlap.
-// Non-mapped regions are "0" when read.
-//                 1               2               3
-// 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
-// <blob.a.blob.a><blob.b.blo>        <blob.c.blob.c.blob.c.blob>
-//       <blob.d.blob.d.b>                      <blob.e.blob.e>
-// blob.a starts at 0x0 length 0xe
-// blob.b starts at 0xf length 0xb
-// blob.c starts at 0x23 length 0x1b
-// blob.d starts at 0x06 length 0x12
-// blob.e starts at 0x2d length 0xf
-//
-// Blobs can have non-encoded parts:
-//                 1               2               3
-// 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
-// aaaaaa......aaabbbbb...bbbb        ccccccccccccccc..........cc
-//       dddddd........ddd                      .....eeeeeeeeee
-// "." - non-encoded parts of blob (holes)
-//
-// Mapping logical to blob:
-// extent_map maps {Onode's logical offset, length}=>{Blob, in-blob offset}
-// {0x0, 0x6}=>{blob.a, 0x0}
-// {0x6, 0x6}=>{blob.d, 0x0}
-// {0xc, 0x3}=>{blob.a, 0xc}
-// {0xf, 0x5}=>{blob.b, 0x0}
-// {0x14, 0x3}=>{blob.d, 0xe}
-// {0x17, 0x4}=>{blob.b, 0x8}
-// a hole here
-// {0x23, 0xe}=>{blob.c, 0x0}
-// and so on...
-//
-// Compressed blobs do not have non-encoded parts.
-// Same example as above but all blobs are compressed:
-//                 1               2               3
-// 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
-// aaaaaaAAAAAAaaabbbbbBBBbbbb        cccccccccccccccCCCCCCCCCCcc
-//       ddddddDDDDDDDDddd                      EEEEEeeeeeeeeee
-// A-E: parts of blobs that are never used.
-// This can happen when a compressed blob is overwritten partially.
-// The target ranges are no longer used, but are left there because they are necessary
-// for successful decompression.
-//
-// In compressed blobs PExtentVector and csum refer to actually occupied disk space.
-// Blob's logical length is larger then occupied disk space.
-// Mapping from extent_map always uses offsets of decompressed data.
-
-#undef dout_prefix
-#define dout_prefix *_dout << "bluestore.onode(" << this << ")." << __func__ << " "
-
-const std::string& BlueStore::Onode::calc_omap_prefix(uint8_t flags)
-{
-  if (bluestore_onode_t::is_pgmeta_omap(flags)) {
-    return PREFIX_PGMETA_OMAP;
-  }
-  if (bluestore_onode_t::is_perpg_omap(flags)) {
-    return PREFIX_PERPG_OMAP;
-  }
-  if (bluestore_onode_t::is_perpool_omap(flags)) {
-    return PREFIX_PERPOOL_OMAP;
-  }
-  return PREFIX_OMAP;
-}
-
-// '-' < '.' < '~'
-void BlueStore::Onode::calc_omap_header(
-  uint8_t flags,
-  const Onode* o,
-  std::string* out)
-{
-  if (!bluestore_onode_t::is_pgmeta_omap(flags)) {
-    if (bluestore_onode_t::is_perpg_omap(flags)) {
-      _key_encode_u64(o->c->pool(), out);
-      _key_encode_u32(o->oid.hobj.get_bitwise_key_u32(), out);
-    } else if (bluestore_onode_t::is_perpool_omap(flags)) {
-      _key_encode_u64(o->c->pool(), out);
-    }
-  }
-  _key_encode_u64(o->onode.nid, out);
-  out->push_back('-');
-}
-
-void BlueStore::Onode::calc_omap_key(uint8_t flags,
-				    const Onode* o,
-				    const std::string& key,
-				    std::string* out)
-{
-  if (!bluestore_onode_t::is_pgmeta_omap(flags)) {
-    if (bluestore_onode_t::is_perpg_omap(flags)) {
-      _key_encode_u64(o->c->pool(), out);
-      _key_encode_u32(o->oid.hobj.get_bitwise_key_u32(), out);
-    } else if (bluestore_onode_t::is_perpool_omap(flags)) {
-      _key_encode_u64(o->c->pool(), out);
-    }
-  }
-  _key_encode_u64(o->onode.nid, out);
-  out->push_back('.');
-  out->append(key);
-}
-
-void BlueStore::Onode::calc_omap_tail(
-  uint8_t flags,
-  const Onode* o,
-  std::string* out)
-{
-  if (!bluestore_onode_t::is_pgmeta_omap(flags)) {
-    if (bluestore_onode_t::is_perpg_omap(flags)) {
-      _key_encode_u64(o->c->pool(), out);
-      _key_encode_u32(o->oid.hobj.get_bitwise_key_u32(), out);
-    } else if (bluestore_onode_t::is_perpool_omap(flags)) {
-      _key_encode_u64(o->c->pool(), out);
-    }
-  }
-  _key_encode_u64(o->onode.nid, out);
-  out->push_back('~');
-}
-
-void BlueStore::Onode::get()
-{
-  ++nref;
-  ++pin_nref;
-}
-void BlueStore::Onode::put()
-{
-  if (--pin_nref == 1) {
-    c->get_onode_cache()->maybe_unpin(this);
-  }
-  if (--nref == 0) {
-    delete this;
-  }
-}
-
-void BlueStore::Onode::decode_raw(
-  BlueStore::Onode* on,
-  const bufferlist& v,
-  BlueStore::ExtentMap::ExtentDecoder& edecoder)
-{
-  on->exists = true;
-  auto p = v.front().begin_deep();
-  on->onode.decode(p);
-
-  // initialize extent_map
-  edecoder.decode_spanning_blobs(p, on->c);
-  if (on->onode.extent_map_shards.empty()) {
-    denc(on->extent_map.inline_bl, p);
-    edecoder.decode_some(on->extent_map.inline_bl, on->c);
-  }
-}
-
-BlueStore::Onode* BlueStore::Onode::create_decode(
-  CollectionRef c,
-  const ghobject_t& oid,
-  const string& key,
-  const bufferlist& v,
-  bool allow_empty)
-{
-  ceph_assert(v.length() || allow_empty);
-  Onode* on = new Onode(c.get(), oid, key);
-
-  if (v.length()) {
-    ExtentMap::ExtentDecoderFull edecoder(on->extent_map);
-    decode_raw(on, v, edecoder);
-
-    for (auto& i : on->onode.attrs) {
-      i.second.reassign_to_mempool(mempool::mempool_bluestore_cache_meta);
-    }
-
-    // initialize extent_map
-    if (on->onode.extent_map_shards.empty()) {
-      on->extent_map.inline_bl.reassign_to_mempool(
-        mempool::mempool_bluestore_cache_data);
-    } else {
-      on->extent_map.init_shards(false, false);
-    }
-  }
-  return on;
-}
-
-void BlueStore::Onode::flush()
-{
-  if (flushing_count.load()) {
-    ldout(c->store->cct, 20) << __func__ << " cnt:" << flushing_count << dendl;
-    waiting_count++;
-    std::unique_lock l(flush_lock);
-    while (flushing_count.load()) {
-      flush_cond.wait(l);
-    }
-    waiting_count--;
-  }
-  ldout(c->store->cct, 20) << __func__ << " done" << dendl;
-}
-
-void BlueStore::Onode::dump(Formatter* f) const
-{
-  onode.dump(f);
-  extent_map.dump(f);
-}
-
-void BlueStore::Onode::rewrite_omap_key(const string& old, string *out)
-{
-  if (!onode.is_pgmeta_omap()) {
-    if (onode.is_perpg_omap()) {
-      _key_encode_u64(c->pool(), out);
-      _key_encode_u32(oid.hobj.get_bitwise_key_u32(), out);
-    } else if (onode.is_perpool_omap()) {
-      _key_encode_u64(c->pool(), out);
-    }
-  }
-  _key_encode_u64(onode.nid, out);
-  out->append(old.c_str() + out->length(), old.size() - out->length());
-}
-
-void BlueStore::Onode::decode_omap_key(const string& key, string *user_key)
-{
-  size_t pos = sizeof(uint64_t) + 1;
-  if (!onode.is_pgmeta_omap()) {
-    if (onode.is_perpg_omap()) {
-      pos += sizeof(uint64_t) + sizeof(uint32_t);
-    } else if (onode.is_perpool_omap()) {
-      pos += sizeof(uint64_t);
-    }
-  }
-  *user_key = key.substr(pos);
-}
-
-// =======================================================
-// WriteContext
- 
-/// Checks for writes to the same pextent within a blob
-bool BlueStore::WriteContext::has_conflict(
-  BlobRef b,
-  uint64_t loffs,
-  uint64_t loffs_end,
-  uint64_t min_alloc_size)
-{
-  ceph_assert((loffs % min_alloc_size) == 0);
-  ceph_assert((loffs_end % min_alloc_size) == 0);
-  for (auto w : writes) {
-    if (b == w.b) {
-      auto loffs2 = p2align(w.logical_offset, min_alloc_size);
-      auto loffs2_end = p2roundup(w.logical_offset + w.length0, min_alloc_size);
-      if ((loffs <= loffs2 && loffs_end > loffs2) ||
-          (loffs >= loffs2 && loffs < loffs2_end)) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
- 
-// =======================================================
-
-// DeferredBatch
-#undef dout_prefix
-#define dout_prefix *_dout << "bluestore.DeferredBatch(" << this << ") "
-#undef dout_context
-#define dout_context cct
-
-void BlueStore::DeferredBatch::prepare_write(
-  CephContext *cct,
-  uint64_t seq, uint64_t offset, uint64_t length,
-  bufferlist::const_iterator& blp)
-{
-  _discard(cct, offset, length);
-  auto i = iomap.insert(make_pair(offset, deferred_io()));
-  ceph_assert(i.second);  // this should be a new insertion
-  i.first->second.seq = seq;
-  blp.copy(length, i.first->second.bl);
-  i.first->second.bl.reassign_to_mempool(
-    mempool::mempool_bluestore_writing_deferred);
-  dout(20) << __func__ << " seq " << seq
-	   << " 0x" << std::hex << offset << "~" << length
-	   << " crc " << i.first->second.bl.crc32c(-1)
-	   << std::dec << dendl;
-  seq_bytes[seq] += length;
-#ifdef DEBUG_DEFERRED
-  _audit(cct);
-#endif
-}
-
-void BlueStore::DeferredBatch::_discard(
-  CephContext *cct, uint64_t offset, uint64_t length)
-{
-  generic_dout(20) << __func__ << " 0x" << std::hex << offset << "~" << length
-		   << std::dec << dendl;
-  auto p = iomap.lower_bound(offset);
-  if (p != iomap.begin()) {
-    --p;
-    auto end = p->first + p->second.bl.length();
-    if (end > offset) {
-      bufferlist head;
-      head.substr_of(p->second.bl, 0, offset - p->first);
-      dout(20) << __func__ << "  keep head " << p->second.seq
-	       << " 0x" << std::hex << p->first << "~" << p->second.bl.length()
-	       << " -> 0x" << head.length() << std::dec << dendl;
-      auto i = seq_bytes.find(p->second.seq);
-      ceph_assert(i != seq_bytes.end());
-      if (end > offset + length) {
-	bufferlist tail;
-	tail.substr_of(p->second.bl, offset + length - p->first,
-		       end - (offset + length));
-	dout(20) << __func__ << "  keep tail " << p->second.seq
-		 << " 0x" << std::hex << p->first << "~" << p->second.bl.length()
-		 << " -> 0x" << tail.length() << std::dec << dendl;
-	auto &n = iomap[offset + length];
-	n.bl.swap(tail);
-	n.seq = p->second.seq;
-	i->second -= length;
-      } else {
-	i->second -= end - offset;
-      }
-      ceph_assert(i->second >= 0);
-      p->second.bl.swap(head);
-    }
-    ++p;
-  }
-  while (p != iomap.end()) {
-    if (p->first >= offset + length) {
-      break;
-    }
-    auto i = seq_bytes.find(p->second.seq);
-    ceph_assert(i != seq_bytes.end());
-    auto end = p->first + p->second.bl.length();
-    if (end > offset + length) {
-      unsigned drop_front = offset + length - p->first;
-      unsigned keep_tail = end - (offset + length);
-      dout(20) << __func__ << "  truncate front " << p->second.seq
-	       << " 0x" << std::hex << p->first << "~" << p->second.bl.length()
-	       << " drop_front 0x" << drop_front << " keep_tail 0x" << keep_tail
-	       << " to 0x" << (offset + length) << "~" << keep_tail
-	       << std::dec << dendl;
-      auto &s = iomap[offset + length];
-      s.seq = p->second.seq;
-      s.bl.substr_of(p->second.bl, drop_front, keep_tail);
-      i->second -= drop_front;
-    } else {
-      dout(20) << __func__ << "  drop " << p->second.seq
-	       << " 0x" << std::hex << p->first << "~" << p->second.bl.length()
-	       << std::dec << dendl;
-      i->second -= p->second.bl.length();
-    }
-    ceph_assert(i->second >= 0);
-    p = iomap.erase(p);
-  }
-}
-
-void BlueStore::DeferredBatch::_audit(CephContext *cct)
-{
-  map<uint64_t,int> sb;
-  for (auto p : seq_bytes) {
-    sb[p.first] = 0;  // make sure we have the same set of keys
-  }
-  uint64_t pos = 0;
-  for (auto& p : iomap) {
-    ceph_assert(p.first >= pos);
-    sb[p.second.seq] += p.second.bl.length();
-    pos = p.first + p.second.bl.length();
-  }
-  ceph_assert(sb == seq_bytes);
-}
-
-
-// Collection
-
-#undef dout_prefix
-#define dout_prefix *_dout << "bluestore(" << store->path << ").collection(" << cid << " " << this << ") "
-
-BlueStore::Collection::Collection(BlueStore *store_, OnodeCacheShard *oc, BufferCacheShard *bc, coll_t cid)
-  : CollectionImpl(store_->cct, cid),
-    store(store_),
-    cache(bc),
-    exists(true),
-    onode_space(oc),
-    commit_queue(nullptr)
-{
-}
-
-bool BlueStore::Collection::flush_commit(Context *c)
-{
-  return osr->flush_commit(c);
-}
-
-void BlueStore::Collection::flush()
-{
-  osr->flush();
-}
-
-void BlueStore::Collection::flush_all_but_last()
-{
-  osr->flush_all_but_last();
-}
-
-void BlueStore::Collection::open_shared_blob(uint64_t sbid, BlobRef b)
-{
-  ceph_assert(!b->get_shared_blob());
-  const bluestore_blob_t& blob = b->get_blob();
-  if (!blob.is_shared()) {
-    return;
-  }
-
-  SharedBlobRef sb = shared_blob_set.lookup(sbid);
-  if (sb) {
-    b->set_shared_blob(sb);
-    ldout(store->cct, 10) << __func__ << " sbid 0x" << std::hex << sbid
-			  << std::dec << " had " << *b->get_shared_blob() << dendl;
-  } else {
-    b->set_shared_blob(new SharedBlob(sbid, this));
-    shared_blob_set.add(this, b->get_shared_blob().get());
-    ldout(store->cct, 10) << __func__ << " sbid 0x" << std::hex << sbid
-			  << std::dec << " opened " << *b->get_shared_blob()
-			  << dendl;
-  }
-}
-
-void BlueStore::Collection::load_shared_blob(SharedBlobRef sb)
-{
-  if (!sb->is_loaded()) {
-
-    bufferlist v;
-    string key;
-    auto sbid = sb->get_sbid();
-    get_shared_blob_key(sbid, &key);
-    int r = store->db->get(PREFIX_SHARED_BLOB, key, &v);
-    if (r < 0) {
-	lderr(store->cct) << __func__ << " sbid 0x" << std::hex << sbid
-			  << std::dec << " not found at key "
-			  << pretty_binary_string(key) << dendl;
-      ceph_abort_msg("uh oh, missing shared_blob");
-    }
-
-    sb->loaded = true;
-    sb->persistent = new bluestore_shared_blob_t(sbid);
-    auto p = v.cbegin();
-    decode(*(sb->persistent), p);
-    ldout(store->cct, 10) << __func__ << " sbid 0x" << std::hex << sbid
-			  << std::dec << " loaded shared_blob " << *sb << dendl;
-  }
-}
-
-void BlueStore::Collection::make_blob_shared(uint64_t sbid, BlobRef b)
-{
-  ldout(store->cct, 10) << __func__ << " " << *b << dendl;
-
-  // update blob
-  bluestore_blob_t& blob = b->dirty_blob();
-  blob.set_flag(bluestore_blob_t::FLAG_SHARED);
-  // drop any unused parts, unlikely we could use them in future
-  blob.clear_flag(bluestore_blob_t::FLAG_HAS_UNUSED);
-  // update shared blob
-  b->set_shared_blob(new SharedBlob(sbid, this));
-  b->get_shared_blob()->loaded = true;
-  b->get_shared_blob()->persistent = new bluestore_shared_blob_t(sbid);
-  shared_blob_set.add(this, b->get_shared_blob().get());
-  for (auto p : blob.get_extents()) {
-    if (p.is_valid()) {
-      b->get_shared_blob()->get_ref(
-	p.offset,
-	p.length);
-    }
-  }
-  ldout(store->cct, 20) << __func__ << " now " << *b << dendl;
-}
-
-uint64_t BlueStore::Collection::make_blob_unshared(SharedBlob *sb)
-{
-  ldout(store->cct, 10) << __func__ << " " << *sb << dendl;
-  ceph_assert(sb->is_loaded());
-
-  uint64_t sbid = sb->get_sbid();
-  shared_blob_set.remove(sb);
-  sb->loaded = false;
-  delete sb->persistent;
-  sb->sbid_unloaded = 0;
-  ldout(store->cct, 20) << __func__ << " now " << *sb << dendl;
-  return sbid;
-}
-
-BlueStore::OnodeRef BlueStore::Collection::get_onode(
-  const ghobject_t& oid,
-  bool create,
-  bool is_createop)
-{
-  ceph_assert(create ? ceph_mutex_is_wlocked(lock) : ceph_mutex_is_locked(lock));
-
-  spg_t pgid;
-  if (cid.is_pg(&pgid)) {
-    if (!oid.match(cnode.bits, pgid.ps())) {
-      lderr(store->cct) << __func__ << " oid " << oid << " not part of "
-			<< pgid << " bits " << cnode.bits << dendl;
-      ceph_abort();
-    }
-  }
-
-  OnodeRef o = onode_space.lookup(oid);
-  if (o)
-    return o;
-
-  string key;
-  get_object_key(store->cct, oid, &key);
-
-  ldout(store->cct, 20) << __func__ << " oid " << oid << " key "
-			<< pretty_binary_string(key) << dendl;
-
-  bufferlist v;
-  int r = -ENOENT;
-  Onode *on;
-  if (!is_createop) {
-    r = store->db->get(PREFIX_OBJ, key.c_str(), key.size(), &v);
-    ldout(store->cct, 20) << " r " << r << " v.len " << v.length() << dendl;
-  }
-  if (v.length() == 0) {
-    ceph_assert(r == -ENOENT);
-    if (!create)
-      return OnodeRef();
-  } else {
-    ceph_assert(r >= 0);
-  }
-
-  // new object, load onode if available
-  on = Onode::create_decode(this, oid, key, v, true);
-  o.reset(on);
-  return onode_space.add_onode(oid, o);
-}
-
-void BlueStore::Collection::split_cache(
-  Collection *dest)
-{
-  ldout(store->cct, 10) << __func__ << " to " << dest << dendl;
-
-  auto *ocache = get_onode_cache();
-  auto *ocache_dest = dest->get_onode_cache();
-
- // lock cache shards
-  std::lock(ocache->lock, ocache_dest->lock, cache->lock, dest->cache->lock);
-  std::lock_guard l(ocache->lock, std::adopt_lock);
-  std::lock_guard l2(ocache_dest->lock, std::adopt_lock);
-  std::lock_guard l3(cache->lock, std::adopt_lock);
-  std::lock_guard l4(dest->cache->lock, std::adopt_lock);
-
-  int destbits = dest->cnode.bits;
-  spg_t destpg;
-  bool is_pg = dest->cid.is_pg(&destpg);
-  ceph_assert(is_pg);
-
-  auto p = onode_space.onode_map.begin();
-  while (p != onode_space.onode_map.end()) {
-    OnodeRef o = p->second;
-    if (!p->second->oid.match(destbits, destpg.pgid.ps())) {
-      // onode does not belong to this child
-      ldout(store->cct, 20) << __func__ << " not moving " << o << " " << o->oid
-			    << dendl;
-      ++p;
-    } else {
-      ldout(store->cct, 20) << __func__ << " moving " << o << " " << o->oid
-			    << dendl;
-
-      // ensuring that nref is always >= 2 and hence onode is pinned
-      OnodeRef o_pin = o;
-
-      p = onode_space.onode_map.erase(p);
-      dest->onode_space.onode_map[o->oid] = o;
-      if (o->cached) {
-        get_onode_cache()->_move_pinned(dest->get_onode_cache(), o.get());
-      }
-      o->c = dest;
-
-      // move over shared blobs and buffers.  cover shared blobs from
-      // both extent map and spanning blob map (the full extent map
-      // may not be faulted in)
-
-      auto rehome_blob = [&](Blob* b) {
-	for (auto& i : b->bc.buffer_map) {
-	  if (!i.second.is_writing()) {
-	    ldout(store->cct, 1) << __func__ << "   moving " << i.second
-				 << dendl;
-	    dest->cache->_move(cache, &i.second);
-	  } else {
-	    ldout(store->cct, 1) << __func__ << "   not moving " << i.second
-				 << dendl;
-	  }
-	}
-	cache->rm_blob();
-	dest->cache->add_blob();
-	SharedBlob* sb = b->get_shared_blob().get();
-        b->collection = dest;
-        if (sb) {
-          if (sb->collection == dest) {
-            ldout(store->cct, 20) << __func__ << "  already moved " << *sb
-              << dendl;
-            return;
-          }
-          ldout(store->cct, 20) << __func__ << "  moving " << *b << dendl;
-          ldout(store->cct, 20) << __func__ << "  moving " << *sb << dendl;
-          shared_blob_set.remove(sb);
-          dest->shared_blob_set.add(dest, sb);
-          sb->collection = dest;
-        }
-      };
-
-      for (auto& e : o->extent_map.extent_map) {
-	e.blob->last_encoded_id = -1;
-      }
-      for (auto& b : o->extent_map.spanning_blob_map) {
-	b.second->last_encoded_id = -1;
-      }
-      for (auto& e : o->extent_map.extent_map) {
-        cache->rm_extent();
-        dest->cache->add_extent();
-	Blob* tb = e.blob.get();
-        if (tb->last_encoded_id == -1) {
-          rehome_blob(tb);
-          tb->last_encoded_id = 0;
-        }
-      }
-      for (auto& b : o->extent_map.spanning_blob_map) {
-	Blob* tb = b.second.get();
-	if (tb->last_encoded_id == -1) {
-	  // Having blob in spanning but not mapped is an error.
-	  // It will be dropped during encode_some(),
-	  // but in the meantime we want cache to be consistent.
-	  ldout(store->cct, 10) << __func__ << " spanning blob not in map " << *tb << dendl;
-	  rehome_blob(tb);
-	  tb->last_encoded_id = 0;
-	}
-      }
-    }
-  }
-  dest->cache->_trim();
 }
 
 // =======================================================
 
 // MempoolThread
 
+uint32_t BlueStore::MempoolThread::MetaCache::get_bin_count() const
+{
+  return store->onode_cache_shards[0]->get_bin_count();
+}
+void BlueStore::MempoolThread::MetaCache::set_bin_count(uint32_t count)
+{
+  for (auto i : store->onode_cache_shards) {
+    i->set_bin_count(count);
+  }
+}
+void BlueStore::MempoolThread::MetaCache::shift_bins()
+{
+  for (auto i : store->onode_cache_shards) {
+    i->shift_bins();
+  }
+}
+uint64_t BlueStore::MempoolThread::MetaCache::_sum_bins(uint32_t start, uint32_t end) const
+{
+  uint64_t onodes = 0;
+  for (auto i : store->onode_cache_shards) {
+    onodes += i->sum_bins(start, end);
+  }
+  return onodes * get_bytes_per_onode();
+}
+
 #undef dout_prefix
-#define dout_prefix *_dout << "bluestore.MempoolThread(" << this << ") "
+#define dout_prefix *_dout << "bluestore.MempoolThread "
 #undef dout_context
 #define dout_context store->cct
 
@@ -5359,6 +1735,23 @@ void *BlueStore::MempoolThread::entry()
     interval_stats_trim = false;
 
     store->refresh_perf_counters();
+    uint64_t period = store->cct->_conf.get_val<uint64_t>("bluestore_fragmentation_check_period");
+    if (period != 0 && store->alloc) {
+      auto now = mono_clock::now();
+      timespan elapsed = now - last_fragmentation_check;
+      if (elapsed > make_timespan(period)) {
+        last_fragmentation_check = now;
+        double score;
+        score = store->alloc->get_fragmentation_score();
+        store->logger->set(l_bluestore_fragmentation, score * 1e6);
+        now = mono_clock::now();
+        elapsed = now - last_fragmentation_check;
+        auto seconds = elapsed.count() * 1e-9;
+        dout(0) << std::fixed << std::setprecision(6)
+          << "fragmentation_score=" << score << " took=" << seconds << "s" << dendl;
+      }
+    }
+
     auto wait = ceph::make_timespan(
       store->cct->_conf->bluestore_cache_trim_interval);
     cond.wait_for(l, wait);
@@ -5423,16 +1816,34 @@ void BlueStore::MempoolThread::_resize_shards(bool interval_stats)
 
   uint64_t max_shard_onodes = static_cast<uint64_t>(
       (meta_alloc / (double) onode_shards) / meta_cache->get_bytes_per_onode());
-  uint64_t max_shard_buffer = static_cast<uint64_t>(data_alloc / buffer_shards);
+
+  // A collection maps to buffer shard pg seed % shards, so the shards fill
+  // unevenly.  If weighted, each shard keeps 1/8 of the even split and the
+  // rest goes by the bytes each shard holds; the limits still sum to at most
+  // data_alloc, and an evenly loaded OSD keeps the even split.
+  uint64_t buffer_alloc = std::max<int64_t>(data_alloc, 0);
+  std::vector<uint64_t> limits;
+  if (store->cache_data_shard_weighted) {
+    std::vector<uint64_t> held;
+    held.reserve(buffer_shards);
+    for (auto i : store->buffer_cache_shards) {
+      // lockless, like DataCache::_get_used_bytes()
+      held.push_back(i->_get_bytes());
+    }
+    limits = DataCache::weighted_limits(buffer_alloc, held);
+  } else {
+    limits.assign(buffer_shards, buffer_alloc / buffer_shards);
+  }
 
   dout(30) << __func__ << " max_shard_onodes: " << max_shard_onodes
-                 << " max_shard_buffer: " << max_shard_buffer << dendl;
+           << " buffer_alloc: " << buffer_alloc << dendl;
+  dout(20) << __func__ << " buffer shard limits: " << limits << dendl;
 
   for (auto i : store->onode_cache_shards) {
     i->set_max(max_shard_onodes);
   }
-  for (auto i : store->buffer_cache_shards) {
-    i->set_max(max_shard_buffer);
+  for (size_t s = 0; s < buffer_shards; ++s) {
+    store->buffer_cache_shards[s]->set_max(limits[s]);
   }
 }
 
@@ -5465,158 +1876,6 @@ void BlueStore::MempoolThread::_update_cache_settings()
                 << dendl;
 }
 
-// =======================================================
-
-// OmapIteratorImpl
-
-#undef dout_prefix
-#define dout_prefix *_dout << "bluestore.OmapIteratorImpl(" << this << ") "
-
-BlueStore::OmapIteratorImpl::OmapIteratorImpl(
-  PerfCounters* _logger, CollectionRef c, OnodeRef& o, KeyValueDB::Iterator it)
-  : logger(_logger), c(c), o(o), it(it)
-{
-  logger->inc(l_bluestore_omap_iterator_count);
-  std::shared_lock l(c->lock);
-  if (o->onode.has_omap()) {
-    o->get_omap_key(string(), &head);
-    o->get_omap_tail(&tail);
-    it->lower_bound(head);
-  }
-}
-BlueStore::OmapIteratorImpl::~OmapIteratorImpl()
-{
-  logger->dec(l_bluestore_omap_iterator_count);
-}
-
-string BlueStore::OmapIteratorImpl::_stringify() const
-{
-  stringstream s;
-  s << " omap_iterator(cid = " << c->cid
-    <<", oid = " << o->oid << ")";
-  return s.str();
-}
-
-int BlueStore::OmapIteratorImpl::seek_to_first()
-{
-  std::shared_lock l(c->lock);
-  auto start1 = mono_clock::now();
-  if (o->onode.has_omap()) {
-    it->lower_bound(head);
-  } else {
-    it = KeyValueDB::Iterator();
-  }
-  c->store->log_latency(
-    __func__,
-    l_bluestore_omap_seek_to_first_lat,
-    mono_clock::now() - start1,
-    c->store->cct->_conf->bluestore_log_omap_iterator_age);
-
-  return 0;
-}
-
-int BlueStore::OmapIteratorImpl::upper_bound(const string& after)
-{
-  std::shared_lock l(c->lock);
-  auto start1 = mono_clock::now();
-  if (o->onode.has_omap()) {
-    string key;
-    o->get_omap_key(after, &key);
-    ldout(c->store->cct,20) << __func__ << " after " << after << " key "
-			    << pretty_binary_string(key) << dendl;
-    it->upper_bound(key);
-  } else {
-    it = KeyValueDB::Iterator();
-  }
-  c->store->log_latency_fn(
-    __func__,
-    l_bluestore_omap_upper_bound_lat,
-    mono_clock::now() - start1,
-    c->store->cct->_conf->bluestore_log_omap_iterator_age,
-    [&] (const ceph::timespan& lat) {
-      return ", after = " + after +
-	_stringify();
-    }
-  );
-  return 0;
-}
-
-int BlueStore::OmapIteratorImpl::lower_bound(const string& to)
-{
-  std::shared_lock l(c->lock);
-  auto start1 = mono_clock::now();
-  if (o->onode.has_omap()) {
-    string key;
-    o->get_omap_key(to, &key);
-    ldout(c->store->cct,20) << __func__ << " to " << to << " key "
-			    << pretty_binary_string(key) << dendl;
-    it->lower_bound(key);
-  } else {
-    it = KeyValueDB::Iterator();
-  }
-  c->store->log_latency_fn(
-    __func__,
-    l_bluestore_omap_lower_bound_lat,
-    mono_clock::now() - start1,
-    c->store->cct->_conf->bluestore_log_omap_iterator_age,
-    [&] (const ceph::timespan& lat) {
-      return ", to = " + to +
-	_stringify();
-    }
-  );
-  return 0;
-}
-
-bool BlueStore::OmapIteratorImpl::valid()
-{
-  std::shared_lock l(c->lock);
-  bool r = o->onode.has_omap() && it && it->valid() &&
-    it->raw_key().second < tail;
-  if (it && it->valid()) {
-    ldout(c->store->cct,20) << __func__ << " is at "
-			    << pretty_binary_string(it->raw_key().second)
-			    << dendl;
-  }
-  return r;
-}
-
-int BlueStore::OmapIteratorImpl::next()
-{
-  int r = -1;
-  std::shared_lock l(c->lock);
-  auto start1 = mono_clock::now();
-  if (o->onode.has_omap()) {
-    it->next();
-    r = 0;
-  }
-  c->store->log_latency(
-    __func__,
-    l_bluestore_omap_next_lat,
-    mono_clock::now() - start1,
-    c->store->cct->_conf->bluestore_log_omap_iterator_age);
-
-  return r;
-}
-
-string BlueStore::OmapIteratorImpl::key()
-{
-  std::shared_lock l(c->lock);
-  ceph_assert(it->valid());
-  string db_key = it->raw_key().second;
-  string user_key;
-  o->decode_omap_key(db_key, &user_key);
-
-  return user_key;
-}
-
-bufferlist BlueStore::OmapIteratorImpl::value()
-{
-  std::shared_lock l(c->lock);
-  ceph_assert(it->valid());
-  return it->value();
-}
-
-
 // =====================================
 
 #undef dout_prefix
@@ -5624,11 +1883,10 @@ bufferlist BlueStore::OmapIteratorImpl::value()
 #undef dout_context
 #define dout_context cct
 
-
 static void aio_cb(void *priv, void *priv2)
 {
   BlueStore *store = static_cast<BlueStore*>(priv);
-  BlueStore::AioContext *c = static_cast<BlueStore::AioContext*>(priv2);
+  bluestore::AioContext *c = static_cast<bluestore::AioContext*>(priv2);
   c->aio_finish(store);
 }
 
@@ -5654,20 +1912,26 @@ BlueStore::BlueStore(CephContext *cct,
   uint64_t _min_alloc_size)
   : ObjectStore(cct, path),
     throttle(cct),
+    deferred_queue(new deferred_osr_queue_t),
     finisher(cct, "commit_finisher", "cfin"),
     kv_sync_thread(this),
     kv_finalize_thread(this),
     min_alloc_size(_min_alloc_size),
     min_alloc_size_order(std::countr_zero(_min_alloc_size)),
-    mempool_thread(this)
+    mempool_thread(this),
+    claim_range_stress_thread(this)
 {
   _init_logger();
   cct->_conf.add_observer(this);
   set_cache_shards(1);
+  bluestore_bdev_label_require_all = cct->_conf.get_val<bool>("bluestore_bdev_label_require_all");
+  asok_hook = new SocketHook(*this);
 }
 
 BlueStore::~BlueStore()
 {
+  delete asok_hook;
+  asok_hook = nullptr;
   cct->_conf.remove_observer(this);
   _shutdown_logger();
   ceph_assert(!mounted);
@@ -5685,53 +1949,64 @@ BlueStore::~BlueStore()
   buffer_cache_shards.clear();
 }
 
-const char **BlueStore::get_tracked_conf_keys() const
+std::vector<std::string> BlueStore::get_tracked_keys() const noexcept
 {
-  static const char* KEYS[] = {
-    "bluestore_csum_type",
-    "bluestore_compression_mode",
-    "bluestore_compression_algorithm",
-    "bluestore_compression_min_blob_size",
-    "bluestore_compression_min_blob_size_ssd",
-    "bluestore_compression_min_blob_size_hdd",
-    "bluestore_compression_max_blob_size",
-    "bluestore_compression_max_blob_size_ssd",
-    "bluestore_compression_max_blob_size_hdd",
-    "bluestore_compression_required_ratio",
-    "bluestore_max_alloc_size",
-    "bluestore_prefer_deferred_size",
-    "bluestore_prefer_deferred_size_hdd",
-    "bluestore_prefer_deferred_size_ssd",
-    "bluestore_deferred_batch_ops",
-    "bluestore_deferred_batch_ops_hdd",
-    "bluestore_deferred_batch_ops_ssd",
-    "bluestore_throttle_bytes",
-    "bluestore_throttle_deferred_bytes",
-    "bluestore_throttle_cost_per_io_hdd",
-    "bluestore_throttle_cost_per_io_ssd",
-    "bluestore_throttle_cost_per_io",
-    "bluestore_max_blob_size",
-    "bluestore_max_blob_size_ssd",
-    "bluestore_max_blob_size_hdd",
-    "osd_memory_target",
-    "osd_memory_target_cgroup_limit_ratio",
-    "osd_memory_base",
-    "osd_memory_cache_min",
-    "osd_memory_expected_fragmentation",
-    "bluestore_cache_autotune",
-    "bluestore_cache_autotune_interval",
-    "bluestore_cache_age_bin_interval",
-    "bluestore_cache_kv_age_bins",
-    "bluestore_cache_kv_onode_age_bins",
-    "bluestore_cache_meta_age_bins",
-    "bluestore_cache_data_age_bins",
-    "bluestore_warn_on_legacy_statfs",
-    "bluestore_warn_on_no_per_pool_omap",
-    "bluestore_warn_on_no_per_pg_omap",
-    "bluestore_max_defer_interval",
-    NULL
+  return {
+    "bluestore_csum_type"s,
+    "bluestore_compression_mode"s,
+    "bluestore_compression_algorithm"s,
+    "bluestore_compression_min_blob_size"s,
+    "bluestore_compression_min_blob_size_ssd"s,
+    "bluestore_compression_min_blob_size_hdd"s,
+    "bluestore_compression_max_blob_size"s,
+    "bluestore_compression_max_blob_size_ssd"s,
+    "bluestore_compression_max_blob_size_hdd"s,
+    "bluestore_compression_required_ratio"s,
+    "bluestore_max_alloc_size"s,
+    "bluestore_prefer_deferred_size"s,
+    "bluestore_prefer_deferred_size_hdd"s,
+    "bluestore_prefer_deferred_size_ssd"s,
+    "bluestore_deferred_batch_ops"s,
+    "bluestore_deferred_batch_ops_hdd"s,
+    "bluestore_deferred_batch_ops_ssd"s,
+    "bluestore_throttle_bytes"s,
+    "bluestore_throttle_deferred_bytes"s,
+    "bluestore_throttle_trace_rate"s,
+    "bluestore_throttle_cost_per_io_hdd"s,
+    "bluestore_throttle_cost_per_io_ssd"s,
+    "bluestore_throttle_cost_per_io"s,
+    "bluestore_max_blob_size"s,
+    "bluestore_max_blob_size_ssd"s,
+    "bluestore_max_blob_size_hdd"s,
+    "osd_memory_target"s,
+    "osd_memory_target_cgroup_limit_ratio"s,
+    "osd_memory_base"s,
+    "osd_memory_cache_min"s,
+    "osd_memory_expected_fragmentation"s,
+    "bluestore_cache_autotune"s,
+    "bluestore_cache_autotune_interval"s,
+    "bluestore_cache_age_bin_interval"s,
+    "bluestore_cache_kv_age_bins"s,
+    "bluestore_cache_kv_onode_age_bins"s,
+    "bluestore_cache_meta_age_bins"s,
+    "bluestore_cache_data_age_bins"s,
+    "bluestore_cache_data_shard_weighted"s,
+    "bluestore_warn_on_legacy_statfs"s,
+    "bluestore_warn_on_no_per_pool_omap"s,
+    "bluestore_warn_on_no_per_pg_omap"s,
+    "bluestore_warn_on_no_db_sharding"s,
+    "bluestore_warn_on_legacy_min_alloc_size"s,
+    "bluestore_min_alloc_size"s,
+    "bluestore_min_alloc_size_hdd"s,
+    "bluestore_min_alloc_size_ssd"s,
+    "bluestore_use_optimal_io_size_for_min_alloc_size"s,
+    "bluestore_max_defer_interval"s,
+    "bluestore_onode_segment_size"s,
+    "bluestore_allocator_lookup_policy"s,
+    "bluestore_volume_selection_reserved_factor"s,
+    "bluestore_volume_selection_reserved"s,
+    "bluefs_spillover_cleaner"s
   };
-  return KEYS;
 }
 
 void BlueStore::handle_conf_change(const ConfigProxy& conf,
@@ -5744,6 +2019,16 @@ void BlueStore::handle_conf_change(const ConfigProxy& conf,
       changed.count("bluestore_warn_on_no_per_pg_omap")) {
     _check_no_per_pg_or_pool_omap_alert();
   }
+  if (changed.count("bluestore_warn_on_no_db_sharding")) {
+    _check_no_db_sharding_alert();
+  }
+  if (changed.count("bluestore_warn_on_legacy_min_alloc_size") ||
+      changed.count("bluestore_min_alloc_size") ||
+      changed.count("bluestore_min_alloc_size_hdd") ||
+      changed.count("bluestore_min_alloc_size_ssd") ||
+      changed.count("bluestore_use_optimal_io_size_for_min_alloc_size")) {
+    _check_legacy_min_alloc_size_alert();
+  }
 
   if (changed.count("bluestore_csum_type")) {
     _set_csum();
@@ -5751,10 +2036,17 @@ void BlueStore::handle_conf_change(const ConfigProxy& conf,
   if (changed.count("bluestore_compression_mode") ||
       changed.count("bluestore_compression_algorithm") ||
       changed.count("bluestore_compression_min_blob_size") ||
-      changed.count("bluestore_compression_max_blob_size")) {
+      changed.count("bluestore_compression_min_blob_size_hdd") ||
+      changed.count("bluestore_compression_min_blob_size_ssd") ||
+      changed.count("bluestore_compression_max_blob_size") ||
+      changed.count("bluestore_compression_max_blob_size_hdd") ||
+      changed.count("bluestore_compression_max_blob_size_ssd")) {
     if (bdev) {
       _set_compression();
     }
+  }
+  if (changed.count("bluestore_onode_segment_size")) {
+    segment_size = (cct->_conf.get_val<Option::size_t>("bluestore_onode_segment_size"));
   }
   if (changed.count("bluestore_max_blob_size") ||
       changed.count("bluestore_max_blob_size_ssd") ||
@@ -5788,6 +2080,10 @@ void BlueStore::handle_conf_change(const ConfigProxy& conf,
       changed.count("bluestore_throttle_trace_rate")) {
     throttle.reset_throttle(conf);
   }
+  if (changed.count("bluestore_cache_data_shard_weighted")) {
+    cache_data_shard_weighted =
+      conf.get_val<bool>("bluestore_cache_data_shard_weighted");
+  }
   if (changed.count("bluestore_max_defer_interval")) {
     if (bdev) {
       _set_max_defer_interval();
@@ -5798,6 +2094,19 @@ void BlueStore::handle_conf_change(const ConfigProxy& conf,
       changed.count("osd_memory_cache_min") ||
       changed.count("osd_memory_expected_fragmentation")) {
     _update_osd_memory_options();
+  }
+  if (changed.count("bluestore_allocator_lookup_policy")) {
+    _update_allocator_lookup_policy();
+  }
+  if (changed.count("bluestore_volume_selection_reserved_factor") ||
+    changed.count("bluestore_volume_selection_reserved")) {
+    if (bluefs)
+      bluefs->update_volume_selector_from_config();
+  }
+  if (changed.count("bluefs_spillover_cleaner")) {
+    if (bluefs) {
+      bluefs->update_spillover_cleaner_from_config();
+    }
   }
 }
 
@@ -5817,8 +2126,6 @@ void BlueStore::_set_compression()
     s += cct->_conf->bluestore_compression_mode;
     _set_compression_alert(true, s.c_str());
   }
-
-  compressor = nullptr;
 
   if (cct->_conf->bluestore_compression_min_blob_size) {
     comp_min_blob_size = cct->_conf->bluestore_compression_min_blob_size;
@@ -5841,21 +2148,38 @@ void BlueStore::_set_compression()
       comp_max_blob_size = cct->_conf->bluestore_compression_max_blob_size_ssd;
     }
   }
-
-  auto& alg_name = cct->_conf->bluestore_compression_algorithm;
-  if (!alg_name.empty()) {
-    compressor = Compressor::create(cct, alg_name);
-    if (!compressor) {
+  if (compressors.size() == 0) {
+    compressors.resize(Compressor::COMP_ALG_LAST);
+    compressors[Compressor::COMP_ALG_NONE] = nullptr;
+    int alg = Compressor::COMP_ALG_NONE + 1;
+    while (alg < Compressor::COMP_ALG_LAST) {
+      compressors[alg] = Compressor::create(cct, alg);
+      ++alg;
+    }
+  }
+  auto alg_name = cct->_conf->bluestore_compression_algorithm;
+  CompressorRef c =
+   !alg_name.empty() ? Compressor::create(cct, alg_name) : CompressorRef();
+  if (c) {
+    ceph_assert(c->get_type() < int(compressors.size()));
+    def_compressor_alg = c->get_type();
+    alg_name = c->get_type_name(); // let's use actual resulting alg name
+  } else {
+    if (!alg_name.empty()) {
       derr << __func__ << " unable to initialize " << alg_name.c_str() << " compressor"
            << dendl;
       _set_compression_alert(false, alg_name.c_str());
+    } else {
+      _clear_compression_alert();
     }
+    def_compressor_alg = Compressor::COMP_ALG_NONE;
+    alg_name = "(none)";
   }
- 
   dout(10) << __func__ << " mode " << Compressor::get_comp_mode_name(comp_mode)
-	   << " alg " << (compressor ? compressor->get_type_name() : "(none)")
+	   << " alg " << alg_name
 	   << " min_blob " << comp_min_blob_size
 	   << " max_blob " << comp_max_blob_size
+           << " segment_size " << segment_size
 	   << dendl;
 }
 
@@ -5918,6 +2242,24 @@ void BlueStore::_update_osd_memory_options()
            << dendl;
 }
 
+
+void BlueStore::_update_allocator_lookup_policy()
+{
+  auto policy = cct->_conf.get_val<string>("bluestore_allocator_lookup_policy");
+  if (policy == "hdd_optimized") {
+    use_last_allocator_lookup_position = true;
+  } else if (policy == "ssd_optimized") {
+    use_last_allocator_lookup_position = false;
+  } else {
+    // Apply "auto" policy for everything else.
+    // Which means reusing last lookup position for hdds.
+    use_last_allocator_lookup_position = _use_rotational_settings();
+  }
+  dout(5) << __func__
+          << " use_last_lookup_position " << use_last_allocator_lookup_position
+          << dendl;
+}
+
 int BlueStore::_set_cache_sizes()
 {
   ceph_assert(bdev);
@@ -5926,6 +2268,8 @@ int BlueStore::_set_cache_sizes()
       cct->_conf.get_val<double>("bluestore_cache_autotune_interval");
   cache_age_bin_interval =
       cct->_conf.get_val<double>("bluestore_cache_age_bin_interval");
+  cache_data_shard_weighted =
+      cct->_conf.get_val<bool>("bluestore_cache_data_shard_weighted");
   auto _set_bin = [&](std::string conf_name, std::vector<uint64_t>* intervals)
   {
     std::string intervals_str = cct->_conf.get_val<std::string>(conf_name);
@@ -6009,32 +2353,62 @@ int BlueStore::_set_cache_sizes()
 
 int BlueStore::write_meta(const std::string& key, const std::string& value)
 {
-  bluestore_bdev_label_t label;
-  string p = path + "/block";
-  int r = _read_bdev_label(cct, p, &label);
-  if (r < 0) {
+  if (!bdev || !bdev->supported_bdev_label()) {
+    // skip bdev label section if not supported
     return ObjectStore::write_meta(key, value);
   }
-  label.meta[key] = value;
-  r = _write_bdev_label(cct, p, label);
-  ceph_assert(r == 0);
+  string p = path + "/block";
+  if (bdev_label_valid_locations.empty()) {
+    _read_multi_bdev_label(cct, bdev, p, fsid, &bdev_label, &bdev_label_valid_locations,
+      &bdev_label_multi, &bdev_label_epoch);
+  }
+  if (!bdev_label_valid_locations.empty()) {
+    bdev_label.meta[key] = value;
+    if (bdev_label_multi) {
+      bdev_label_epoch++;
+      bdev_label.meta["epoch"] = std::to_string(bdev_label_epoch);
+    }
+    int r = _write_bdev_label(cct, bdev, p, bdev_label, bdev_label_valid_locations);
+    ceph_assert(r == 0);
+  }
   return ObjectStore::write_meta(key, value);
 }
 
 int BlueStore::read_meta(const std::string& key, std::string *value)
 {
-  bluestore_bdev_label_t label;
+  BlockDevice* local_bdev = bdev;
+  auto close_bdev = make_scope_guard([&] {
+    if (!bdev && local_bdev) {
+      local_bdev->close();
+      delete local_bdev;
+    }
+  });
+  if (!local_bdev) {
+    string p = path + "/block";
+    local_bdev = BlockDevice::create(cct, p, nullptr, nullptr, nullptr, nullptr);
+    int r = local_bdev->open(p);
+    if (r < 0) {
+      delete local_bdev;
+      local_bdev = nullptr;
+    }
+  }
+  if (!local_bdev || !local_bdev->supported_bdev_label()) {
+    // skip bdev label section if not supported
+    return ObjectStore::read_meta(key, value);
+  }
   string p = path + "/block";
-  int r = _read_bdev_label(cct, p, &label);
-  if (r < 0) {
-    return ObjectStore::read_meta(key, value);
+  if (bdev_label_valid_locations.empty()) {
+    _read_multi_bdev_label(cct, local_bdev, p, fsid, &bdev_label, &bdev_label_valid_locations,
+      &bdev_label_multi, &bdev_label_epoch);
   }
-  auto i = label.meta.find(key);
-  if (i == label.meta.end()) {
-    return ObjectStore::read_meta(key, value);
+  if (!bdev_label_valid_locations.empty()) {
+    auto i = bdev_label.meta.find(key);
+    if (i != bdev_label.meta.end()) {
+      *value = i->second;
+      return 0;
+    }
   }
-  *value = i->second;
-  return 0;
+  return ObjectStore::read_meta(key, value);
 }
 
 
@@ -6085,6 +2459,11 @@ void BlueStore::_init_logger()
 	    "Sum for stored bytes",
 	    "st_b",
 	    PerfCountersBuilder::PRIO_CRITICAL,
+	    unit_t(UNIT_BYTES));
+  b.add_u64(l_bluestore_omap, "omap_bytes",
+	    "Sum of bytes in OMAPs",
+	    "omap",
+	    PerfCountersBuilder::PRIO_INTERESTING,
 	    unit_t(UNIT_BYTES));
   b.add_u64(l_bluestore_fragmentation, "fragmentation_micros",
             "How fragmented bluestore free space is (free extents / max possible number of free extents) * 1000",
@@ -6187,6 +2566,9 @@ void BlueStore::_init_logger()
 
   // write op stats
   //****************************************
+  b.add_time_avg(l_bluestore_write_lat, "write_lat",
+	    "write_op average execution time",
+	    "aw", PerfCountersBuilder::PRIO_USEFUL);
   b.add_u64_counter(l_bluestore_write_big, "write_big",
 		    "Large aligned writes into fresh blobs");
   b.add_u64_counter(l_bluestore_write_big_bytes, "write_big_bytes",
@@ -6256,6 +2638,18 @@ void BlueStore::_init_logger()
   b.add_u64_counter(l_bluestore_write_small_skipped_bytes,
       "write_small_skipped_bytes",
       "Small writes into existing or sparse small blobs skipped due to zero detection (bytes)");
+
+  b.add_time_avg(l_bluestore_buffer_miss_lat, "buffer_miss_lat", "Avg data cache miss disk latency"); //bluestore data buffer
+
+  
+
+  b.add_time_avg(l_bluestore_onode_miss_lat, "onode_miss_lat",
+      "Average onode miss latency",
+      "ro_l");
+
+  b.add_time_avg(l_bluestore_onode_shard_miss_lat,
+               "onode_shard_miss_lat",
+               "Average onode shard miss latency"); 
   //****************************************
 
   // compressions stats
@@ -6302,6 +2696,8 @@ void BlueStore::_init_logger()
 	    "Number of extents in cache");
   b.add_u64(l_bluestore_blobs, "onode_blobs",
 	    "Number of blobs in cache");
+  b.add_u64(l_bluestore_spanning_blobs, "onode_spanning_blobs",
+            "Number of spanning blobs in loaded onodes");
   //****************************************
 
   // buffer cache stats
@@ -6319,10 +2715,10 @@ void BlueStore::_init_logger()
 	    PerfCountersBuilder::PRIO_DEBUGONLY,
 	    unit_t(UNIT_BYTES));
   b.add_u64_counter(l_bluestore_buffer_miss_bytes, "buffer_miss_bytes",
-	    "Sum for bytes of read missed in the cache",
-	    NULL,
-	    PerfCountersBuilder::PRIO_DEBUGONLY,
-	    unit_t(UNIT_BYTES));
+     "Sum for bytes of read missed in the cache",
+     NULL,
+     PerfCountersBuilder::PRIO_DEBUGONLY,
+     unit_t(UNIT_BYTES));
   //****************************************
 
   // internal stats
@@ -6359,9 +2755,6 @@ void BlueStore::_init_logger()
   //****************************************
   // other client ops latencies
   //****************************************
-  b.add_time_avg(l_bluestore_omap_seek_to_first_lat, "omap_seek_to_first_lat",
-    "Average omap iterator seek_to_first call latency",
-    "osfl", PerfCountersBuilder::PRIO_USEFUL);
   b.add_time_avg(l_bluestore_omap_upper_bound_lat, "omap_upper_bound_lat",
     "Average omap iterator upper_bound call latency",
     "oubl", PerfCountersBuilder::PRIO_USEFUL);
@@ -6388,6 +2781,54 @@ void BlueStore::_init_logger()
   b.add_time_avg(l_bluestore_truncate_lat, "truncate_lat",
     "Average truncate latency",
     "tr_l", PerfCountersBuilder::PRIO_USEFUL);
+  b.add_time_avg(l_bluestore_exists_lat, "exists_lat",
+    "Average exists call latency",
+    "exst", PerfCountersBuilder::PRIO_USEFUL);
+  b.add_time_avg(l_bluestore_stat_lat, "stat_lat",
+    "Average stat call latency",
+    "stat", PerfCountersBuilder::PRIO_USEFUL);
+  b.add_time_avg(l_bluestore_getattr_lat, "getattr_lat",
+    "Average getattr/getattrs call latency",
+    "gatr", PerfCountersBuilder::PRIO_USEFUL);
+  b.add_time_avg(l_bluestore_fiemap_lat, "fiemap_lat",
+    "Average fiemap call latency",
+    "fmap", PerfCountersBuilder::PRIO_USEFUL);
+  b.add_time_avg(l_bluestore_omap_get_lat, "omap_get_lat",
+    "Average omap read (omap_get/omap_get_header/omap_check_keys) latency",
+    "omgt", PerfCountersBuilder::PRIO_USEFUL);
+  b.add_time_avg(l_bluestore_clone_lat, "clone_lat",
+    "Average clone/clone_range operation latency",
+    "clon", PerfCountersBuilder::PRIO_USEFUL);
+  b.add_time_avg(l_bluestore_change_attr_lat, "chgattr_lat",
+    "Average setattr/setattrs/rmattr/rmattrs latency",
+    "chg", PerfCountersBuilder::PRIO_USEFUL);
+  b.add_time_avg(l_bluestore_touch_lat, "touch_lat",
+    "Average touch latency",
+    "tuch", PerfCountersBuilder::PRIO_USEFUL);
+  b.add_time_avg(l_bluestore_zero_lat, "zero_lat",
+    "Average zero latency",
+    "zero", PerfCountersBuilder::PRIO_USEFUL);
+  b.add_time_avg(l_bluestore_omap_set_lat, "omap_set_lat",
+    "Average omap write (setkeys/setheader/rmkeys/rmkey_range) latency",
+    "omst", PerfCountersBuilder::PRIO_USEFUL);
+  b.add_time_avg(l_bluestore_rename_lat, "rename_lat",
+    "Average rename latency",
+    "rnam", PerfCountersBuilder::PRIO_USEFUL);
+  b.add_time_avg(l_bluestore_collection_lat, "collection_lat",
+    "Average collection metadata query latency (list/exists/bits)",
+    "coll", PerfCountersBuilder::PRIO_USEFUL);
+  b.add_time_avg(l_bluestore_other_ops_lat, "other_ops_lat",
+    "Average latency of other/rare write ops (set_alloc_hint, set_collection_opts, collection create)",
+    "otho", PerfCountersBuilder::PRIO_USEFUL);
+  b.add_time_avg(l_bluestore_split_collection_lat, "split_collection_lat",
+    "Average split_collection latency",
+    "spcl", PerfCountersBuilder::PRIO_USEFUL);
+  b.add_time_avg(l_bluestore_merge_collection_lat, "merge_collection_lat",
+    "Average merge_collection latency",
+    "mgcl", PerfCountersBuilder::PRIO_USEFUL);
+  b.add_time_avg(l_bluestore_remove_collection_lat, "remove_collection_lat",
+    "Average remove_collection latency",
+    "rmcl", PerfCountersBuilder::PRIO_USEFUL);
   //****************************************
 
   // slow op count
@@ -6411,6 +2852,16 @@ void BlueStore::_init_logger()
     "slow_read_wait_aio_count",
     "Slow op count for read wait aio",
     "srwc",
+    PerfCountersBuilder::PRIO_USEFUL);
+  b.add_u64_counter(l_bluestore_slow_op_normal_count,
+    "slow_op_normal_count",
+    "Slow Normal op count in BlueStore",
+    "snoc",
+    PerfCountersBuilder::PRIO_USEFUL);
+  b.add_u64_counter(l_bluestore_slow_op_scrub_count,
+    "slow_op_scrub_count",
+    "Slow Scrub op count in BlueStore",
+    "ssoc",
     PerfCountersBuilder::PRIO_USEFUL);
 
   // Resulting size axis configuration for op histograms, values are in bytes
@@ -6436,6 +2887,19 @@ void BlueStore::_init_logger()
   b.add_time_avg(l_bluestore_allocator_lat, "allocator_lat",
     "Average bluestore allocator latency",
     "bsal",
+    PerfCountersBuilder::PRIO_USEFUL);
+
+  // Fragmentation Tracking counters
+  //****************************************
+  b.add_time_avg(l_bluestore_runtime_frag_lat,
+    "runtime_frag_lat",
+    "Latency of runtime fragmentation measurement",
+    "rfl",
+    PerfCountersBuilder::PRIO_USEFUL);
+  b.add_time_avg(l_bluestore_static_frag_lat,
+    "static_frag_lat",
+    "Latency of static fragmentation measurement during scrub",
+    "sfl",
     PerfCountersBuilder::PRIO_USEFUL);
 
   logger = b.create_perf_counters();
@@ -6466,11 +2930,17 @@ int BlueStore::get_block_device_fsid(CephContext* cct, const string& path,
 				     uuid_d *fsid)
 {
   bluestore_bdev_label_t label;
-  int r = _read_bdev_label(cct, path, &label);
-  if (r < 0)
-    return r;
-  *fsid = label.osd_uuid;
-  return 0;
+  string bdev_path = path + "/block";
+  unique_ptr<BlockDevice> bdev(BlockDevice::create(cct, bdev_path, nullptr, nullptr, nullptr, nullptr));
+  int r = bdev->open(bdev_path);
+  if (r == 0) {
+    r = _read_multi_bdev_label(cct, bdev.get(), bdev_path, uuid_d(), &label);
+  }
+  if (r == 0) {
+    *fsid = label.osd_uuid;
+  }
+  bdev->close();
+  return r;
 }
 
 int BlueStore::_open_path()
@@ -6493,10 +2963,15 @@ void BlueStore::_close_path()
   path_fd = -1;
 }
 
-int BlueStore::_write_bdev_label(CephContext *cct,
-				 const string &path, bluestore_bdev_label_t label)
+int BlueStore::_write_bdev_label(
+  CephContext *cct,
+  BlockDevice* bdev,
+  const string &path,
+  bluestore_bdev_label_t label,
+  std::vector<uint64_t> locations)
 {
-  dout(10) << __func__ << " path " << path << " label " << label << dendl;
+  dout(10) << __func__ << " path " << path << " label " << label
+    << " locations " << locations << dendl;
   bufferlist bl;
   encode(label, bl);
   uint32_t crc = bl.crc32c(-1);
@@ -6506,50 +2981,72 @@ int BlueStore::_write_bdev_label(CephContext *cct,
   z.zero();
   bl.append(std::move(z));
 
-  int fd = TEMP_FAILURE_RETRY(::open(path.c_str(), O_WRONLY|O_CLOEXEC|O_DIRECT));
-  if (fd < 0) {
-    fd = -errno;
-    derr << __func__ << " failed to open " << path << ": " << cpp_strerror(fd)
-	 << dendl;
-    return fd;
-  }
   bl.rebuild_aligned_size_and_memory(BDEV_LABEL_BLOCK_SIZE, BDEV_LABEL_BLOCK_SIZE, IOV_MAX);
-  int r = bl.write_fd(fd);
-  if (r < 0) {
-    derr << __func__ << " failed to write to " << path
-	 << ": " << cpp_strerror(r) << dendl;
+  int r = 0;
+  ceph_assert(locations.size() > 0);
+  uint64_t dev_size = bdev->get_size();
+  int failed_r = 0;
+  bool wrote_at_least_one = false;
+  for (uint64_t position : locations) {
+    if (position + BDEV_LABEL_BLOCK_SIZE <= dev_size) {
+      r = bdev->write(position, bl, false);
+      if (r == 0) {
+        wrote_at_least_one = true;
+      } else {
+        derr << __func__ << " failed to write to " << path
+          << " at location 0x" << std::hex << position << std::dec
+          << ": " << cpp_strerror(r) << dendl;
+        failed_r = r;
+      }
+    }
+  }
+  if (!wrote_at_least_one) {
+    derr << __func__ << " failed to write to any of bdev locations" << dendl;
+    r = failed_r;
     goto out;
   }
-  r = ::fsync(fd);
+  r = bdev->flush();
   if (r < 0) {
     derr << __func__ << " failed to fsync " << path
-	 << ": " << cpp_strerror(r) << dendl;
+      << ": " << cpp_strerror(r) << dendl;
   }
 out:
-  VOID_TEMP_FAILURE_RETRY(::close(fd));
   return r;
 }
+/*
+  Reads bdev label at specific position.
 
-int BlueStore::_read_bdev_label(CephContext* cct, const string &path,
-				bluestore_bdev_label_t *label)
+  Returns:
+  0 - label read successful
+  1 - position outside device
+  <0 - error
+*/
+int BlueStore::_read_bdev_label(
+  CephContext* cct,
+  BlockDevice* bdev,
+  const std::string &path,
+  bluestore_bdev_label_t *label,
+  uint64_t disk_position)
 {
-  dout(10) << __func__ << dendl;
-  int fd = TEMP_FAILURE_RETRY(::open(path.c_str(), O_RDONLY|O_CLOEXEC));
-  if (fd < 0) {
-    fd = -errno;
-    derr << __func__ << " failed to open " << path << ": " << cpp_strerror(fd)
-	 << dendl;
-    return fd;
-  }
+  dout(10) << __func__ << " position=0x" << std::hex << disk_position << std::dec << dendl;
+  ceph_assert(bdev);
   bufferlist bl;
-  int r = bl.read_fd(fd, BDEV_LABEL_BLOCK_SIZE);
-  VOID_TEMP_FAILURE_RETRY(::close(fd));
+  unique_ptr<char[]> buf(new char[BDEV_LABEL_BLOCK_SIZE]);
+  uint64_t dev_size = bdev->get_size();
+  if (dev_size < disk_position + BDEV_LABEL_BLOCK_SIZE) {
+    dout(10) << __func__ << " position=0x" << std::hex << disk_position
+      << " dev size=0x" << dev_size << std::dec << dendl;
+    return 1;
+  }
+  int r = bdev->read_random(disk_position, BDEV_LABEL_BLOCK_SIZE, buf.get(), false);
   if (r < 0) {
     derr << __func__ << " failed to read from " << path
-	 << ": " << cpp_strerror(r) << dendl;
-    return r;
+         << " at 0x" << std::hex << disk_position << std::dec
+         <<": " << cpp_strerror(r) << dendl;
+    return -EIO;
   }
 
+  bl.append(buf.get(), BDEV_LABEL_BLOCK_SIZE);
   uint32_t crc, expected_crc;
   auto p = bl.cbegin();
   try {
@@ -6560,35 +3057,201 @@ int BlueStore::_read_bdev_label(CephContext* cct, const string &path,
     decode(expected_crc, p);
   }
   catch (ceph::buffer::error& e) {
-    derr << __func__ << " unable to decode label " << path.c_str()
-         << " at offset " << p.get_off()
-	 << ": " << e.what()
-	 << dendl;
+    // We can still get here in non-erroneous scenarios,
+    // hence do not log that as an error
+    dout(0) << __func__ << " " << path.c_str() << " data at 0x" << std::hex << disk_position
+      << std::dec << ", " << "unable to decode label "
+      << dendl;
     return -ENOENT;
   }
   if (crc != expected_crc) {
-    derr << __func__ << " bad crc on label, expected " << expected_crc
-	 << " != actual " << crc << dendl;
+    // We can still get here in non-erroneousscenarios,
+    // hence do not log that as an error
+    dout(0) << __func__ << " bad crc on label, expected " << expected_crc
+	    << " != actual " << crc << dendl;
     return -EIO;
   }
   dout(10) << __func__ << " got " << *label << dendl;
   return 0;
 }
 
+/**
+  Reads device label.
+  fsid            - Fsid to look for. If zero, accept any.
+  *out_label      - Filled if reading of label is considered successful.
+  *out_valid_positions - List of locations that contained valid labels.
+  *out_is_multi  -  Whether the label is regular or multi label with epoch.
+  *out_epoch     -  Epoch of label.
+
+  Returns:
+  0    When all label are read
+  1    When some, but not all labels are read
+  -ENOENT Otherwise
+*/
+int BlueStore::_read_multi_bdev_label(
+  CephContext* cct,
+  BlockDevice* bdev,
+  const string& path,
+  uuid_d fsid,
+  bluestore_bdev_label_t *out_label,
+  std::vector<uint64_t>* out_valid_positions,
+  bool* out_is_multi,
+  int64_t* out_epoch)
+{
+  dout(10) << __func__ << dendl;
+  ceph_assert(bdev);
+  ceph_assert(out_label);
+  // go and try read all possible bdev labels.
+  // if only first bdev label is correct, it must not have "multi=yes" key.
+  bool any_fsid = cct->_conf->bluestore_debug_permit_any_bdev_label;
+  int64_t epoch = -1;
+  bool all_labels_valid = true;
+  for (uint64_t position : bdev_label_positions) {
+    bluestore_bdev_label_t label;
+    int r = _read_bdev_label(cct, bdev, path, &label, position);
+    if (r == 0 && (fsid.is_zero() || label.osd_uuid == fsid || any_fsid)) {
+      auto i = label.meta.find("multi");
+      bool is_multi = i != label.meta.end() && i->second == "yes";
+      if (position == BDEV_FIRST_LABEL_POSITION && !is_multi) {
+        // we have a single-label case
+        *out_label = label;
+        if (out_is_multi) {
+          *out_is_multi = false;
+        }
+        if(out_valid_positions) {
+          out_valid_positions->push_back(position);
+        }
+        goto done;
+      }
+      if (!is_multi) {
+        // for not base bdev position, it has to be cloned to be considered
+        continue;
+      }
+      //from now on, only accept same fsid, unless overriden by config
+      fsid = label.osd_uuid;
+      i = label.meta.find("epoch");
+      if (i != label.meta.end()) {
+        int64_t v = atoll(i->second.c_str());
+        if (v > epoch) {
+          epoch = v;
+          *out_label = label;
+          if(out_valid_positions) {
+            // clear out old versions
+            out_valid_positions->clear();
+          }
+        } else if (v < epoch) {
+          derr << __func__ << " label at 0x" << std::hex << position << std::dec
+               << " has outdated epoch=" << v << " current=" << epoch << dendl;
+        }
+        if(v == epoch && out_valid_positions) {
+          out_valid_positions->push_back(position);
+        }
+      } else {
+        derr << __func__ << " label at 0x" << std::hex << position << std::dec
+             << " is multi=yes but no epoch" << dendl;
+      }
+    } else if (r == 0) {
+      derr << __func__ << " label at 0x" << std::hex << position << std::dec
+        << " correct, but osd_uuid=" << label.osd_uuid << " need=" << fsid << dendl;
+      all_labels_valid = false;
+    } else if (r == 1) {
+      // tried to read but no disk
+    } else {
+      all_labels_valid = false;
+    }
+  }
+  if (epoch != -1) {
+    if (out_epoch) {
+      *out_epoch = epoch;
+    }
+    if (out_is_multi) {
+      *out_is_multi = true;
+    }
+  } else {
+    // not even one label read properly
+    derr << "No valid bdev label found" << dendl;
+    return -ENOENT;
+  }
+  done:
+  dout(10) << __func__ << " got " << *out_label
+           << (all_labels_valid ? " all labels valid " : " some labels missing ")
+           << dendl;
+  return all_labels_valid ? 0 : 1;
+}
+
+void BlueStore::_main_bdev_label_try_reserve()
+{
+  // Try to mark bdev label locations as used.
+  // This is possible if location is not allocated.
+  // If location us used, remove it from list of places to write label.
+  // We operate on BlueStore's main device allocator `alloc`.
+  ceph_assert(alloc);
+  ceph_assert(bdev);
+  ceph_assert(bdev_label_multi == true);
+  vector<uint64_t> candidate_positions;
+  vector<uint64_t> accepted_positions;
+  dout(20) << __func__ << " input " << bdev_label_valid_locations << dendl;
+  uint64_t lsize = std::max(BDEV_LABEL_BLOCK_SIZE, min_alloc_size);
+  for (uint64_t location : bdev_label_valid_locations) {
+    if (location != BDEV_FIRST_LABEL_POSITION) {
+      candidate_positions.push_back(location);
+    }
+  }
+  auto look_for_bdev = [&](uint64_t free_location, uint64_t free_length) {
+    for (size_t i = 0; i < candidate_positions.size();) {
+      uint64_t location = candidate_positions[i];
+      if (free_location <= location &&
+          location + lsize <= free_location + free_length) {
+        accepted_positions.push_back(location);
+        candidate_positions.erase(candidate_positions.begin() + i);
+      } else {
+        ++i;
+      }
+    }
+  };
+  // Iterating over free is very inefficient.
+  // We can do it here only because its only on init, otherwise it would be unacceptable.
+  // Here we could use some API like: alloc->allocate_at().
+  // When we create it, replace code.
+  alloc->foreach(look_for_bdev);
+  for (auto& location : accepted_positions) {
+    alloc->init_rm_free(location, lsize);
+  }
+
+  for (size_t i = 0; i < candidate_positions.size(); i++) {
+    uint64_t location = candidate_positions[i];
+    derr << __func__ << " bdev label location 0x" << std::hex << location << std::dec
+         << " occupied by BlueStore object or BlueFS file, disabling" << dendl;
+    std::erase(bdev_label_valid_locations, candidate_positions[i]);
+  }
+  dout(20) << __func__ << " result " << bdev_label_valid_locations << dendl;
+}
+
+void BlueStore::_main_bdev_label_remove(Allocator* an_alloc)
+{
+  ceph_assert(bdev_label_multi == true);
+  uint64_t lsize = std::max(BDEV_LABEL_BLOCK_SIZE, min_alloc_size);
+  for (size_t location : bdev_label_valid_locations) {
+    if (location != BDEV_FIRST_LABEL_POSITION)
+      an_alloc->init_add_free(location, lsize);
+  }
+}
+
 int BlueStore::_check_or_set_bdev_label(
-  string path, uint64_t size, string desc, bool create)
+  BlockDevice* bdev, const string& path,
+  const string& desc, bool create)
 {
   bluestore_bdev_label_t label;
   if (create) {
     label.osd_uuid = fsid;
-    label.size = size;
+    label.size = bdev->get_size();
     label.btime = ceph_clock_now();
     label.description = desc;
-    int r = _write_bdev_label(cct, path, label);
+    int r = _write_bdev_label(cct, bdev, path, label, {BDEV_FIRST_LABEL_POSITION});
     if (r < 0)
       return r;
   } else {
-    int r = _read_bdev_label(cct, path, &label);
+    int r = _read_bdev_label(cct, bdev, path, &label, BDEV_FIRST_LABEL_POSITION);
     if (r < 0)
       return r;
     if (cct->_conf->bluestore_debug_permit_any_bdev_label) {
@@ -6602,6 +3265,128 @@ int BlueStore::_check_or_set_bdev_label(
   }
   return 0;
 }
+
+int BlueStore::_set_main_bdev_label()
+{
+  uint64_t size = bdev->get_size();
+  bdev_label_valid_locations.clear();
+  bluestore_bdev_label_t& label = bdev_label;
+  label.osd_uuid = fsid;
+  label.size = size;
+  label.btime = ceph_clock_now();
+  label.description = "main";
+  if (cct->_conf.get_val<bool>("bluestore_bdev_label_multi")) {
+    label.meta["multi"] = "yes";
+    label.meta["epoch"] = "1";
+    bdev_label_multi = true;
+    bdev_label_epoch = 1;
+    for (uint64_t position : bdev_label_positions) {
+      if (position + BDEV_LABEL_BLOCK_SIZE <= size) {
+        bdev_label_valid_locations.push_back(position);
+      }
+    }
+  } else {
+    bdev_label_valid_locations.push_back(BDEV_FIRST_LABEL_POSITION);
+  }
+  int r = _write_bdev_label(cct, bdev, path + "/block", label, bdev_label_valid_locations);
+  if (r < 0)
+    return r;
+  return 0;
+}
+
+int BlueStore::_check_main_bdev_label()
+{
+  string block_path = path + "/block";
+  int r = _read_multi_bdev_label(cct, bdev, block_path, fsid, &bdev_label,
+    &bdev_label_valid_locations, &bdev_label_multi, &bdev_label_epoch);
+  if (r < 0)
+    return r;
+  if (cct->_conf->bluestore_debug_permit_any_bdev_label) {
+    dout(20) << __func__ << " bdev " << block_path << " fsid " << bdev_label.osd_uuid
+      << " and fsid " << fsid << " check bypassed" << dendl;
+  } else if (bdev_label.osd_uuid != fsid) {
+    derr << __func__ << " bdev " << block_path << " fsid " << bdev_label.osd_uuid
+      << " does not match our fsid " << fsid << dendl;
+    return -EIO;
+  }
+  if (bluestore_bdev_label_require_all && r != 0) {
+    // We are about to complain that some labels failed.
+    // But in case if we expanded block device some labels will not be good.
+    uint64_t lsize = std::max(BDEV_LABEL_BLOCK_SIZE, min_alloc_size);
+    uint32_t valid_locations = 0;
+    for (uint64_t loc : bdev_label_positions) {
+      if (loc + lsize <= bdev_label.size) {
+        ++valid_locations;
+      }
+    }
+    if (valid_locations > bdev_label_valid_locations.size()) {
+      derr << __func__ << " not all labels read properly, "
+           << valid_locations << "!=" << bdev_label_valid_locations.size()
+           << dendl;
+      return -EIO;
+    }
+  }
+  return 0;
+}
+
+int BlueStore::read_bdev_label_at_pos(
+  CephContext* cct,
+  const std::string &bdev_path,
+  uint64_t disk_position,
+  bluestore_bdev_label_t *label)
+{
+  unique_ptr<BlockDevice> bdev(BlockDevice::create(
+    cct, bdev_path, nullptr, nullptr, nullptr, nullptr));
+  if (!bdev) {
+    return -EIO;
+  }
+  bdev->set_no_exclusive_lock();
+  int r = bdev->open(bdev_path);
+  if (r < 0)
+    return r;
+  r = _read_bdev_label(cct, bdev.get(), bdev_path, label, disk_position);
+  bdev->close();
+  return r;
+}
+
+int BlueStore::read_bdev_label(
+  CephContext* cct,
+  const std::string &path,
+  bluestore_bdev_label_t* out_label,
+  std::vector<uint64_t>* out_valid_positions,
+  bool* out_is_multi,
+  int64_t* out_epoch)
+{
+  unique_ptr<BlockDevice> bdev(BlockDevice::create(
+    cct, path, nullptr, nullptr, nullptr, nullptr));
+  if (!bdev) {
+    return -EIO;
+  }
+  bdev->set_no_exclusive_lock();
+  int r = bdev->open(path);
+  if (r < 0)
+    return r;
+  uuid_d fsid;
+  r = BlueStore::_read_multi_bdev_label(
+    cct, bdev.get(), path, fsid, out_label, out_valid_positions, out_is_multi, out_epoch);
+  bdev->close();
+  return r;
+}
+int BlueStore::write_bdev_label(
+  CephContext* cct, const std::string &path,
+  const bluestore_bdev_label_t& label, uint64_t disk_position)
+{
+  unique_ptr<BlockDevice> bdev(BlockDevice::create(
+    cct, path, nullptr, nullptr, nullptr, nullptr));
+  int r = bdev->open(path);
+  if (r < 0)
+    return r;
+  r = BlueStore::_write_bdev_label(
+    cct, bdev.get(), path, label, {disk_position});
+  bdev->close();
+  return r;
+}
+
 
 void BlueStore::_set_alloc_sizes(void)
 {
@@ -6640,19 +3425,62 @@ int BlueStore::_open_bdev(bool create)
 {
   ceph_assert(bdev == NULL);
   string p = path + "/block";
-  bdev = BlockDevice::create(cct, p, aio_cb, static_cast<void*>(this), discard_cb, static_cast<void*>(this));
-  int r = bdev->open(p);
+  bdev = BlockDevice::create(cct, p, aio_cb, static_cast<void*>(this), discard_cb, static_cast<void*>(this), "bluestore");
+  int r = 0;
+  int plugin_preload_r = 0;
+  if (cct->_conf->bluestore_use_ebd) {
+    //load plugins
+    plugin_preload_r = extblkdev::preload(cct);
+    // do not complain yet. wait until we check "extblkdev" meta.
+  }
+
+  r = bdev->open(p);
   if (r < 0)
     goto fail;
 
-  if (create && cct->_conf->bdev_enable_discard) {
+  if (create &&
+      cct->_conf.get_val<bool>("bluestore_discard_on_mkfs")) {
     interval_set<uint64_t> whole_device;
+    dout(5) << __func__ << " trimming device:" << p << dendl;
     whole_device.insert(0, bdev->get_size());
-    bdev->try_discard(whole_device, false);
+    bdev->try_discard(whole_device, false, true);
+    dout(5) << __func__ << " trimmed device:" << p << dendl;
+  }
+
+  if (!create && cct->_conf->bluestore_use_ebd) {
+    // for regular bdev opens check if it was deployed with plugin
+    ebd_health_alert.clear();
+    string meta_plugin_id;
+    r = read_meta("extblkdev", &meta_plugin_id);
+    if (r == 0) {
+      // plugin selection fixed to meta, plugins must be loaded
+      if (plugin_preload_r != 0) {
+        // we will complain twice - once generally about not loading plugins,
+        // and later that specific plugin is not ready
+        derr << "Failed preloading extblkdev plugins, error code: " << plugin_preload_r << dendl;
+      }
+      string bdev_plugin_id;
+      r = bdev->detect_ebd(bdev_plugin_id);
+      if (r != 0) {
+        ebd_health_alert = "plugin '" + meta_plugin_id + "' not loaded";
+        derr << __func__ << " plugin " << meta_plugin_id << " not loaded" << dendl;
+      } else {
+        if (meta_plugin_id != bdev_plugin_id) {
+          ebd_health_alert = " plugin '" + meta_plugin_id + "' used on mkfs, "
+            "but now uses plugin '" + bdev_plugin_id + "'";
+          derr << __func__ << " plugin '" << meta_plugin_id << "' used on mkfs, "
+            << "but now uses plugin '" << bdev_plugin_id << "'" << dendl;
+        }
+      }
+    }
   }
 
   if (bdev->supported_bdev_label()) {
-    r = _check_or_set_bdev_label(p, bdev->get_size(), "main", create);
+    if (create) {
+      r = _set_main_bdev_label();
+    } else {
+      r = _check_main_bdev_label();
+    }
     if (r < 0)
       goto fail_close;
   }
@@ -6736,69 +3564,17 @@ int BlueStore::_open_fm(KeyValueDB::Transaction t,
     ceph_assert(cct->_conf->bdev_block_size <= min_alloc_size);
 
     uint64_t alloc_size = min_alloc_size;
-    if (!bdev->is_smr() && freelist_type == "zoned") {
-      derr << "non-SMR device (or SMR support not built-in) but freelist_type = zoned"
-	   << dendl;
-      return -EINVAL;
-    }
-
     fm->create(bdev->get_size(), alloc_size, t);
 
-    // allocate superblock reserved space.  note that we do not mark
-    // bluefs space as allocated in the freelist; we instead rely on
-    // bluefs doing that itself.
     auto reserved = _get_ondisk_reserved();
     if (fm_restore) {
       // we need to allocate the full space in restore case
       // as later we will add free-space marked in the allocator file
       fm->allocate(0, bdev->get_size(), t);
     } else {
-      // allocate superblock reserved space.  note that we do not mark
-      // bluefs space as allocated in the freelist; we instead rely on
-      // bluefs doing that itself.
-      fm->allocate(0, reserved, t);
-    }
-    // debug code - not needed for NULL FM
-    if (cct->_conf->bluestore_debug_prefill > 0) {
-      uint64_t end = bdev->get_size() - reserved;
-      dout(1) << __func__ << " pre-fragmenting freespace, using "
-	      << cct->_conf->bluestore_debug_prefill << " with max free extent "
-	      << cct->_conf->bluestore_debug_prefragment_max << dendl;
-      uint64_t start = p2roundup(reserved, min_alloc_size);
-      uint64_t max_b = cct->_conf->bluestore_debug_prefragment_max / min_alloc_size;
-      float r = cct->_conf->bluestore_debug_prefill;
-      r /= 1.0 - r;
-      bool stop = false;
-
-      while (!stop && start < end) {
-	uint64_t l = (rand() % max_b + 1) * min_alloc_size;
-	if (start + l > end) {
-	  l = end - start;
-          l = p2align(l, min_alloc_size);
-        }
-        ceph_assert(start + l <= end);
-
-	uint64_t u = 1 + (uint64_t)(r * (double)l);
-	u = p2roundup(u, min_alloc_size);
-        if (start + l + u > end) {
-          u = end - (start + l);
-          // trim to align so we don't overflow again
-          u = p2align(u, min_alloc_size);
-          stop = true;
-        }
-        ceph_assert(start + l + u <= end);
-
-	dout(20) << __func__ << " free 0x" << std::hex << start << "~" << l
-		 << " use 0x" << u << std::dec << dendl;
-
-        if (u == 0) {
-          // break if u has been trimmed to nothing
-          break;
-        }
-
-	fm->allocate(start + l, u, t);
-	start += l + u;
-      }
+      // allocate bdev label + bluefs superblock reserved space.
+      fm->allocate(BDEV_FIRST_LABEL_POSITION, reserved, t);
+      // we do not mark other label positions
     }
     r = _write_out_fm_meta(0);
     ceph_assert(r == 0);
@@ -6892,7 +3668,7 @@ int BlueStore::_create_alloc()
   return 0;
 }
 
-int BlueStore::_init_alloc(std::map<uint64_t, uint64_t> *zone_adjustments)
+int BlueStore::_init_alloc()
 {
   int r = _create_alloc();
   if (r < 0) {
@@ -6928,6 +3704,18 @@ int BlueStore::_init_alloc(std::map<uint64_t, uint64_t> *zone_adjustments)
     }
     if (restore_allocator(alloc, &num, &bytes) == 0) {
       dout(5) << __func__ << "::NCB::restore_allocator() completed successfully alloc=" << alloc << dendl;
+
+      if (before_expansion_bdev_size > 0 &&
+          before_expansion_bdev_size < bdev_label.size) {
+        // we grow the allocation range, must reflect it in the allocation file
+        size_t delta = bdev_label.size - before_expansion_bdev_size;
+        dout(10) << __func__ << " expanding allocator with 0x" << std::hex
+                 << before_expansion_bdev_size << "~" << delta
+                 << std::dec << dendl;
+        alloc->init_add_free(before_expansion_bdev_size,
+                             delta);
+        need_to_destage_allocation_file = true;
+      }
     } else {
       // This must mean that we had an unplanned shutdown and didn't manage to destage the allocator
       dout(0) << __func__ << "::NCB::restore_allocator() failed! Run Full Recovery from ONodes (might take a while) ..." << dendl;
@@ -6940,6 +3728,8 @@ int BlueStore::_init_alloc(std::map<uint64_t, uint64_t> *zone_adjustments)
       }
     }
   }
+  before_expansion_bdev_size = 0;
+
   dout(1) << __func__
           << " loaded " << byte_u_t(bytes) << " in " << num << " extents"
           << std::hex
@@ -6949,11 +3739,11 @@ int BlueStore::_init_alloc(std::map<uint64_t, uint64_t> *zone_adjustments)
           << ", free 0x" << alloc->get_free()
           << ", fragmentation " << alloc->get_fragmentation()
           << std::dec << dendl;
-
+  dtr_init_alloc_done();
   return 0;
 }
 
-void BlueStore::_post_init_alloc(const std::map<uint64_t, uint64_t>& zone_adjustments)
+void BlueStore::_post_init_alloc()
 {
   int r = 0;
   if (fm->is_null_manager()) {
@@ -7066,12 +3856,13 @@ int BlueStore::_lock_fsid()
   return 0;
 }
 
-bool BlueStore::is_rotational()
+bool BlueStore::_is_main_rotational()
 {
   if (bdev) {
     return bdev->is_rotational();
   }
 
+  // Do open main devicet if not yet opened.
   bool rotational = true;
   int r = _open_path();
   if (r < 0)
@@ -7098,43 +3889,77 @@ bool BlueStore::is_rotational()
   return rotational;
 }
 
+bool BlueStore::is_rotational()
+{
+  return _use_rotational_settings();
+}
+
 bool BlueStore::is_journal_rotational()
 {
   if (!bluefs) {
-    dout(5) << __func__ << " bluefs disabled, default to store media type"
+    dout(5) << __func__ << " bluefs disabled, default to main device type"
             << dendl;
-    return is_rotational();
+    return _use_rotational_settings();
   }
-  dout(10) << __func__ << " " << (int)bluefs->wal_is_rotational() << dendl;
-  return bluefs->wal_is_rotational();
+  if (cct->_conf->bluestore_debug_enforce_settings == "ssd" ||
+             cct->_conf->bluestore_debug_enforce_settings == "hybrid") {
+    dout(10) << __func__ << " overriden to ssd mode." << dendl;
+    return false;
+  }
+  bool r = bluefs->wal_is_rotational();
+  dout(10) << __func__ << " " << (int)r << dendl;
+  return r;
 }
 
 bool BlueStore::is_db_rotational()
 {
   if (!bluefs) {
-    dout(5) << __func__ << " bluefs disabled, default to store media type"
+    dout(5) << __func__ << " bluefs disabled, default to main device type"
             << dendl;
-    return is_rotational();
+    return _use_rotational_settings();
   }
-  dout(10) << __func__ << " " << (int)bluefs->db_is_rotational() << dendl;
-  return bluefs->db_is_rotational();
+  if (cct->_conf->bluestore_debug_enforce_settings == "ssd" ||
+             cct->_conf->bluestore_debug_enforce_settings == "hybrid") {
+    dout(10) << __func__ << " overriden to ssd mode." << dendl;
+    return false;
+  }
+  bool r = bluefs->db_is_rotational();
+  dout(10) << __func__ << " " << (int)r << dendl;
+  return r;
 }
 
 bool BlueStore::_use_rotational_settings()
 {
-  if (cct->_conf->bluestore_debug_enforce_settings == "hdd") {
-    return true;
-  }
   if (cct->_conf->bluestore_debug_enforce_settings == "ssd") {
+    dout(10) << __func__ << " overriden to ssd." << dendl;
     return false;
   }
-  return bdev->is_rotational();
+  if (cct->_conf->bluestore_debug_enforce_settings == "hybrid") {
+    dout(10) << __func__ << " overriden to hdd." << dendl;
+    return true;
+  }
+  bool r = _is_main_rotational();
+  dout(0) << __func__ << " returns " << r << dendl;
+  return r;
 }
 
 bool BlueStore::is_statfs_recoverable() const
 {
   // abuse fm for now
   return has_null_manager();
+}
+
+bool BlueStore::_alloc_recovery_tolerates_corruption() const
+{
+  auto level = cct->_conf.get_val<std::string>(
+    "bluestore_accept_corrupted_onode_recovery");
+  if (level == "never") {
+    return false;
+  }
+  // "read-only": only the fsck analysis path may skip undecodable onodes.
+  // Its recovered allocation is never destaged, so a skipped onode cannot
+  // wrongly free its blocks.
+  return alloc_recovery_policy == alloc_recovery_policy_t::tolerate_corrupt_onodes;
 }
 
 bool BlueStore::test_mount_in_use()
@@ -7167,10 +3992,10 @@ int BlueStore::_minimal_open_bluefs(bool create)
   struct stat st;
 
   bfn = path + "/block.db";
+  bool trim_db_wal =
+    create && cct->_conf.get_val<bool>("bluestore_discard_on_mkfs");
   if (::stat(bfn.c_str(), &st) == 0) {
-    r = bluefs->add_block_device(
-      BlueFS::BDEV_DB, bfn,
-      create && cct->_conf->bdev_enable_discard);
+    r = bluefs->add_block_device(BlueFS::BDEV_DB, bfn, trim_db_wal);
     if (r < 0) {
       derr << __func__ << " add block device(" << bfn << ") returned: "
             << cpp_strerror(r) << dendl;
@@ -7179,13 +4004,12 @@ int BlueStore::_minimal_open_bluefs(bool create)
 
     if (bluefs->bdev_support_label(BlueFS::BDEV_DB)) {
       r = _check_or_set_bdev_label(
-	bfn,
-	bluefs->get_block_device_size(BlueFS::BDEV_DB),
+        bluefs->get_block_device(BlueFS::BDEV_DB),
+        bfn,
         "bluefs db", create);
       if (r < 0) {
-        derr << __func__
-	      << " check block device(" << bfn << ") label returned: "
-              << cpp_strerror(r) << dendl;
+        derr << __func__ << " check block device(" << bfn
+             << ") label returned: " << cpp_strerror(r) << dendl;
         goto free_bluefs;
       }
     }
@@ -7216,8 +4040,7 @@ int BlueStore::_minimal_open_bluefs(bool create)
 
   bfn = path + "/block.wal";
   if (::stat(bfn.c_str(), &st) == 0) {
-    r = bluefs->add_block_device(BlueFS::BDEV_WAL, bfn,
-				 create && cct->_conf->bdev_enable_discard);
+    r = bluefs->add_block_device(BlueFS::BDEV_WAL, bfn, trim_db_wal);
     if (r < 0) {
       derr << __func__ << " add block device(" << bfn << ") returned: "
 	    << cpp_strerror(r) << dendl;
@@ -7226,12 +4049,12 @@ int BlueStore::_minimal_open_bluefs(bool create)
 
     if (bluefs->bdev_support_label(BlueFS::BDEV_WAL)) {
       r = _check_or_set_bdev_label(
-	bfn,
-	bluefs->get_block_device_size(BlueFS::BDEV_WAL),
+        bluefs->get_block_device(BlueFS::BDEV_WAL),
+        bfn,
         "bluefs wal", create);
       if (r < 0) {
         derr << __func__ << " check block device(" << bfn
-              << ") label returned: " << cpp_strerror(r) << dendl;
+             << ") label returned: " << cpp_strerror(r) << dendl;
         goto free_bluefs;
       }
     }
@@ -7291,20 +4114,16 @@ int BlueStore::_open_bluefs(bool create, bool read_only)
         bluefs->get_block_device_size(BlueFS::BDEV_DB) * 95 / 100,
         bluefs->get_block_device_size(BlueFS::BDEV_SLOW) * 95 / 100);
     } else {
-      double reserved_factor = cct->_conf->bluestore_volume_selection_reserved_factor;
-      vselector =
-        new RocksDBBlueFSVolumeSelector(
-          bluefs->get_block_device_size(BlueFS::BDEV_WAL) * 95 / 100,
-          bluefs->get_block_device_size(BlueFS::BDEV_DB) * 95 / 100,
-          bluefs->get_block_device_size(BlueFS::BDEV_SLOW) * 95 / 100,
-	  rocks_opts.write_buffer_size * rocks_opts.max_write_buffer_number,
-          rocks_opts.max_bytes_for_level_base,
-          rocks_opts.max_bytes_for_level_multiplier,
-          reserved_factor,
-          cct->_conf->bluestore_volume_selection_reserved,
-          cct->_conf->bluestore_volume_selection_policy.find("use_some_extra")
-             == 0);
+      vselector = new RocksDBBlueFSVolumeSelector(
+	bluefs->get_block_device_size(BlueFS::BDEV_WAL) * 95 / 100,
+	bluefs->get_block_device_size(BlueFS::BDEV_DB) * 95 / 100,
+	bluefs->get_block_device_size(BlueFS::BDEV_SLOW) * 95 / 100,
+	rocks_opts.write_buffer_size * rocks_opts.max_write_buffer_number,
+	rocks_opts.max_bytes_for_level_base,
+	rocks_opts.max_bytes_for_level_multiplier,
+	cct->_conf->bluestore_volume_selection_policy.find("use_some_extra") == 0);
     }    
+    vselector->update_from_config(cct);
   }
   if (create) {
     bluefs->mkfs(fsid, bluefs_layout);
@@ -7358,9 +4177,20 @@ int BlueStore::_is_bluefs(bool create, bool* ret)
 * opens both DB and dependant super_meta, FreelistManager and allocator
 * in the proper order
 */
-int BlueStore::_open_db_and_around(bool read_only, bool to_repair)
+int BlueStore::_open_db_and_around(
+  bool read_only,
+  bool to_repair,
+  alloc_recovery_policy_t policy,
+  bool replay_deferred)
 {
-  dout(5) << __func__ << "::NCB::read_only=" << read_only << ", to_repair=" << to_repair << dendl;
+  dout(5) << __func__ << "read_only=" << read_only
+          << ", to_repair=" << to_repair
+          << ", deferred=" << (replay_deferred?"apply,remove":"no action")
+          << dendl;
+  ceph_assert(read_only == false || replay_deferred == false);
+  std::vector<std::string> keys_to_remove;
+  alloc_recovery_policy = policy;
+  alloc_recovery_skipped_onodes = 0;
   {
     string type;
     int r = read_meta("type", &type);
@@ -7375,10 +4205,6 @@ int BlueStore::_open_db_and_around(bool read_only, bool to_repair)
       return -EIO;
     }
   }
-
-  // SMR devices may require a freelist adjustment, but that can only happen after
-  // the db is read-write. we'll stash pending changes here.
-  std::map<uint64_t, uint64_t> zone_adjustments;
 
   int r = _open_path();
   if (r < 0)
@@ -7417,9 +4243,18 @@ int BlueStore::_open_db_and_around(bool read_only, bool to_repair)
   if (r < 0)
     goto out_db;
 
-  r = _init_alloc(&zone_adjustments);
+  r = _init_alloc();
   if (r < 0)
     goto out_fm;
+
+  if (bdev_label_multi) {
+    _main_bdev_label_try_reserve();
+  }
+  // This is the place where we can apply deferred writes
+  // without risk of some interaction with RocksDB allocating.
+  if (replay_deferred) {
+    _deferred_replay(&keys_to_remove);
+  }
 
   // Re-open in the proper mode(s).
 
@@ -7434,7 +4269,15 @@ int BlueStore::_open_db_and_around(bool read_only, bool to_repair)
   }
 
   if (!read_only) {
-    _post_init_alloc(zone_adjustments);
+    _post_init_alloc();
+  }
+
+  if (replay_deferred && !keys_to_remove.empty()) {
+    KeyValueDB::Transaction deferred_keys_remove_txn = db->get_transaction();
+    for (auto& s : keys_to_remove) {
+      deferred_keys_remove_txn->rm_single_key(PREFIX_DEFERRED, s);
+    }
+    db->submit_transaction_sync(deferred_keys_remove_txn);
   }
 
   // when function is called in repair mode (to_repair=true) we skip db->open()/create()
@@ -7727,6 +4570,16 @@ int BlueStore::_open_db(bool create, bool to_repair_db, bool read_only)
   }
   dout(1) << __func__ << " opened " << kv_backend
 	  << " path " << kv_dir_fn << " options " << options << dendl;
+  KeyValueDB::Iterator it = db->get_iterator(PREFIX_DEFERRED);
+  if (it) {
+    it->seek_to_first();
+    dout(10) << __func__ << " Listing L start" << dendl;
+    while (it->valid()) {
+      dout(10) << __func__ << " " << pretty_binary_string(it->key()) << dendl;
+      it->next();
+    }
+    dout(10) << __func__ << " Listing L end" << dendl;
+  }
   return 0;
 }
 
@@ -7788,9 +4641,26 @@ void BlueStore::_close_db()
   db = nullptr;
 
   if (do_destage && fm && fm->is_null_manager()) {
+    if (cct->_conf->osd_fast_shutdown) {
+      interval_set<uint64_t> discard_queued;
+      bdev->swap_discard_queued(discard_queued);
+      dout(10) << __func__ << "::discard_drain: size=" << discard_queued.size()
+	       << " num_intervals=" << discard_queued.num_intervals() << dendl;
+      // copy discard_queued to the allocator before storing it
+      for (auto p = discard_queued.begin(); p != discard_queued.end(); ++p) {
+	dout(20) << __func__ << "::discarded-extent=[" << p.get_start()
+		 << ", " << p.get_len() << "]" << dendl;
+	alloc->init_add_free(p.get_start(), p.get_len());
+      }
+    }
+
+    // When we reach here it is either a graceful shutdown (so can drain the full discards-queue)
+    //   or it was a fast shutdown, but we already moved the main discards-queue to the allocator
+    //   and only need to wait for the threads local discard_processing queues to drain
+    bdev->discard_drain();
     int ret = store_allocator(alloc);
-    if (ret != 0) {
-      derr << __func__ << "::NCB::store_allocator() failed (continue with bitmapFreelistManager)" << dendl;
+    if (unlikely(ret != 0)) {
+      derr << __func__ << "::NCB::store_allocator() failed (we will need to rebuild it on startup)" << dendl;
     }
   }
 
@@ -8066,22 +4936,6 @@ int BlueStore::mkfs()
       return r; // idempotent
     }
   }
-
-  {
-    string type;
-    r = read_meta("type", &type);
-    if (r == 0) {
-      if (type != "bluestore") {
-	derr << __func__ << " expected bluestore, but type is " << type << dendl;
-	return -EIO;
-      }
-    } else {
-      r = write_meta("type", "bluestore");
-      if (r < 0)
-        return r;
-    }
-  }
-
   r = _open_path();
   if (r < 0)
     return r;
@@ -8134,6 +4988,34 @@ int BlueStore::mkfs()
   r = _open_bdev(true);
   if (r < 0)
     goto out_close_fsid;
+  {
+    string type;
+    r = read_meta("type", &type);
+    if (r == 0) {
+      if (type != "bluestore") {
+	derr << __func__ << " expected bluestore, but type is " << type << dendl;
+	return -EIO;
+      }
+    } else {
+      r = write_meta("type", "bluestore");
+      if (r < 0)
+        return r;
+    }
+  }
+  if (cct->_conf->bluestore_use_ebd) {
+    // check if EBD plugin is enabled
+    string plugin_id;
+    r = bdev->detect_ebd(plugin_id);
+    if (r == 0) {
+      // retrieved name, save plugin into bdev metadata
+      r = write_meta("extblkdev", plugin_id);
+      if (r < 0)
+        return r;
+    } else {
+      // Non zero result is not a problem, it just means we do not have EBD plugin.
+      r = 0;
+    }
+  }
 
   freelist_type = "bitmap";
   dout(10) << " freelist_type " << freelist_type << dendl;
@@ -8141,21 +5023,7 @@ int BlueStore::mkfs()
   // choose min_alloc_size
   dout(5) << __func__ << " optimal_io_size 0x" << std::hex << optimal_io_size
 	  << " block_size: 0x" << block_size << std::dec << dendl;
-  if ((cct->_conf->bluestore_use_optimal_io_size_for_min_alloc_size) && (optimal_io_size != 0)) {
-    dout(5) << __func__ << " optimal_io_size 0x" << std::hex << optimal_io_size
-		<< " for min_alloc_size 0x" << min_alloc_size << std::dec << dendl;
-    min_alloc_size = optimal_io_size;
-  }
-  else if (cct->_conf->bluestore_min_alloc_size) {
-    min_alloc_size = cct->_conf->bluestore_min_alloc_size;
-  } else {
-    ceph_assert(bdev);
-    if (_use_rotational_settings()) {
-      min_alloc_size = cct->_conf->bluestore_min_alloc_size_hdd;
-    } else {
-      min_alloc_size = cct->_conf->bluestore_min_alloc_size_ssd;
-    }
-  }
+  min_alloc_size = _get_default_min_alloc_size();
   _validate_bdev();
 
   // make sure min_alloc_size is power of 2 aligned.
@@ -8183,9 +5051,24 @@ int BlueStore::mkfs()
     goto out_close_bdev;
   }
 
+  // initialize alloc, remove regions taken
   reserved = _get_ondisk_reserved();
-  alloc->init_add_free(reserved,
-    p2align(bdev->get_size(), min_alloc_size) - reserved);
+  // full free
+  alloc->init_add_free(0, p2align(bdev->get_size(), min_alloc_size));
+  // allocate bdev label + bluefs superblock reserved space.
+  alloc->init_rm_free(BDEV_FIRST_LABEL_POSITION, reserved);
+
+  // take possible bdev locations, so it will not be used
+  if (cct->_conf.get_val<bool>("bluestore_bdev_label_multi")) {
+    // take space for other bdev label copies
+    for (size_t i = 1; i < bdev_label_positions.size(); i++) {
+      uint64_t location = bdev_label_positions[i];
+      uint64_t size = p2roundup(BDEV_LABEL_BLOCK_SIZE, min_alloc_size);
+      if (location + size > bdev->get_size()) continue;
+      ceph_assert(p2align(location, min_alloc_size) == location);
+      alloc->init_rm_free(location, size);
+    }
+  }
 
   r = _open_db(true);
   if (r < 0)
@@ -8312,8 +5195,8 @@ int BlueStore::add_new_bluefs_device(int id, const string& dev_path)
 
     if (bluefs->bdev_support_label(BlueFS::BDEV_NEWWAL)) {
       r = _check_or_set_bdev_label(
-	p,
-	bluefs->get_block_device_size(BlueFS::BDEV_NEWWAL),
+        bluefs->get_block_device(BlueFS::BDEV_NEWWAL),
+        p,
         "bluefs wal",
 	true);
       ceph_assert(r == 0);
@@ -8333,8 +5216,8 @@ int BlueStore::add_new_bluefs_device(int id, const string& dev_path)
 
     if (bluefs->bdev_support_label(BlueFS::BDEV_NEWDB)) {
       r = _check_or_set_bdev_label(
-	p,
-	bluefs->get_block_device_size(BlueFS::BDEV_NEWDB),
+        bluefs->get_block_device(BlueFS::BDEV_NEWDB),
+        p,
         "bluefs db",
 	true);
       ceph_assert(r == 0);
@@ -8462,8 +5345,8 @@ int BlueStore::migrate_to_new_bluefs_device(const set<int>& devs_source,
 
     if (bluefs->bdev_support_label(BlueFS::BDEV_NEWWAL)) {
       r = _check_or_set_bdev_label(
-	dev_path,
-	bluefs->get_block_device_size(BlueFS::BDEV_NEWWAL),
+        bluefs->get_block_device(BlueFS::BDEV_NEWWAL),
+        dev_path,
         "bluefs wal",
 	true);
       ceph_assert(r == 0);
@@ -8480,8 +5363,8 @@ int BlueStore::migrate_to_new_bluefs_device(const set<int>& devs_source,
 
     if (bluefs->bdev_support_label(BlueFS::BDEV_NEWDB)) {
       r = _check_or_set_bdev_label(
-	dev_path,
-	bluefs->get_block_device_size(BlueFS::BDEV_NEWDB),
+        bluefs->get_block_device(BlueFS::BDEV_NEWDB),
+        dev_path,
         "bluefs db",
 	true);
       ceph_assert(r == 0);
@@ -8540,83 +5423,200 @@ string BlueStore::get_device_path(unsigned id)
   return res;
 }
 
-int BlueStore::_set_bdev_label_size(const string& path, uint64_t size)
+bool BlueStore::get_db_sharding(std::string& res_sharding)
 {
-  bluestore_bdev_label_t label;
-  int r = _read_bdev_label(cct, path, &label);
-  if (r < 0) {
-    derr << "unable to read label for " << path << ": "
-          << cpp_strerror(r) << dendl;
-  } else {
-    label.size = size;
-    r = _write_bdev_label(cct, path, label);
-    if (r < 0) {
-      derr << "unable to write label for " << path << ": "
-            << cpp_strerror(r) << dendl;
-    }
+  bool ret = false;
+  RocksDBStore* rdb = dynamic_cast<RocksDBStore*>(db);
+  if (rdb) {
+    ret = rdb->get_sharding(res_sharding);
   }
-  return r;
+  return ret;
 }
 
 int BlueStore::expand_devices(ostream& out)
 {
-  int r = _open_db_and_around(true);
-  ceph_assert(r == 0);
+  bool need_to_close = false;
+  int r = 0;
+
+  if (!mounted) {
+    // let's open in read-only mode first to be able to recover
+    // from the out-of-space state at DB/shared volume(s)
+    // Opening in R/W mode might cause extra space allocation
+    // which is effectively a show stopper for volume expansion.
+    r = _open_db_and_around(true);
+    ceph_assert(r == 0);
+    need_to_close = true;
+  }
+
   bluefs->dump_block_extents(out);
   out << "Expanding DB/WAL..." << std::endl;
+
+  // updating dedicated devices first
   for (auto devid : { BlueFS::BDEV_WAL, BlueFS::BDEV_DB}) {
-    if (devid == bluefs_layout.shared_bdev ) {
+    if (devid == bluefs_layout.shared_bdev) {
       continue;
     }
-    uint64_t size = bluefs->get_block_device_size(devid);
+
+    auto my_bdev = bluefs->get_block_device(devid);
+    if (!my_bdev) {
+      continue;
+    }
+    my_bdev->refresh_size();
+    uint64_t size = my_bdev->get_size();
+
     if (size == 0) {
       // no bdev
       continue;
     }
-
-    out << devid
-	<<" : expanding " << " to 0x" << size << std::dec << std::endl;
-    string p = get_device_path(devid);
-    const char* path = p.c_str();
-    if (path == nullptr) {
-      derr << devid
-	    <<": can't find device path " << dendl;
-      continue;
-    }
-    if (bluefs->bdev_support_label(devid)) {
-      if (_set_bdev_label_size(p, size) >= 0) {
-        out << devid
-          << " : size label updated to " << size
-          << std::endl;
+    if (my_bdev->supported_bdev_label()) {
+      string my_path = get_device_path(devid);
+      bluestore_bdev_label_t my_label;
+      r = _read_bdev_label(cct, my_bdev, my_path, &my_label, BDEV_FIRST_LABEL_POSITION);
+      if (r < 0) {
+        derr << "unable to read label for " << my_path << ": "
+              << cpp_strerror(r) << dendl;
+        continue;
+      } else {
+        if (size == my_label.size) {
+          // no need to expand
+          out << devid
+	      << " : nothing to do, skipped"
+	      << std::endl;
+          continue;
+        } else if (size < my_label.size) {
+          // something weird in bdev label
+          out << devid
+	      <<" : ERROR: bdev label is above device size, skipped"
+	      << std::endl;
+          continue;
+        } else {
+          uint64_t old_size = my_label.size;
+          my_label.size = size;
+          out << devid
+	      << " : Expanding to 0x" << std::hex << size
+	      << std::dec << "(" << byte_u_t(size) << ")"
+	      << std::endl;
+          r = _write_bdev_label(cct, my_bdev, my_path, my_label,
+                {BDEV_FIRST_LABEL_POSITION});
+          if (r < 0) {
+            derr << "unable to write label for " << my_path << ": "
+                  << cpp_strerror(r) << dendl;
+          } else {
+            out << devid
+                << " : size updated to 0x" << std::hex << size
+                << std::dec << "(" << byte_u_t(size) << ")"
+                << std::endl;
+            // online expand needs to update BlueFS allocator(s) now
+            // offline does not need this as update will happen
+            // on next open
+            if (!need_to_close)
+              bluefs->expand_device(devid, size, old_size);
+          }
+        }
       }
     }
   }
+  auto devid = bluefs_layout.shared_bdev;
+  // bluestore and bluefs hold separate instances so we need to
+  // refresh both to figure out if there is a new size
+  bluefs->get_block_device(devid)->refresh_size();
+  bdev->refresh_size();
+
   uint64_t size0 = fm->get_size();
   uint64_t size = bdev->get_size();
-  if (size0 < size) {
-    out << bluefs_layout.shared_bdev
-      << " : expanding " << " from 0x" << std::hex
-      << size0 << " to 0x" << size << std::dec << std::endl;
-    _write_out_fm_meta(size);
-    if (bdev->supported_bdev_label()) {
-      if (_set_bdev_label_size(path, size) >= 0) {
-        out << bluefs_layout.shared_bdev
-          << " : size label updated to " << size
-          << std::endl;
+  auto aligned_size = p2align(size, min_alloc_size);
+  r = 0;
+  if (aligned_size == size0) {
+    // no need to expand
+    out << devid
+        << " : nothing to do, skipped"
+        << std::endl;
+  } else if (aligned_size < size0) {
+    // something weird in bdev label
+    out << devid
+        << " : ERROR: previous device size is above the current one, skipped"
+	<< std::endl;
+  } else {
+    auto my_path = get_device_path(devid);
+    out << devid
+	<<" : Expanding to 0x" << std::hex << size
+	<< std::dec << "(" << byte_u_t(size) << ")"
+	<< std::endl;
+    // label copies added by this expansion; they live in the new space
+    std::vector<uint64_t> new_label_locations;
+    uint64_t lsize = std::max(BDEV_LABEL_BLOCK_SIZE, min_alloc_size);
+    r = _write_out_fm_meta(size);
+    if (r != 0) {
+      derr << "unable to write out fm meta for " << my_path << ": "
+           << cpp_strerror(r) << dendl;
+    } else if (bdev->supported_bdev_label()) {
+      bdev_label.size = size;
+      if (bdev_label_multi) {
+        for (uint64_t loc : bdev_label_positions) {
+          if ((loc >= size0) && (loc + lsize <= size)) {
+            bdev_label_valid_locations.push_back(loc);
+            new_label_locations.push_back(loc);
+          }
+        }
+      }
+      r = _write_bdev_label(cct, bdev, my_path,
+        bdev_label, bdev_label_valid_locations);
+      if (r != 0) {
+        derr << "unable to write label(s) for " << my_path << ": "
+             << cpp_strerror(r) << dendl;
       }
     }
-    _close_db_and_around();
+    if (r == 0) {
+      out << devid
+          << " : size updated to 0x" << std::hex << size
+          << std::dec << "(" << byte_u_t(size) << ")"
+          << std::endl;
 
-    // mount in read/write to sync expansion changes
-    r = _mount();
-    ceph_assert(r == 0);
-    if (fm && fm->is_null_manager()) {
-      // we grow the allocation range, must reflect it in the allocation file
-      alloc->init_add_free(size0, size - size0);
-      need_to_destage_allocation_file = true;
+      if (need_to_close) {
+        _close_db_and_around();
+        //
+        // Mount in read/write to sync expansion changes
+        // and make sure everything is all right.
+        //
+        before_expansion_bdev_size = size0; // preserve orignal size to permit
+                                            // following _db_open_and_around()
+                                            // do some post-init stuff on opened
+                                            // allocator.
+        r = _open_db_and_around(false);
+        ceph_assert(r == 0);
+      } else {
+        fm->expand(aligned_size, db);
+        alloc->expand(aligned_size);
+        uint64_t aligned_size0 = p2roundup(size0, min_alloc_size);
+        // The new label copies were written into the new space. The offline
+        // path reserves them on re-open in _main_bdev_label_try_reserve();
+        // here the OSD keeps running, so never hand them to the allocator,
+        // or object data gets allocated over them and later label writes
+        // clobber that data.
+        interval_set<uint64_t> new_free;
+        new_free.insert(aligned_size0, aligned_size - aligned_size0);
+        for (uint64_t loc : new_label_locations) {
+          new_free.erase(loc, lsize);
+        }
+        for (auto p = new_free.begin(); p != new_free.end(); ++p) {
+          alloc->init_add_free(p.get_start(), p.get_len());
+        }
+      }
+
+      dout(1) << __func__
+              << " : size updated to 0x" << std::hex << size
+              << std::dec << "(" << byte_u_t(size) << ")"
+              << ", allocator type " << alloc->get_type()
+              << ", capacity 0x" << std::hex << alloc->get_capacity()
+              << ", block size 0x" << alloc->get_block_size()
+              << ", free 0x" << alloc->get_free()
+              << std::dec
+              << ", fragmentation " << alloc->get_fragmentation()
+              << dendl;
     }
-    umount();
-  } else {
+  }
+
+  if (need_to_close) {
     _close_db_and_around();
   }
   return r;
@@ -8628,6 +5628,67 @@ int BlueStore::dump_bluefs_sizes(ostream& out)
   ceph_assert(r == 0);
   bluefs->dump_block_extents(out);
   _close_db_and_around();
+  return r;
+}
+
+void BlueStore::trim_free_space(const string& type, std::ostream& outss)
+{
+  auto iterated_allocation = [&](size_t off, size_t len) {
+    ceph_assert(len > 0);
+    interval_set<uint64_t> to_discard;
+    to_discard.union_insert(off, len);
+    bdev->try_discard(to_discard, false, true);
+  };
+  if (type == "bdev-block") {
+    if (!bdev->is_discard_supported()) {
+      outss << "device " << type << " does not support trim";
+      return;
+    }
+    shared_alloc.a->foreach(iterated_allocation);
+    outss << "device " << type << " trim done";
+  } else {
+    bluefs->trim_free_space(type, outss);
+  }
+}
+
+int BlueStore::zap_device(CephContext* cct, const string& dev)
+{
+  string path = dev; // dummy var for dout
+  uint64_t brush_size;
+  dout(5) << __func__ << " " << dev << dendl;
+  unique_ptr<BlockDevice>
+    _bdev(BlockDevice::create(cct, dev, nullptr, nullptr, nullptr, nullptr));
+  int r = _bdev->open(dev);
+  if (r < 0)
+    goto fail;
+  brush_size = std::max(_bdev->get_block_size(), BDEV_LABEL_BLOCK_SIZE);
+
+  for (auto off : bdev_label_positions) {
+    uint64_t end = std::min(off + brush_size, _bdev->get_size());
+    if (end > off) {
+      uint64_t l = end - off;
+      bufferlist bl;
+      bl.append_zero(l);
+      dout(10) << __func__ << " writing 0x"
+               << std::hex << off << "~" << l
+               << std::dec << " to " << dev
+               <<  dendl;
+      r = _bdev->write(off, bl, false);
+      if (r < 0) {
+        derr << __func__ << " error writing 0x"
+             << std::hex << off << "~" << l
+             << std::dec << " to " << dev
+             << " : " << cpp_strerror(r) <<  dendl;
+        break;
+      }
+    } else {
+      break;
+    }
+  }
+
+  _bdev->close();
+
+fail:
   return r;
 }
 
@@ -8646,9 +5707,33 @@ void BlueStore::set_cache_shards(unsigned num)
   }
   for (unsigned i = bold; i < num; ++i) {
     buffer_cache_shards[i] = 
-        BufferCacheShard::create(cct, cct->_conf->bluestore_cache_type,
+        BufferCacheShard::create(this, cct->_conf->bluestore_cache_type,
                                  logger);
   }
+}
+void BlueStore::dump_cache_stats(ceph::Formatter* f)
+{
+  int onode_count = 0, buffers_bytes = 0;
+  for (auto i : onode_cache_shards) {
+    onode_count += i->_get_num();
+  }
+  for (auto i : buffer_cache_shards) {
+    buffers_bytes += i->_get_bytes();
+  }
+  f->dump_int("bluestore_onode", onode_count);
+  f->dump_int("bluestore_buffers", buffers_bytes);
+}
+void BlueStore::dump_cache_stats(std::ostream& ss)
+{
+  int onode_count = 0, buffers_bytes = 0;
+  for (auto i : onode_cache_shards) {
+    onode_count += i->_get_num();
+  }
+  for (auto i : buffer_cache_shards) {
+    buffers_bytes += i->_get_bytes();
+  }
+  ss << "bluestore_onode: " << onode_count;
+  ss << "bluestore_buffers: " << buffers_bytes;
 }
 
 //---------------------------------------------
@@ -8673,14 +5758,8 @@ int BlueStore::mount_readonly()
     }
   });
 
-  _kv_start();
-  auto stop_kv = make_scope_guard([&] {
-    if (!mounted) {
-      _kv_stop();
-    }
-  });
-
-  r = _deferred_replay();
+  // replay pending deferred, but do not prepare keys for removal
+  r = _deferred_replay(nullptr);
   if (r < 0) {
     return r;
   }
@@ -8756,8 +5835,6 @@ int BlueStore::umount_readonly()
 
   if (!_kv_only) {
     mempool_thread.shutdown();
-    dout(20) << __func__ << " stopping kv thread" << dendl;
-    _kv_stop();
     // skip cache cleanup step on fast shutdown
     if (likely(!m_fast_shutdown)) {
       _shutdown_cache();
@@ -8792,7 +5869,19 @@ int BlueStore::_mount()
       return r;
     }
   }
-
+  use_write_v2 = cct->_conf.get_val<bool>("bluestore_write_v2");
+  if (cct->_conf.get_val<bool>("bluestore_write_v2_random")) {
+    srand(time(NULL) * 11 + 3);
+    use_write_v2 = rand() % 2;
+  }
+  segment_size = (cct->_conf.get_val<Option::size_t>("bluestore_onode_segment_size"));
+  if (cct->_conf.get_val<bool>("bluestore_debug_onode_segmentation_random")) {
+    srand(time(NULL) * 13 + 5);
+    if (rand() % 2) {
+      segment_size = 0;
+    }
+  }
+  debug_extent_map_encode_check = cct->_conf.get_val<bool>("bluestore_debug_extent_map_encode_check");
   _kv_only = false;
   if (cct->_conf->bluestore_fsck_on_mount) {
     int rc = fsck(cct->_conf->bluestore_fsck_on_mount_deep);
@@ -8811,8 +5900,7 @@ int BlueStore::_mount()
     return -EINVAL;
   }
 
-  dout(5) << __func__ << "::NCB::calling open_db_and_around(read/write)" << dendl;
-  int r = _open_db_and_around(false);
+  int r = _open_db_and_around(false, false, alloc_recovery_policy_t::strict, true);
   if (r < 0) {
     return r;
   }
@@ -8850,11 +5938,6 @@ int BlueStore::_mount()
     }
   });
 
-  r = _deferred_replay();
-  if (r < 0) {
-    return r;
-  }
-
   mempool_thread.init();
 
   if ((!per_pool_stat_collection || per_pool_omap != OMAP_PER_PG) &&
@@ -8863,13 +5946,19 @@ int BlueStore::_mount()
     auto was_per_pool_omap = per_pool_omap;
 
     dout(1) << __func__ << " quick-fix on mount" << dendl;
-    _fsck_on_open(FSCK_SHALLOW, true);
+    _fsck_on_open(FSCK_SHALLOW, true, nullptr);
 
     //set again as hopefully it has been fixed
     if (was_per_pool_omap != OMAP_PER_PG) {
       _set_per_pool_omap();
     }
   }
+
+  if (bluefs && cct->_conf.get_val<bool>("bluefs_spillover_cleaner")) {
+    bluefs->spillover_cleaner_start();
+  }
+
+  claim_range_stress_thread.init();
 
   mounted = true;
   return 0;
@@ -8879,7 +5968,12 @@ int BlueStore::umount()
 {
   dout(5) << __func__ << dendl;
   ceph_assert(_kv_only || mounted);
+  claim_range_stress_thread.shutdown();
   _osr_drain_all();
+
+  if (bluefs) {
+    bluefs->spillover_cleaner_stop();
+  }
 
   mounted = false;
 
@@ -9136,8 +6230,15 @@ void BlueStore::_fsck_foreach_shared_blob(
 	       << dendl;
 
       OnodeRef o;
-      o.reset(Onode::create_decode(c, oid, it->key(), it->value()));
-      o->extent_map.fault_range(db, 0, OBJECT_MAX_SIZE);
+      try {
+        bluestore_decode::throwing_guard g;
+        o.reset(Onode::create_decode(c, oid, it->key(), it->value(), false, segment_size != 0));
+        o->extent_map.fault_range(db, 0, OBJECT_MAX_SIZE);
+      } catch (const ceph::buffer::error& e) {
+        derr << "fsck error: " << oid << " corrupted onode encoding: "
+             << e.what() << dendl;
+        continue;     // already reported by the shallow pass; skip here
+      }
 
       _dump_onode<30>(cct, *o);
 
@@ -9205,10 +6306,10 @@ void BlueStore::_fsck_repair_shared_blobs(
     if(it == refs_map.end()) {
       return true;
     }
+    // every valid pextent holds a reference
     for (auto& p : b.get_extents()) {
       if (p.is_valid()) {
 	it->second.get(p.offset, p.length);
-	break;
       }
     }
     return true;
@@ -9292,13 +6393,25 @@ BlueStore::OnodeRef BlueStore::fsck_check_objects_shallow(
 
   dout(10) << __func__ << "  " << oid << dendl;
   OnodeRef o;
-  o.reset(Onode::create_decode(c, oid, key, value));
+  try {
+    bluestore_decode::throwing_guard g;
+    o.reset(Onode::create_decode(c, oid, key, value, false, segment_size != 0));
+    o->extent_map.fault_range(db, 0, OBJECT_MAX_SIZE);
+  } catch (const ceph::buffer::error& e) {
+    derr << "fsck error: " << oid << " corrupted onode encoding: "
+         << e.what() << dendl;
+    ++errors;
+    // NOTE(https://tracker.ceph.com/issues/77325): report-only. Physically
+    // removing the onode key would orphan its blocks — the extent map is
+    // undecodable, so fsck can't reclaim them (leaked extents + statfs drift).
+    // Removal/logical -EIO reclamation is the follow-up.
+    return OnodeRef();
+  }
   ++num_objects;
   ++pool_fsck_stat->num_objects;
   num_spanning_blobs += o->extent_map.spanning_blob_map.size();
-
-  o->extent_map.fault_range(db, 0, OBJECT_MAX_SIZE);
   _dump_onode<30>(cct, *o);
+
   // shards
   if (!o->extent_map.shards.empty()) {
     ++num_sharded_objects;
@@ -9589,7 +6702,7 @@ public:
     }
     /// Check whether there is anything to do.
     bool _empty() override {
-      ceph_assert(false);
+      ceph_abort();
     }
 
     /// Get the next work item to process.
@@ -9656,7 +6769,7 @@ public:
      * so at most one copy will execute simultaneously for a given thread pool.
      * It can be used for non-thread-safe finalization. */
     void _void_process_finish(void*) override {
-      ceph_assert(false);
+      ceph_abort();
     }
 
     bool queue(
@@ -9974,17 +7087,19 @@ void BlueStore::_fsck_check_objects(
           derr << "fsck error: " << pretty_binary_string(it->key())
             << " is unexpected" << dendl;
           ++errors;
+          if (repairer) {
+            repairer->remove_key(db, PREFIX_OBJ, it->key());
+          }
           continue;
         }
-        while (expecting_shards.front() > it->key()) {
+        if (expecting_shards.front() > it->key()) {
           derr << "fsck error:   saw " << pretty_binary_string(it->key())
             << dendl;
           derr << "fsck error:   exp "
             << pretty_binary_string(expecting_shards.front()) << dendl;
           ++errors;
-          expecting_shards.pop_front();
-          if (expecting_shards.empty()) {
-            break;
+          if (repairer) {
+            repairer->remove_key(db, PREFIX_OBJ, it->key());
           }
         }
         continue;
@@ -10057,7 +7172,10 @@ void BlueStore::_fsck_check_objects(
       }
 
       if (depth != FSCK_SHALLOW) {
-        ceph_assert(o != nullptr);
+        if (!o) {
+          // corrupted onode encoding: reported and skipped by the shallow check
+          continue;
+        }
         if (o->onode.nid) {
           if (o->onode.nid > nid_max) {
             derr << "fsck error: " << oid << " nid " << o->onode.nid
@@ -10194,7 +7312,7 @@ Detection stage (in processing order):
     (can be merged with the step above if misreferences were dectected)
   - Apply StatFS update
 */
-int BlueStore::_fsck(BlueStore::FSCKDepth depth, bool repair)
+int BlueStore::_fsck(BlueStore::FSCKDepth depth, bool repair, bluestore_stats_t *store_stats)
 {
   dout(5) << __func__
     << (repair ? " repair" : " check")
@@ -10202,9 +7320,19 @@ int BlueStore::_fsck(BlueStore::FSCKDepth depth, bool repair)
       depth == FSCK_SHALLOW ? " (shallow)" : " (regular)")
     << dendl;
 
+  // hack - sanitize check for bdev label
+  bluestore_bdev_label_require_all = false;
+  auto restore_option = make_scope_guard([&] {
+    bluestore_bdev_label_require_all = cct->_conf.get_val<bool>("bluestore_bdev_label_require_all");
+  });
+
   // in deep mode we need R/W write access to be able to replay deferred ops
   const bool read_only = !(repair || depth == FSCK_DEEP);
-  int r = _open_db_and_around(read_only);
+  int r = _open_db_and_around(
+    read_only, false,
+    read_only ? alloc_recovery_policy_t::tolerate_corrupt_onodes
+              : alloc_recovery_policy_t::strict,
+    !read_only);
   if (r < 0) {
     return r;
   }
@@ -10230,21 +7358,22 @@ int BlueStore::_fsck(BlueStore::FSCKDepth depth, bool repair)
     mempool_thread.shutdown();
     _shutdown_cache();
   });
-  // we need finisher and kv_{sync,finalize}_thread *just* for replay
-  // enable in repair or deep mode modes only
-  if (!read_only) {
-    _kv_start();
-    r = _deferred_replay();
-    _kv_stop();
-  }
-
-  if (r < 0) {
-    return r;
-  }
-  return _fsck_on_open(depth, repair);
+  return _fsck_on_open(depth, repair, store_stats);
 }
 
-int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair)
+int BlueStore::revert_wal_to_plain() {
+  int r = cold_open();
+  if (r != 0) {
+    dout(1) << __func__ << "failed to open db / allocator" << dendl;
+    goto out;
+  }
+  bluefs->revert_wal_to_plain();
+  cold_close();
+  out:
+  return r;
+}
+
+int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair, bluestore_stats_t *store_stats)
 {
   uint64_t sb_hash_size = uint64_t(
     cct->_conf.get_val<Option::size_t>("osd_memory_target") *
@@ -10259,9 +7388,16 @@ int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair)
           << " start sb_tracker_hash_size:" << sb_hash_size
           << dendl;
   int64_t errors = 0;
+  if (uint64_t skipped = alloc_recovery_skipped_onodes.load(); skipped > 0) {
+    derr << __func__ << " " << skipped
+         << " onode(s) skipped during allocation recovery" << dendl;
+    errors += skipped;
+  }
   int64_t warnings = 0;
   unsigned repaired = 0;
 
+  std::vector<uint64_t> bdev_labels_broken;
+  std::vector<uint64_t> bdev_labels_in_repair;
   uint64_t_btree_t used_omap_head;
   uint64_t_btree_t used_sbids;
 
@@ -10290,6 +7426,40 @@ int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair)
 
   auto alloc_size = fm->get_alloc_size();
 
+  if (bdev->supported_bdev_label() && bdev_label_multi
+    && bdev_label_valid_locations.empty()) {
+    derr << __func__ << " fsck error: no valid block device label found" << dendl;
+    return -EIO;
+  }
+  // Delayed action, we could not do it in _fsck().
+  if (bdev->supported_bdev_label() && repair && !bdev_label_multi &&
+    cct->_conf.get_val<bool>("bluestore_bdev_label_multi_upgrade")) {
+    // upgrade to multi
+    bdev_label.meta["multi"] = "yes";
+    bdev_label.meta["epoch"] = "1";
+    bdev_label_multi = true;
+    bdev_labels_broken.push_back(BDEV_FIRST_LABEL_POSITION);
+    errors++;
+  }
+  if (bdev->supported_bdev_label() && bdev_label_multi) {
+    for (size_t i = 0; i < bdev_label_positions.size(); i++) {
+      uint64_t location = bdev_label_positions[i];
+      if (location + BDEV_LABEL_BLOCK_SIZE > bdev_label.size) {
+        continue;
+      }
+      if (std::find(
+        bdev_label_valid_locations.begin(),
+        bdev_label_valid_locations.end(),
+        location) == bdev_label_valid_locations.end()) {
+        derr << "fsck error: bdev label at 0x" << std::hex << location << std::dec
+             << " corrupted" << dendl;
+        errors++;
+        bdev_labels_broken.push_back(location);
+      }
+    }
+    // We have to wait for allocations check to know if we can fix.
+  }
+
   utime_t start = ceph_clock_now();
 
   _fsck_collections(&errors);
@@ -10297,7 +7467,6 @@ int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair)
 
   if (bluefs) {
     interval_set<uint64_t> bluefs_extents;
-
     bluefs->foreach_block_extents(
       bluefs_layout.shared_bdev,
       [&](uint64_t start, uint32_t len) {
@@ -10313,8 +7482,46 @@ int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair)
 
   bluefs_used_blocks = used_blocks;
 
+  if (bdev->supported_bdev_label() && bdev_label_multi) {
+    // Forcibly mark regions of bdev label clones as used.
+    // If an object happens to be using it we will get an error and a repair applied.
+    // We can move away data only if it was allocated for object in BlueStore,
+    // we are unable to move away BlueFS data.
+
+    // skip first bdev label in this check
+    for (uint64_t position : bdev_labels_broken) {
+      uint64_t length = std::max<uint64_t>(BDEV_LABEL_BLOCK_SIZE, alloc_size);
+      bool is_taken_by_bluefs = false;
+      apply_for_bitset_range(position, length, alloc_size, bluefs_used_blocks,
+        [&](uint64_t pos, mempool_dynamic_bitset& bs) {
+          is_taken_by_bluefs |= bs.test(pos);
+        }
+      );
+      if (is_taken_by_bluefs) {
+        // We are unable to fix it.
+        dout(1) << "fsck bdev label at 0x" << std::hex << position << std::dec
+                <<  "taken by bluefs, cannot be fixed" << dendl;
+      } else {
+        // Mark blocks so we could move offending objects away.
+        bdev_labels_in_repair.push_back(position);
+      }
+    }
+    // Mark locations of those bdev labels that are not taken by bluefs.
+    for (size_t i = 0; i < bdev_label_positions.size(); i++) {
+      uint64_t position = bdev_label_positions[i];
+      uint64_t length = std::max<uint64_t>(BDEV_LABEL_BLOCK_SIZE, alloc_size);
+      if (position + length <= bdev_label.size) {
+        apply_for_bitset_range(position, length, alloc_size, used_blocks,
+          [&](uint64_t pos, mempool_dynamic_bitset& bs) {
+            bs.set(pos);
+          }
+        );
+      }
+    }
+  }
+
   apply_for_bitset_range(
-    0, std::max<uint64_t>(min_alloc_size, DB_SUPER_RESERVED), alloc_size, used_blocks,
+    BDEV_FIRST_LABEL_POSITION, std::max<uint64_t>(min_alloc_size, SUPER_RESERVED), alloc_size, used_blocks,
     [&](uint64_t pos, mempool_dynamic_bitset &bs) {
       bs.set(pos);
     }
@@ -10600,9 +7807,15 @@ int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair)
 	dout(20) << __func__ << " check misreference for col:" << c->cid
 		  << " obj:" << oid << dendl;
 
-        OnodeRef o;
-        o.reset(Onode::create_decode(c, oid, it->key(), it->value()));
-	o->extent_map.fault_range(db, 0, OBJECT_MAX_SIZE);
+  OnodeRef o;
+  try {
+    bluestore_decode::throwing_guard g;
+    o.reset(Onode::create_decode(c, oid, it->key(), it->value(), false, segment_size != 0));
+    o->extent_map.fault_range(db, 0, OBJECT_MAX_SIZE);
+  } catch (const ceph::buffer::error& e) {
+    derr << "fsck error: " << oid << " corrupted onode encoding: " << e.what() << dendl;
+    continue;
+  }
 	mempool::bluestore_fsck::set<BlobRef> blobs;
 
 	for (auto& e : o->extent_map.extent_map) {
@@ -10651,7 +7864,7 @@ int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair)
 	    dout(5) << __func__ << "::NCB::(F)alloc=" << alloc << ", length=" << e->length << dendl;
 	    int64_t alloc_len =
               alloc->allocate(e->length, min_alloc_size,
-				       0, 0, &exts);
+				       0, -1, &exts);
 	    if (alloc_len < 0 || alloc_len < (int64_t)e->length) {
 	      derr << __func__
 	           << " failed to allocate 0x" << std::hex << e->length
@@ -10659,7 +7872,7 @@ int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair)
 		   << " min_alloc_size 0x" << min_alloc_size
 		   << " available 0x " << alloc->get_free()
 		   << std::dec << dendl;
-	      if (alloc_len > 0) {
+	      if (exts.size()) {
                 alloc->release(exts);
 	      }
 	      bypass_rest = true;
@@ -10902,6 +8115,24 @@ int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair)
     // skip freelist vs allocated compare when we have Null fm
     if (!fm->is_null_manager()) {
       dout(1) << __func__ << " checking freelist vs allocated" << dendl;
+      if (!bdev->supported_bdev_label()) {
+        // it should be 0 labels if labels are not supported
+        ceph_assert(bdev_label_valid_locations.empty());
+      }
+      //unmark extra bdev copies, will collide with the check
+
+      std::vector<uint64_t> sum = bdev_label_valid_locations;
+      sum.insert(sum.end(), bdev_labels_in_repair.begin(), bdev_labels_in_repair.end());
+      for (uint64_t location : sum) {
+        uint64_t length = std::max<uint64_t>(BDEV_LABEL_BLOCK_SIZE, alloc_size);
+        if (location != BDEV_FIRST_LABEL_POSITION) {
+          apply_for_bitset_range(location, length, alloc_size, used_blocks,
+            [&](uint64_t pos, mempool_dynamic_bitset& bs) {
+              bs.reset(pos);
+            }
+          );
+        }
+      }
       fm->enumerate_reset();
       uint64_t offset, length;
       while (fm->enumerate_next(db, &offset, &length)) {
@@ -10911,14 +8142,14 @@ int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair)
           [&](uint64_t pos, mempool_dynamic_bitset &bs) {
             ceph_assert(pos < bs.size());
             if (bs.test(pos) && !bluefs_used_blocks.test(pos)) {
-              if (offset == DB_SUPER_RESERVED &&
-                  length == min_alloc_size - DB_SUPER_RESERVED) {
+              if (offset == SUPER_RESERVED &&
+                  length == min_alloc_size - SUPER_RESERVED) {
                 // this is due to the change just after luminous to min_alloc_size
                 // granularity allocations, and our baked in assumption at the top
-                // of _fsck that 0~round_up_to(DB_SUPER_RESERVED,min_alloc_size) is used
-                // (vs luminous's round_up_to(DB_SUPER_RESERVED,block_size)).  harmless,
+                // of _fsck that 0~round_up_to(SUPER_RESERVED,min_alloc_size) is used
+                // (vs luminous's round_up_to(SUPER_RESERVED,block_size)).  harmless,
                 // since we will never allocate this region below min_alloc_size.
-                dout(10) << __func__ << " ignoring free extent between DB_SUPER_RESERVED"
+                dout(10) << __func__ << " ignoring free extent between SUPER_RESERVED"
                          << " and min_alloc_size, 0x" << std::hex << offset << "~"
                          << length << std::dec << dendl;
               } else {
@@ -10985,6 +8216,17 @@ int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair)
     repaired = repairer.apply(db);
     dout(5) << __func__ << " repair applied" << dendl;
   }
+  if (repair && bdev_labels_in_repair.size() > 0) {
+    // should not happen when labels are disabled
+    ceph_assert(bdev->supported_bdev_label());
+    // Now fix bdev_labels that were detected to be broken & repairable.
+    string p = path + "/block";
+    _write_bdev_label(cct, bdev, p, bdev_label, bdev_labels_in_repair);
+    for (uint64_t pos : bdev_labels_in_repair) {
+      bdev_label_valid_locations.push_back(pos);
+    }
+    repaired += bdev_labels_in_repair.size();
+  }
 
 out_scan:
   dout(2) << __func__ << " " << num_objects << " objects, "
@@ -11010,6 +8252,16 @@ out_scan:
 	  << repaired << " repaired, "
 	  << (errors + warnings - (int)repaired) << " remaining in "
 	  << duration << " seconds" << dendl;
+  if (store_stats) {
+    store_stats->num_objects = num_objects;
+    store_stats->num_sharded_objects = num_sharded_objects;
+    store_stats->num_extents = num_extents;
+    store_stats->num_blobs = num_blobs;
+    store_stats->num_spanning_blobs = num_spanning_blobs;
+    store_stats->num_shared_blobs = num_shared_blobs;
+    store_stats->warnings_found = warnings;
+    store_stats->errors_found = errors;
+  }
 
   // In non-repair mode we should return error count only as
   // it indicates if store status is OK.
@@ -11017,6 +8269,12 @@ out_scan:
   // since repaired counter relates to them both.
   return repair ? errors + warnings - (int)repaired : errors;
 }
+
+int BlueStore::get_shared_blob(const string& key,
+			        bufferlist& bl)
+{
+  return db->get(PREFIX_SHARED_BLOB, key, &bl);
+};
 
 /// methods to inject various errors fsck can repair
 void BlueStore::inject_broken_shared_blob_key(const string& key,
@@ -11070,8 +8328,8 @@ void BlueStore::inject_leaked(uint64_t len)
 {
   PExtentVector exts;
   int64_t alloc_len = alloc->allocate(len, min_alloc_size,
-					   min_alloc_size * 256, 0, &exts);
-
+					   min_alloc_size * 256, -1, &exts);
+  ceph_assert(alloc_len >= 0); // generally we do not expect any errors
   if (fm->is_null_manager()) {
     return;
   }
@@ -11279,13 +8537,60 @@ void BlueStore::inject_bluefs_file(std::string_view dir, std::string_view name, 
   auto ret = bluefs->open_for_write(dir, name, &p_handle, false);
   ceph_assert(ret == 0);
 
-  std::string s('0', new_size);
+  std::string s(new_size, '0');
   bufferlist bl;
   bl.append(s);
   p_handle->append(bl);
 
   bluefs->fsync(p_handle);
   bluefs->close_writer(p_handle);
+}
+
+// Applies selected reshard scheme.
+// The function modifies onode and writes it directly to db
+// without sequencer; requires prior operations to onodes be
+// fully committed to db.
+void BlueStore::debug_force_reshard(
+  coll_t cid, ghobject_t oid,
+  const std::vector<bluestore_onode_t::shard_info>& new_shard_info,
+  unsigned shard_index_begin,
+  unsigned shard_index_end,
+  uint32_t spanning_scan_begin,
+  uint32_t spanning_scan_end)
+{
+  bluestore::ExtentMap::ReshardPlan rp(
+    new_shard_info, shard_index_begin, shard_index_end, spanning_scan_begin, spanning_scan_end);
+  OnodeRef o;
+  CollectionRef c = _get_collection(cid);
+  ceph_assert(c);
+  {
+    std::unique_lock l{ c->lock }; // just to avoid internal asserts
+    o = c->get_onode(oid, false);
+    ceph_assert(o);
+    o->extent_map.fault_range(db, 0, OBJECT_MAX_SIZE);
+  }
+  KeyValueDB::Transaction txn;
+  txn = db->get_transaction();
+  o->extent_map.request_reshard(0, OBJECT_MAX_SIZE);
+  o->extent_map.reshard_action(rp, db, txn);
+  _record_onode(o, txn);
+  db->submit_transaction_sync(txn);
+}
+
+int BlueStore::compact()
+{
+  int r = 0;
+  ceph_assert(db);
+  if (cct->_conf.get_val<bool>("bluestore_async_db_compaction")) {
+    dout(1) << __func__ << " starting async.." << dendl;
+    db->compact_async();
+    r = -EINPROGRESS;
+  } else {
+    dout(1) << __func__ << " starting sync.." << dendl;
+    db->compact();
+    dout(1) << __func__ << " finished." << dendl;
+  }
+  return r;
 }
 
 void BlueStore::collect_metadata(map<string,string> *pm)
@@ -11325,6 +8630,14 @@ void BlueStore::collect_metadata(map<string,string> *pm)
   }
   (*pm)["bluestore_min_alloc_size"] = stringify(min_alloc_size);
   (*pm)["bluestore_allocation_from_file"] = stringify(fm && fm->is_null_manager());
+  (*pm)["bluestore_allocator"] = alloc ? alloc->get_type() : "null";
+  (*pm)["bluestore_write_mode"] = use_write_v2 ? "new" : "classic";
+  (*pm)["bluestore_elastic_shared_blobs"] = elastic_shared_blobs ? "on" : "off";
+  (*pm)["bluestore_onode_segmentation"] = segment_size == 0 ? "inactive" : "active";
+  std::string sharding;
+  if (get_db_sharding(sharding)) {
+    (*pm)["bluestore_db_sharding"] = sharding;
+  }
 }
 
 int BlueStore::get_numa_node(
@@ -11435,7 +8748,7 @@ void BlueStore::_get_statfs_overall(struct store_statfs_t *buf)
     buf->internally_reserved = 0;
     // include dedicated db, too, if that isn't the shared device.
     if (bluefs_layout.shared_bdev != BlueFS::BDEV_DB) {
-      buf->total += bluefs->get_total(BlueFS::BDEV_DB);
+      buf->total += bluefs->get_block_device_size(BlueFS::BDEV_DB);
     }
     // call any non-omap bluefs space "internal metadata"
     buf->internal_metadata =
@@ -11457,6 +8770,8 @@ void BlueStore::_get_statfs_overall(struct store_statfs_t *buf)
     buf->total += bdev->get_size();
   }
   buf->available = bfree;
+
+  logger->set(l_bluestore_omap, buf->omap_allocated);
 }
 
 int BlueStore::statfs(struct store_statfs_t *buf,
@@ -11543,13 +8858,76 @@ void BlueStore::_check_no_per_pg_or_pool_omap_alert()
   no_per_pool_omap_alert = per_pool;
 }
 
+void BlueStore::_check_no_db_sharding_alert()
+{
+  string s;
+  if (db && cct->_conf->bluestore_warn_on_no_db_sharding) {
+    std::string sharding;
+    if (!get_db_sharding(sharding)) {
+      s = "no RocksDB column family sharding detected, "
+	"suggest to run 'ceph-bluestore-tool reshard' to benefit from "
+	"a sharded RocksDB layout";
+    }
+  }
+  std::lock_guard l(qlock);
+  no_db_sharding_alert = s;
+}
+
+uint64_t BlueStore::_get_default_min_alloc_size()
+{
+  // the allocation unit that mkfs() would select for a new OSD on
+  // this device with the current configuration
+  if (cct->_conf->bluestore_use_optimal_io_size_for_min_alloc_size &&
+      optimal_io_size != 0) {
+    return optimal_io_size;
+  } else if (cct->_conf->bluestore_min_alloc_size) {
+    return cct->_conf->bluestore_min_alloc_size;
+  } else {
+    ceph_assert(bdev);
+    if (_use_rotational_settings()) {
+      return cct->_conf->bluestore_min_alloc_size_hdd;
+    } else {
+      return cct->_conf->bluestore_min_alloc_size_ssd;
+    }
+  }
+}
+
+void BlueStore::_check_legacy_min_alloc_size_alert()
+{
+  // Warn if this OSD uses an allocation unit that differs from the
+  // one a newly deployed OSD would get on the same device with the
+  // current configuration, e.g. the legacy 64 KiB unit of HDD-backed
+  // OSDs deployed prior to Pacific (current default: 4 KiB), which
+  // causes increased space amplification. Deliberate choices (an
+  // explicitly configured bluestore_min_alloc_size or a value derived
+  // from the device optimal IO size, e.g. to align with the coarse
+  // indirection unit of some QLC NVMe devices) are part of the
+  // configuration the on-disk value is compared against and do not
+  // raise the alert.
+  string s;
+  if (bdev && cct->_conf->bluestore_warn_on_legacy_min_alloc_size) {
+    uint64_t default_min_alloc_size = _get_default_min_alloc_size();
+    if (default_min_alloc_size > 0 &&
+	min_alloc_size != default_min_alloc_size) {
+      ostringstream ss;
+      ss << "min_alloc_size " << byte_u_t(min_alloc_size)
+	 << " differs from the expected default "
+	 << byte_u_t(default_min_alloc_size)
+	 << ", suggest to redeploy this OSD";
+      s = ss.str();
+    }
+  }
+  std::lock_guard l(qlock);
+  legacy_min_alloc_size_alert = s;
+}
+
 // ---------------
 // cache
 
 BlueStore::CollectionRef BlueStore::_get_collection(const coll_t& cid)
 {
   std::shared_lock l(coll_lock);
-  ceph::unordered_map<coll_t,CollectionRef>::iterator cp = coll_map.find(cid);
+  auto cp = coll_map.find(cid);
   if (cp == coll_map.end())
     return CollectionRef();
   return cp->second;
@@ -11686,6 +9064,7 @@ bool BlueStore::exists(CollectionHandle &c_, const ghobject_t& oid)
   if (!c->exists)
     return false;
 
+  auto start = mono_clock::now();
   bool r = true;
 
   {
@@ -11694,7 +9073,7 @@ bool BlueStore::exists(CollectionHandle &c_, const ghobject_t& oid)
     if (!o || !o->exists)
       r = false;
   }
-
+  logger->tinc_with_max(l_bluestore_exists_lat, mono_clock::now() - start);
   return r;
 }
 
@@ -11708,12 +9087,15 @@ int BlueStore::stat(
   if (!c->exists)
     return -ENOENT;
   dout(10) << __func__ << " " << c->get_cid() << " " << oid << dendl;
+  auto start = mono_clock::now();
 
   {
     std::shared_lock l(c->lock);
     OnodeRef o = c->get_onode(oid, false);
-    if (!o || !o->exists)
+    if (!o || !o->exists) {
+      logger->tinc_with_max(l_bluestore_stat_lat, mono_clock::now() - start);
       return -ENOENT;
+    }
     st->st_size = o->onode.size;
     st->st_blksize = 4096;
     st->st_blocks = (st->st_size + st->st_blksize - 1) / st->st_blksize;
@@ -11725,8 +9107,10 @@ int BlueStore::stat(
     r = -EIO;
     derr << __func__ << " " << c->cid << " " << oid << " INJECT EIO" << dendl;
   }
+  logger->tinc_with_max(l_bluestore_stat_lat, mono_clock::now() - start);
   return r;
 }
+
 int BlueStore::set_collection_opts(
   CollectionHandle& ch,
   const pool_opts_t& opts)
@@ -11735,8 +9119,71 @@ int BlueStore::set_collection_opts(
   dout(15) << __func__ << " " << ch->cid << " options " << opts << dendl;
   if (!c->exists)
     return -ENOENT;
+  auto start = mono_clock::now();
   std::unique_lock l{c->lock};
   c->pool_opts = opts;
+
+  string val;
+  c->compression_algorithm.reset();
+  if (c->pool_opts.get(pool_opts_t::COMPRESSION_ALGORITHM, &val)) {
+    auto alg = Compressor::get_comp_alg_type(val);
+    CompressorRef cp;
+    if (alg.has_value() && *alg != Compressor::COMP_ALG_NONE) {
+      cp = *alg < compressors.size() ? compressors[*alg] : cp;
+      if (!cp) {
+        _set_compression_alert(false, val.c_str());
+        derr << __func__ << " unable to load compressor plugin for " << val.c_str()
+             << dendl;
+      } else {
+        ceph_assert(cp->get_type() == *alg);
+        c->compression_algorithm = cp->get_type();
+      }
+    }
+  }
+  c->compression_mode.reset();
+  if (c->pool_opts.get(pool_opts_t::COMPRESSION_MODE, &val)) {
+    auto cm = Compressor::get_comp_mode_type(val);
+    if (!cm) {
+      derr << __func__ << " unrecognized compression mode: " << val.c_str()
+           << dendl;
+    } else {
+      c->compression_mode = cm;
+    }
+  }
+  int64_t ival;
+  c->csum_type.reset();
+  if (c->pool_opts.get(pool_opts_t::CSUM_TYPE, &ival)) {
+    if (ival >= Checksummer::CSUM_MAX) {
+      derr << __func__ << " unrecognized checksum type: " << ival
+           << dendl;
+    } else {
+      c->csum_type = Checksummer::CSumType(ival);
+    }
+  }
+  c->comp_min_blob_size.reset();
+  if (c->pool_opts.get(pool_opts_t::COMPRESSION_MIN_BLOB_SIZE, &ival)) {
+    if (ival <= 0) {
+      derr << __func__ << " invalid min compression blob size: " << ival
+           << dendl;
+    } else {
+      c->comp_min_blob_size = ival;
+    }
+  }
+  c->comp_max_blob_size.reset();
+  if (c->pool_opts.get(pool_opts_t::COMPRESSION_MAX_BLOB_SIZE, &ival)) {
+    if (ival <= 0) {
+      derr << __func__ << " invalid max compression blob size: " << ival
+           << dendl;
+    } else {
+      c->comp_max_blob_size = ival;
+    }
+  }
+  double dval;
+  c->compression_req_ratio.reset();
+  if (c->pool_opts.get(pool_opts_t::COMPRESSION_REQUIRED_RATIO, &dval)) {
+    c->compression_req_ratio = dval;
+  }
+  logger->tinc_with_max(l_bluestore_other_ops_lat, mono_clock::now() - start);
   return 0;
 }
 
@@ -11796,10 +9243,18 @@ int BlueStore::read(
   dout(10) << __func__ << " " << cid << " " << oid
 	   << " 0x" << std::hex << offset << "~" << length << std::dec
 	   << " = " << r << dendl;
-  log_latency(__func__,
-    l_bluestore_read_lat,
-    mono_clock::now() - start,
-    cct->_conf->bluestore_log_op_age);
+
+  if (op_flags & CEPH_OSD_OP_FLAG_SCRUB) {
+    log_latency_scrub(__func__,
+      l_bluestore_read_lat,
+      mono_clock::now() - start,
+      cct->_conf->bluestore_log_scrub_op_age);
+  } else {
+    log_latency(__func__,
+      l_bluestore_read_lat,
+      mono_clock::now() - start,
+      cct->_conf->bluestore_log_op_age);
+  }
   return r;
 }
 
@@ -11833,11 +9288,11 @@ void BlueStore::_read_cache(
 
     ready_regions_t cache_res;
     interval_set<uint32_t> cache_interval;
-    bptr->dirty_bc().read(
-      bptr->get_cache(), b_off, b_len, cache_res, cache_interval,
+    o->bc.read(
+      o->c->cache, pos, b_len, cache_res, cache_interval,
       read_cache_policy);
     dout(20) << __func__ << "  blob " << *bptr << std::hex
-             << " need 0x" << b_off << "~" << b_len
+             << " need 0x" << pos << "~" << b_len
              << " cache has 0x" << cache_interval
              << std::dec << dendl;
 
@@ -11846,17 +9301,17 @@ void BlueStore::_read_cache(
     while (b_len > 0) {
       unsigned l;
       if (pc != cache_res.end() &&
-          pc->first == b_off) {
+          pc->first == pos) {
         l = pc->second.length();
         ready_regions[pos] = std::move(pc->second);
         dout(30) << __func__ << "    use cache 0x" << std::hex << pos << ": 0x"
-                 << b_off << "~" << l << std::dec << dendl;
+                 << pos << "~" << l << std::dec << dendl;
         ++pc;
       } else {
         l = b_len;
         if (pc != cache_res.end()) {
-          ceph_assert(pc->first > b_off);
-          l = pc->first - b_off;
+          ceph_assert(pc->first > pos);
+          l = pc->first - pos;
         }
         dout(30) << __func__ << "    will read 0x" << std::hex << pos << ": 0x"
                  << b_off << "~" << l << std::dec << dendl;
@@ -11919,7 +9374,7 @@ int BlueStore::_prepare_read_ioc(
       compressed_blob_bls->push_back(bufferlist());
       bufferlist& bl = compressed_blob_bls->back();
       auto r = bptr->get_blob().map(
-        0, bptr->get_blob().get_ondisk_length(),
+        0, bptr->get_blob().get_ondisk_size(),
         [&](uint64_t offset, uint64_t length) {
           int r = bdev->aio_read(offset, length, &bl, ioc);
           if (r < 0)
@@ -11991,8 +9446,10 @@ int BlueStore::_generate_read_result_bl(
     if (bptr->get_blob().is_compressed()) {
       ceph_assert(p != compressed_blob_bls.end());
       bufferlist& compressed_bl = *p++;
-      if (_verify_csum(o, &bptr->get_blob(), 0, compressed_bl,
-                       r2r.front().regs.front().logical_offset) < 0) {
+      uint32_t offset = r2r.front().regs.front().logical_offset;
+      uint32_t blob_offset = r2r.front().regs.front().blob_xoffset;
+      uint32_t length = r2r.front().regs.front().length;
+      if (_verify_csum(o, &bptr->get_blob(), 0, compressed_bl, offset) < 0) {
         *csum_error = true;
         return -EIO;
       }
@@ -12001,8 +9458,9 @@ int BlueStore::_generate_read_result_bl(
       if (r < 0)
         return r;
       if (buffered) {
-        bptr->dirty_bc().did_read(bptr->get_cache(), 0,
-                                       raw_bl);
+        bufferlist region_buffer;
+        region_buffer.substr_of(raw_bl, blob_offset, length);
+        o->bc.did_read(o->c->cache, offset, std::move(region_buffer));
       }
       for (auto& req : r2r) {
         for (auto& r : req.regs) {
@@ -12012,18 +9470,20 @@ int BlueStore::_generate_read_result_bl(
       }
     } else {
       for (auto& req : r2r) {
-        if (_verify_csum(o, &bptr->get_blob(), req.r_off, req.bl,
-                         req.regs.front().logical_offset) < 0) {
+        uint64_t offset = r2r.front().regs.front().logical_offset;
+        if (_verify_csum(o, &bptr->get_blob(), req.r_off, req.bl, offset) < 0) {
           *csum_error = true;
           return -EIO;
-        }
-        if (buffered) {
-          bptr->dirty_bc().did_read(bptr->get_cache(),
-                                         req.r_off, req.bl);
         }
 
         // prune and keep result
         for (const auto& r : req.regs) {
+          if (buffered) {
+            bufferlist region_buffer;
+            region_buffer.substr_of(req.bl, r.front, r.length);
+            // need offset before padding
+            o->bc.did_read(o->c->cache, r.logical_offset, std::move(region_buffer));
+          }
           ready_regions[r.logical_offset].substr_of(req.bl, r.front, r.length);
         }
       }
@@ -12060,6 +9520,50 @@ int BlueStore::_generate_read_result_bl(
   ceph_assert(pos == length);
   ceph_assert(pr == pr_end);
   return 0;
+}
+
+void BlueStore::_measure_runtime_frag(
+  Collection *c,
+  const blobs2read_t& blobs2read)
+{
+  auto start = mono_clock::now();
+  FragMetric frag;
+  for (auto& p : blobs2read) {
+    const BlobRef& bptr = p.first;
+    const regions2read_t& r2r = p.second;
+    for (auto req : r2r) {
+      bptr->get_blob().map(
+        req.r_off, req.r_len,
+        [&](uint64_t offset, uint64_t length) {
+          frag.note(offset, length);
+          return 0;
+        });
+    }
+  }
+  if (frag.frag_score > 0) {
+    c->runtime_read_samples.fetch_add(1, std::memory_order_relaxed);
+    c->runtime_frag_count.fetch_add(frag.frag_score, std::memory_order_relaxed);
+  }
+  auto finish = mono_clock::now();
+  logger->tinc_with_max(l_bluestore_runtime_frag_lat, finish - start);
+}
+
+void BlueStore::_measure_static_frag(
+  Collection *c,
+  const OnodeRef& o)
+{
+  auto start = mono_clock::now();
+  auto read_samples = c->object_read_samples.load(std::memory_order_relaxed);
+  auto frag_score = o->get_fragmentation_score();
+  if (read_samples == 0) {
+    c->static_frag_score.store(frag_score, std::memory_order_relaxed);
+    c->object_read_samples.store(1, std::memory_order_relaxed);
+  } else {
+    c->static_frag_score.fetch_add(frag_score, std::memory_order_relaxed);
+    c->object_read_samples.fetch_add(1, std::memory_order_relaxed);
+  }
+  auto finish = mono_clock::now();
+  logger->tinc_with_max(l_bluestore_static_frag_lat, finish - start);
 }
 
 int BlueStore::_do_read(
@@ -12112,7 +9616,7 @@ int BlueStore::_do_read(
 
   // for deep-scrub, we only read dirty cache and bypass clean cache in
   // order to read underlying block device in case there are silent disk errors.
-  if (op_flags & CEPH_OSD_OP_FLAG_BYPASS_CLEAN_CACHE) {
+  if (op_flags & CEPH_OSD_OP_FLAG_SCRUB) {
     dout(20) << __func__ << " will bypass cache and do direct read" << dendl;
     read_cache_policy = BufferSpace::BYPASS_CLEAN_CACHE;
   }
@@ -12121,6 +9625,9 @@ int BlueStore::_do_read(
   ready_regions_t ready_regions;
   blobs2read_t blobs2read;
   _read_cache(o, offset, length, read_cache_policy, ready_regions, blobs2read);
+
+  bool is_miss = !blobs2read.empty();
+  ceph::mono_clock::time_point miss_start_time;
 
 
   // read raw blob data.
@@ -12137,22 +9644,56 @@ int BlueStore::_do_read(
   int64_t num_ios = blobs2read.size();
   if (ioc.has_pending_aios()) {
     num_ios = ioc.get_num_ios();
+    
+    if (is_miss) {
+      miss_start_time = ceph::mono_clock::now();
+    }
+
     bdev->aio_submit(&ioc);
     dout(20) << __func__ << " waiting for aio" << dendl;
     ioc.aio_wait();
+    if (is_miss) {
+      logger->tinc(l_bluestore_buffer_miss_lat, ceph::mono_clock::now() - miss_start_time);
+    }
+
     r = ioc.get_return_value();
     if (r < 0) {
       ceph_assert(r == -EIO); // no other errors allowed
       return -EIO;
     }
   }
-  log_latency_fn(__func__,
-    l_bluestore_read_wait_aio_lat,
-    mono_clock::now() - start,
-    cct->_conf->bluestore_log_op_age,
-    [&](auto lat) { return ", num_ios = " + stringify(num_ios); },
-    l_bluestore_slow_read_wait_aio_count
-  );
+  if (op_flags & CEPH_OSD_OP_FLAG_SCRUB) {
+    log_latency_fn_scrub(__func__,
+      l_bluestore_read_wait_aio_lat,
+      mono_clock::now() - start,
+      cct->_conf->bluestore_log_scrub_op_age,
+      [&](auto lat) { return ", num_ios = " + stringify(num_ios); },
+      l_bluestore_slow_read_wait_aio_count
+    );
+  } else {
+    log_latency_fn(__func__,
+      l_bluestore_read_wait_aio_lat,
+      mono_clock::now() - start,
+      cct->_conf->bluestore_log_op_age,
+      [&](auto lat) { return ", num_ios = " + stringify(num_ios); },
+      l_bluestore_slow_read_wait_aio_count
+    );
+  }
+
+  if (cct->_conf->bluestore_frag_runtime) {
+    _measure_runtime_frag(c, blobs2read);
+  }
+
+  if ((op_flags & CEPH_OSD_OP_FLAG_SCRUB) && cct->_conf->bluestore_frag_static) {
+    if (!o->extent_map.extent_map.empty()) {
+      o->extent_map.fault_range(db, 0, OBJECT_MAX_SIZE);
+      auto it = o->extent_map.extent_map.begin();
+      uint64_t first_extent_offset = it->logical_offset;
+      if (offset <= first_extent_offset && first_extent_offset < offset + length) {
+        _measure_static_frag(c, o);
+      }
+    }
+  }
 
   bool csum_error = false;
   r = _generate_read_result_bl(o, offset, length, ready_regions,
@@ -12182,10 +9723,26 @@ int BlueStore::_do_read(
   return r;
 }
 
+void inline BlueStore::_do_read_and_pad(
+  Collection* c,
+  OnodeRef& o,
+  uint32_t offset,
+  uint32_t length,
+  ceph::buffer::list& bl)
+{
+  int r = _do_read(c, o, offset, length, bl, 0);
+  ceph_assert(r >= 0 && r <= (int)length);
+  size_t zlen = length - r;
+  if (zlen > 0) {
+    bl.append_zero(zlen);
+    logger->inc(l_bluestore_write_pad_bytes, zlen);
+  }
+}
+
 int BlueStore::_verify_csum(OnodeRef& o,
 			    const bluestore_blob_t* blob, uint64_t blob_xoffset,
 			    const bufferlist& bl,
-			    uint64_t logical_offset) const
+			    uint64_t logical_offset)
 {
   int bad;
   uint64_t bad_csum;
@@ -12242,20 +9799,25 @@ int BlueStore::_decompress(bufferlist& source, bufferlist* result)
   bluestore_compression_header_t chdr;
   decode(chdr, i);
   int alg = int(chdr.type);
-  CompressorRef cp = compressor;
-  if (!cp || (int)cp->get_type() != alg) {
-    cp = Compressor::create(cct, alg);
-  }
-
+  CompressorRef cp =
+    alg < int(compressors.size()) ? compressors[alg] : CompressorRef();
   if (!cp.get()) {
-    // if compressor isn't available - error, because cannot return
-    // decompressed data?
-    
-    const char* alg_name = Compressor::get_comp_alg_name(alg);
-    derr << __func__ << " can't load decompressor " << alg_name << dendl;
-    _set_compression_alert(false, alg_name);
-    r = -EIO;
+    if (alg != Compressor::COMP_ALG_NONE) {
+      // if compressor isn't available - error, because cannot return
+      // decompressed data?
+      const char* alg_name = Compressor::get_comp_alg_name(alg);
+      derr << __func__ << " can't locate compressor plugin for " << alg_name
+           << dendl;
+      _set_compression_alert(false, alg_name);
+      r = -EIO;
+    } else {
+      dout(0) << __func__
+              << " [warn] Compressed Blob has got no alg in the header "
+              << dendl;
+      i.copy_all(*result);
+    }
   } else {
+    ceph_assert((int)cp->get_type() == alg);
     r = cp->decompress(i, chdr.length, *result, chdr.compressor_message);
     if (r < 0) {
       derr << __func__ << " decompression failed with exit code " << r << dendl;
@@ -12281,11 +9843,13 @@ int BlueStore::_fiemap(
   Collection *c = static_cast<Collection *>(c_.get());
   if (!c->exists)
     return -ENOENT;
+  auto start = mono_clock::now();
   {
     std::shared_lock l(c->lock);
 
     OnodeRef o = c->get_onode(oid, false);
     if (!o || !o->exists) {
+      logger->tinc_with_max(l_bluestore_fiemap_lat, mono_clock::now() - start);
       return -ENOENT;
     }
     _dump_onode<30>(cct, *o);
@@ -12335,6 +9899,7 @@ int BlueStore::_fiemap(
   }
 
  out:
+  logger->tinc_with_max(l_bluestore_fiemap_lat, mono_clock::now() - start);
   dout(20) << __func__ << " 0x" << std::hex << offset << "~" << length
 	   << " size = 0x(" << destset << ")" << std::dec << dendl;
   return 0;
@@ -12426,10 +9991,17 @@ int BlueStore::readv(
   dout(10) << __func__ << " " << cid << " " << oid
            << " fiemap " << m << std::dec
            << " = " << r << dendl;
-  log_latency(__func__,
-    l_bluestore_read_lat,
-    mono_clock::now() - start,
-    cct->_conf->bluestore_log_op_age);
+  if (op_flags & CEPH_OSD_OP_FLAG_SCRUB) {
+    log_latency_scrub(__func__,
+      l_bluestore_read_lat,
+      mono_clock::now() - start,
+      cct->_conf->bluestore_log_scrub_op_age);
+  } else {
+    log_latency(__func__,
+      l_bluestore_read_lat,
+      mono_clock::now() - start,
+      cct->_conf->bluestore_log_op_age);
+  }
   return r;
 }
 
@@ -12489,27 +10061,62 @@ int BlueStore::_do_readv(
     // we always issue aio for reading, so errors other than EIO are not allowed
     if (r < 0)
       return r;
+    if (cct->_conf->bluestore_frag_runtime) {
+      _measure_runtime_frag(c, std::get<2>(raw_results[i]));
+    }
   }
 
   auto num_ios = m.size();
   if (ioc.has_pending_aios()) {
     num_ios = ioc.get_num_ios();
+    ceph::mono_clock::time_point miss_start_time = ceph::mono_clock::now();
+
     bdev->aio_submit(&ioc);
     dout(20) << __func__ << " waiting for aio" << dendl;
     ioc.aio_wait();
+
+    logger->tinc(l_bluestore_buffer_miss_lat, ceph::mono_clock::now() - miss_start_time);
     r = ioc.get_return_value();
     if (r < 0) {
       ceph_assert(r == -EIO); // no other errors allowed
       return -EIO;
     }
   }
-  log_latency_fn(__func__,
-    l_bluestore_read_wait_aio_lat,
-    mono_clock::now() - start,
-    cct->_conf->bluestore_log_op_age,
-    [&](auto lat) { return ", num_ios = " + stringify(num_ios); },
-    l_bluestore_slow_read_wait_aio_count
-  );
+  if (op_flags & CEPH_OSD_OP_FLAG_SCRUB) {
+    log_latency_fn_scrub(__func__,
+      l_bluestore_read_wait_aio_lat,
+      mono_clock::now() - start,
+      cct->_conf->bluestore_log_scrub_op_age,
+      [&](auto lat) { return ", num_ios = " + stringify(num_ios); },
+      l_bluestore_slow_read_wait_aio_count
+    );
+  } else {
+    log_latency_fn(__func__,
+      l_bluestore_read_wait_aio_lat,
+      mono_clock::now() - start,
+      cct->_conf->bluestore_log_op_age,
+      [&](auto lat) { return ", num_ios = " + stringify(num_ios); },
+      l_bluestore_slow_read_wait_aio_count
+    );
+  }
+
+  if ((op_flags & CEPH_OSD_OP_FLAG_SCRUB) && cct->_conf->bluestore_frag_static) {
+    if (!o->extent_map.extent_map.empty()) {
+      o->extent_map.fault_range(db, 0, OBJECT_MAX_SIZE);
+      auto it = o->extent_map.extent_map.begin();
+      uint64_t first_extent_offset = it->logical_offset;
+      for (auto& p : m) {
+        uint64_t off = p.first;
+        uint64_t len = p.second;
+
+        if (off <= first_extent_offset &&
+            first_extent_offset < off + len) {
+          _measure_static_frag(c, o);
+          break;
+        }
+      }
+    }
+  }
 
   ceph_assert(raw_results.size() == (size_t)m.num_intervals());
   i = 0;
@@ -12589,7 +10196,7 @@ int BlueStore::getattr(
   dout(15) << __func__ << " " << c->cid << " " << oid << " " << name << dendl;
   if (!c->exists)
     return -ENOENT;
-
+  auto start = mono_clock::now();
   int r;
   {
     std::shared_lock l(c->lock);
@@ -12613,6 +10220,7 @@ int BlueStore::getattr(
     r = -EIO;
     derr << __func__ << " " << c->cid << " " << oid << " INJECT EIO" << dendl;
   }
+  logger->tinc_with_max(l_bluestore_getattr_lat, mono_clock::now() - start);
   dout(10) << __func__ << " " << c->cid << " " << oid << " " << name
 	   << " = " << r << dendl;
   return r;
@@ -12627,7 +10235,7 @@ int BlueStore::getattrs(
   dout(15) << __func__ << " " << c->cid << " " << oid << dendl;
   if (!c->exists)
     return -ENOENT;
-
+  auto start = mono_clock::now();
   int r;
   {
     std::shared_lock l(c->lock);
@@ -12649,6 +10257,7 @@ int BlueStore::getattrs(
     r = -EIO;
     derr << __func__ << " " << c->cid << " " << oid << " INJECT EIO" << dendl;
   }
+  logger->tinc_with_max(l_bluestore_getattr_lat, mono_clock::now() - start);
   dout(10) << __func__ << " " << c->cid << " " << oid
 	   << " = " << r << dendl;
   return r;
@@ -12656,23 +10265,27 @@ int BlueStore::getattrs(
 
 int BlueStore::list_collections(vector<coll_t>& ls)
 {
+  auto start = mono_clock::now();
   std::shared_lock l(coll_lock);
   ls.reserve(coll_map.size());
-  for (ceph::unordered_map<coll_t, CollectionRef>::iterator p = coll_map.begin();
-       p != coll_map.end();
-       ++p)
+  for (auto p = coll_map.begin(); p != coll_map.end(); ++p)
     ls.push_back(p->first);
+  logger->tinc_with_max(l_bluestore_collection_lat, mono_clock::now() - start);
   return 0;
 }
 
 bool BlueStore::collection_exists(const coll_t& c)
 {
+  auto start = mono_clock::now();
   std::shared_lock l(coll_lock);
-  return coll_map.count(c);
+  bool exists = coll_map.count(c);
+  logger->tinc_with_max(l_bluestore_collection_lat, mono_clock::now() - start);
+  return exists;
 }
 
 int BlueStore::collection_empty(CollectionHandle& ch, bool *empty)
 {
+  // collection_empty delegates to collection_list; measuring both would double-count.
   dout(15) << __func__ << " " << ch->cid << dendl;
   vector<ghobject_t> ls;
   ghobject_t next;
@@ -12691,8 +10304,10 @@ int BlueStore::collection_empty(CollectionHandle& ch, bool *empty)
 int BlueStore::collection_bits(CollectionHandle& ch)
 {
   dout(15) << __func__ << " " << ch->cid << dendl;
+  auto start = mono_clock::now();
   Collection *c = static_cast<Collection*>(ch.get());
   std::shared_lock l(c->lock);
+  logger->tinc_with_max(l_bluestore_collection_lat, mono_clock::now() - start);
   dout(10) << __func__ << " " << ch->cid << " = " << c->cnode.bits << dendl;
   return c->cnode.bits;
 }
@@ -12850,7 +10465,10 @@ int BlueStore::omap_get(
   )
 {
   Collection *c = static_cast<Collection *>(c_.get());
-  return _omap_get(c, oid, header, out);
+  auto start = mono_clock::now();
+  int r = _omap_get(c, oid, header, out);
+  logger->tinc_with_max(l_bluestore_omap_get_lat, mono_clock::now() - start);
+  return r;
 }
 
 int BlueStore::_omap_get(
@@ -12930,6 +10548,7 @@ int BlueStore::omap_get_header(
   dout(15) << __func__ << " " << c->get_cid() << " oid " << oid << dendl;
   if (!c->exists)
     return -ENOENT;
+  auto start = mono_clock::now();
   std::shared_lock l(c->lock);
   int r = 0;
   OnodeRef o = c->get_onode(oid, false);
@@ -12950,59 +10569,7 @@ int BlueStore::omap_get_header(
     }
   }
  out:
-  dout(10) << __func__ << " " << c->get_cid() << " oid " << oid << " = " << r
-	   << dendl;
-  return r;
-}
-
-int BlueStore::omap_get_keys(
-  CollectionHandle &c_,              ///< [in] Collection containing oid
-  const ghobject_t &oid, ///< [in] Object containing omap
-  set<string> *keys      ///< [out] Keys defined on oid
-  )
-{
-  Collection *c = static_cast<Collection *>(c_.get());
-  dout(15) << __func__ << " " << c->get_cid() << " oid " << oid << dendl;
-  if (!c->exists)
-    return -ENOENT;
-  auto start1 = mono_clock::now();
-  std::shared_lock l(c->lock);
-  int r = 0;
-  OnodeRef o = c->get_onode(oid, false);
-  if (!o || !o->exists) {
-    r = -ENOENT;
-    goto out;
-  }
-  if (!o->onode.has_omap())
-    goto out;
-  o->flush();
-  {
-    const string& prefix = o->get_omap_prefix();
-    string head, tail;
-    o->get_omap_key(string(), &head);
-    o->get_omap_tail(&tail);
-    KeyValueDB::Iterator it = db->get_iterator(prefix, 0, KeyValueDB::IteratorBounds{head, tail});
-    it->lower_bound(head);
-    while (it->valid()) {
-      if (it->key() >= tail) {
-	dout(30) << __func__ << "  reached tail" << dendl;
-	break;
-      }
-      string user_key;
-      o->decode_omap_key(it->key(), &user_key);
-      dout(20) << __func__ << "  got " << pretty_binary_string(it->key())
-	       << " -> " << user_key << dendl;
-      keys->insert(user_key);
-      it->next();
-    }
-  }
- out:
-  c->store->log_latency(
-    __func__,
-    l_bluestore_omap_get_keys_lat,
-    mono_clock::now() - start1,
-    c->store->cct->_conf->bluestore_log_omap_iterator_age);
-
+  logger->tinc_with_max(l_bluestore_omap_get_lat, mono_clock::now() - start);
   dout(10) << __func__ << " " << c->get_cid() << " oid " << oid << " = " << r
 	   << dendl;
   return r;
@@ -13059,52 +10626,6 @@ int BlueStore::omap_get_values(
   return r;
 }
 
-#ifdef WITH_SEASTAR
-int BlueStore::omap_get_values(
-  CollectionHandle &c_,        ///< [in] Collection containing oid
-  const ghobject_t &oid,       ///< [in] Object containing omap
-  const std::optional<string> &start_after,     ///< [in] Keys to get
-  map<string, bufferlist> *output ///< [out] Returned keys and values
-  )
-{
-  Collection *c = static_cast<Collection *>(c_.get());
-  dout(15) << __func__ << " " << c->get_cid() << " oid " << oid << dendl;
-  if (!c->exists)
-    return -ENOENT;
-  std::shared_lock l(c->lock);
-  int r = 0;
-  OnodeRef o = c->get_onode(oid, false);
-  if (!o || !o->exists) {
-    r = -ENOENT;
-    goto out;
-  }
-  if (!o->onode.has_omap()) {
-    goto out;
-  }
-  o->flush();
-  {
-    ObjectMap::ObjectMapIterator iter = get_omap_iterator(c_, oid);
-    if (!iter) {
-      r = -ENOENT;
-      goto out;
-    }
-    if (start_after) {
-      iter->upper_bound(*start_after);
-    } else {
-      iter->seek_to_first();
-    }
-    for (; iter->valid(); iter->next()) {
-      output->insert(make_pair(iter->key(), iter->value()));
-    }
-  }
-
-out:
-  dout(10) << __func__ << " " << c->get_cid() << " oid " << oid << " = " << r
-          << dendl;
-  return r;
-}
-#endif
-
 int BlueStore::omap_check_keys(
   CollectionHandle &c_,    ///< [in] Collection containing oid
   const ghobject_t &oid,   ///< [in] Object containing omap
@@ -13116,6 +10637,7 @@ int BlueStore::omap_check_keys(
   dout(15) << __func__ << " " << c->get_cid() << " oid " << oid << dendl;
   if (!c->exists)
     return -ENOENT;
+  auto start = mono_clock::now();
   std::shared_lock l(c->lock);
   int r = 0;
   string final_key;
@@ -13147,48 +10669,116 @@ int BlueStore::omap_check_keys(
     }
   }
  out:
+  logger->tinc_with_max(l_bluestore_omap_get_lat, mono_clock::now() - start);
   dout(10) << __func__ << " " << c->get_cid() << " oid " << oid << " = " << r
 	   << dendl;
   return r;
 }
 
-ObjectMap::ObjectMapIterator BlueStore::get_omap_iterator(
-  CollectionHandle &c_,              ///< [in] collection
-  const ghobject_t &oid  ///< [in] object
+int BlueStore::omap_iterate(
+  CollectionHandle &c_,   ///< [in] collection
+  const ghobject_t &oid, ///< [in] object
+  ObjectStore::omap_iter_seek_t start_from, ///< [in] where the iterator should point to at the beginning
+  std::function<omap_iter_ret_t(std::string_view, std::string_view)> f
   )
 {
   Collection *c = static_cast<Collection *>(c_.get());
   dout(10) << __func__ << " " << c->get_cid() << " " << oid << dendl;
   if (!c->exists) {
-    return ObjectMap::ObjectMapIterator();
+    return -ENOENT;
   }
-  std::shared_lock l(c->lock);
-  OnodeRef o = c->get_onode(oid, false);
-  if (!o || !o->exists) {
-    dout(10) << __func__ << " " << oid << "doesn't exist" <<dendl;
-    return ObjectMap::ObjectMapIterator();
+
+  KeyValueDB::Iterator it;
+  std::string tail;
+  std::string seek_key;
+  std::string_view::size_type userkey_offset_in_dbkey;
+  {
+    std::shared_lock l(c->lock);
+
+    OnodeRef o = c->get_onode(oid, false);
+    if (!o || !o->exists) {
+      dout(10) << __func__ << " " << oid << "doesn't exist" <<dendl;
+      return -ENOENT;
+    }
+    o->flush();
+    dout(10) << __func__ << " has_omap = " << (int)o->onode.has_omap() <<dendl;
+    if (!o->onode.has_omap()) {
+      return 0; // nothing to do
+    }
+
+    // acquire data depedencies for seek & iterate
+    o->get_omap_key(start_from.seek_position, &seek_key);
+    o->get_omap_tail(&tail);
+    userkey_offset_in_dbkey = o->calc_userkey_offset_in_omap_key();
+
+    // acquire the iterator
+    {
+      auto bounds = KeyValueDB::IteratorBounds();
+      std::string lower_bound, upper_bound;
+      o->get_omap_key(string(), &lower_bound);
+      o->get_omap_tail(&upper_bound);
+      bounds.lower_bound = std::move(lower_bound);
+      bounds.upper_bound = std::move(upper_bound);
+      it = db->get_iterator(o->get_omap_prefix(), 0, std::move(bounds));
+    }
   }
-  o->flush();
-  dout(10) << __func__ << " has_omap = " << (int)o->onode.has_omap() <<dendl;
-  auto bounds = KeyValueDB::IteratorBounds();
-  if (o->onode.has_omap()) {
-    std::string lower_bound, upper_bound;
-    o->get_omap_key(string(), &lower_bound);
-    o->get_omap_tail(&upper_bound);
-    bounds.lower_bound = std::move(lower_bound);
-    bounds.upper_bound = std::move(upper_bound);
+
+  // seek the iterator
+  {
+    auto start = ceph::mono_clock::now();
+    if (start_from.seek_type == omap_iter_seek_t::LOWER_BOUND) {
+      it->lower_bound(seek_key);
+      c->store->log_latency(
+        __func__,
+        l_bluestore_omap_lower_bound_lat,
+        ceph::mono_clock::now() - start,
+        c->store->cct->_conf->bluestore_log_omap_iterator_age);
+    } else {
+      it->upper_bound(seek_key);
+      c->store->log_latency(
+        __func__,
+        l_bluestore_omap_upper_bound_lat,
+        ceph::mono_clock::now() - start,
+        c->store->cct->_conf->bluestore_log_omap_iterator_age);
+    }
   }
-  KeyValueDB::Iterator it = db->get_iterator(o->get_omap_prefix(), 0, std::move(bounds));
-  return ObjectMap::ObjectMapIterator(new OmapIteratorImpl(logger,c, o, it));
+
+  // iterate!
+  bool more = false;
+  ceph::timespan next_lat_acc{0};
+  while (it->valid()) {
+    const auto& db_key = it->raw_key_as_sv().second;
+    if (db_key >= tail) {
+      break;
+    }
+    std::string_view user_key = db_key.substr(userkey_offset_in_dbkey);
+    omap_iter_ret_t ret = f(user_key, it->value_as_sv());
+    if (ret == omap_iter_ret_t::STOP) {
+      more = true;
+      break;
+    } else if (ret == omap_iter_ret_t::NEXT) {
+      ceph::time_guard<ceph::mono_clock> measure_next{next_lat_acc};
+      it->next();
+    } else {
+      ceph_abort();
+    }
+  }
+  c->store->log_latency(
+    __func__,
+    l_bluestore_omap_next_lat,
+    next_lat_acc,
+    c->store->cct->_conf->bluestore_log_omap_iterator_age);
+  return more;
 }
 
 // -----------------
 // write helpers
 
 uint64_t BlueStore::_get_ondisk_reserved() const {
+  static_assert(BDEV_FIRST_LABEL_POSITION == 0);
   ceph_assert(min_alloc_size);
-  return round_up_to(
-    std::max<uint64_t>(DB_SUPER_RESERVED, min_alloc_size), min_alloc_size);
+  uint64_t size = p2roundup(SUPER_RESERVED, min_alloc_size);
+  return size;
 }
 
 void BlueStore::_prepare_ondisk_format_super(KeyValueDB::Transaction& t)
@@ -13329,6 +10919,9 @@ int BlueStore::_open_super_meta()
     logger->set(l_bluestore_alloc_unit, min_alloc_size);
   }
 
+  _check_no_db_sharding_alert();
+  _check_legacy_min_alloc_size_alert();
+
   _set_per_pool_omap();
 
   _open_statfs();
@@ -13338,6 +10931,7 @@ int BlueStore::_open_super_meta()
   _set_csum();
   _set_compression();
   _set_blob_size();
+  _update_allocator_lookup_policy();
 
   _validate_bdev();
   return 0;
@@ -13425,11 +11019,14 @@ uint64_t BlueStore::_assign_blobid(TransContext *txc)
 
 void BlueStore::get_db_statistics(Formatter *f)
 {
+  if (db == nullptr) {
+    return;
+  }
   db->get_statistics(f);
 }
 
 BlueStore::TransContext *BlueStore::_txc_create(
-  Collection *c, OpSequencer *osr,
+  Collection *c, OpSequencer *osr, //FIXME: osr is redundant, could be taken from c
   list<Context*> *on_commits,
   TrackedOpRef osd_op)
 {
@@ -13441,13 +11038,14 @@ BlueStore::TransContext *BlueStore::_txc_create(
     txc->trace.init("TransContext", &trace_endpoint,
                     &osd_op->pg_trace);
     txc->trace.event("txc create");
-    txc->trace.keyval("txc seq", txc->seq);
+    //txc->trace.keyval("txc seq", txc->seq);
+    txc->trace.keyval("txc", txc);
   }
 #endif
 
   osr->queue_new(txc);
   dout(20) << __func__ << " osr " << osr << " = " << txc
-	   << " seq " << txc->seq << dendl;
+           << dendl;
   return txc;
 }
 
@@ -13504,6 +11102,7 @@ void BlueStore::_txc_update_store_statfs(TransContext *txc)
 
 void BlueStore::_txc_state_proc(TransContext *txc)
 {
+  BLUE_SCOPE(txc_state_proc);
   while (true) {
     dout(10) << __func__ << " txc " << txc
 	     << " " << txc->get_state_name() << dendl;
@@ -13584,6 +11183,7 @@ void BlueStore::_txc_state_proc(TransContext *txc)
 	if (txc->had_ios)
 	  kv_ios++;
 	kv_throttle_costs += txc->cost;
+	++kv_throttle_txcs;
       }
       return;
     case TransContext::STATE_KV_SUBMITTED:
@@ -13657,6 +11257,7 @@ void BlueStore::_txc_finish_io(TransContext *txc)
 
 void BlueStore::_txc_write_nodes(TransContext *txc, KeyValueDB::Transaction t)
 {
+  BLUE_SCOPE(txc_write_nodes);
   dout(20) << __func__ << " txc " << txc
 	   << " onodes " << txc->onodes
 	   << " shared_blobs " << txc->shared_blobs
@@ -13665,6 +11266,12 @@ void BlueStore::_txc_write_nodes(TransContext *txc, KeyValueDB::Transaction t)
   // finalize onodes
   for (auto o : txc->onodes) {
     _record_onode(o, t);
+    int16_t spanning_change =
+      o->extent_map.spanning_blob_map.size() - o->prev_spanning_cnt;
+    if (spanning_change != 0) {
+      o->prev_spanning_cnt = o->extent_map.spanning_blob_map.size();
+      logger->inc(l_bluestore_spanning_blobs, spanning_change);
+    }
     o->flushing_count++;
   }
 
@@ -13714,6 +11321,7 @@ void BlueStore::BSPerfTracker::update_from_perfcounters(
 
 void BlueStore::_txc_finalize_kv(TransContext *txc, KeyValueDB::Transaction t)
 {
+  BLUE_SCOPE(txc_finalize_kv);
   dout(20) << __func__ << " txc " << txc << std::hex
 	   << " allocated 0x" << txc->allocated
 	   << " released 0x" << txc->released
@@ -13763,7 +11371,7 @@ void BlueStore::_txc_finalize_kv(TransContext *txc, KeyValueDB::Transaction t)
   _txc_update_store_statfs(txc);
 }
 
-void BlueStore::_txc_apply_kv(TransContext *txc, bool sync_submit_transaction)
+void BlueStore::_txc_apply_kv(TransContext *txc, bool osr_lock_held)
 {
   ceph_assert(txc->get_state() == TransContext::STATE_KV_QUEUED);
   {
@@ -13781,8 +11389,14 @@ void BlueStore::_txc_apply_kv(TransContext *txc, bool sync_submit_transaction)
     ceph_assert(r == 0);
     txc->set_state(TransContext::STATE_KV_SUBMITTED);
     if (txc->osr->kv_submitted_waiters) {
-      std::lock_guard l(txc->osr->qlock);
-      txc->osr->qcond.notify_all();
+      if (osr_lock_held) {
+        // We already have the lock
+        txc->osr->qcond.notify_all();
+      } else {
+        // We need to take a lock.
+        std::lock_guard l(txc->osr->qlock);
+        txc->osr->qcond.notify_all();
+      }
     }
 
 #if defined(WITH_LTTNG)
@@ -13791,8 +11405,8 @@ void BlueStore::_txc_apply_kv(TransContext *txc, bool sync_submit_transaction)
 	bluestore,
 	transaction_kv_submit_latency,
 	txc->osr->get_sequencer_id(),
-	txc->seq,
-	sync_submit_transaction,
+	(uint64_t)txc,
+	osr_lock_held,
 	ceph::to_seconds<double>(mono_clock::now() - start));
     }
 #endif
@@ -13830,7 +11444,20 @@ void BlueStore::_txc_committed_kv(TransContext *txc)
     mono_clock::now() - txc->start,
     cct->_conf->bluestore_log_op_age,
     [&](auto lat) {
-      return ", txc = " + stringify(txc);
+      bool v = cct->_conf->bluestore_log_op_verbose_kv_txc;
+      return ", txc = " + stringify(txc) +
+             ", txc bytes = " + stringify(txc->bytes) +
+             ", txc ios = " + stringify(txc->ios) +
+             ", txc cost = " + stringify(txc->cost) +
+             ", txc onodes = " + stringify(txc->onodes.size()) +
+             ", DB ops = '" + stringify(txc->t->get_summary_string(v)) + "'"
+             ", DB updates = " + stringify(txc->t->get_count()) +
+             ", DB bytes = " + stringify(txc->t->get_size_bytes()) +
+             ", cost max = " + stringify(throttle.bytes_observed_max) +
+               " on " + stringify(throttle.bytes_max_ts) +
+             ", txc max = " + stringify(throttle.transactions_observed_max) +
+               " on " + stringify(throttle.transactions_max_ts)
+             ;
     },
     l_bluestore_slow_committed_kv_count
   );
@@ -13841,10 +11468,8 @@ void BlueStore::_txc_finish(TransContext *txc)
   dout(20) << __func__ << " " << txc << " onodes " << txc->onodes << dendl;
   ceph_assert(txc->get_state() == TransContext::STATE_FINISHING);
 
-  for (auto& sb : txc->blobs_written) {
-    sb->finish_write(txc->seq);
-  }
-  txc->blobs_written.clear();
+  txc->finish_writing();
+
   while (!txc->removed_collections.empty()) {
     _queue_reap_collection(txc->removed_collections.front());
     txc->removed_collections.pop_front();
@@ -14145,6 +11770,7 @@ void BlueStore::_kv_sync_thread()
   deque<DeferredBatch*> deferred_stable_queue; ///< deferred ios done + stable
   std::unique_lock l{kv_lock};
   ceph_assert(!kv_sync_started);
+  ceph_assert(!db_was_opened_read_only);
   kv_sync_started = true;
   kv_cond.notify_all();
 
@@ -14182,7 +11808,7 @@ void BlueStore::_kv_sync_thread()
     } else {
       deque<TransContext*> kv_submitting;
       deque<DeferredBatch*> deferred_done, deferred_stable;
-      uint64_t aios = 0, costs = 0;
+      uint64_t aios = 0, costs = 0, txcs = 0;
 
       dout(20) << __func__ << " committing " << kv_queue.size()
 	       << " submitting " << kv_queue_unsubmitted.size()
@@ -14195,8 +11821,10 @@ void BlueStore::_kv_sync_thread()
       deferred_stable.swap(deferred_stable_queue);
       aios = kv_ios;
       costs = kv_throttle_costs;
+      txcs = kv_throttle_txcs;
       kv_ios = 0;
       kv_throttle_costs = 0;
+      kv_throttle_txcs = 0;
       l.unlock();
 
       dout(30) << __func__ << " committing " << kv_committing << dendl;
@@ -14292,7 +11920,7 @@ void BlueStore::_kv_sync_thread()
       // iteration there will already be ops awake.  otherwise, we
       // end up going to sleep, and then wake up when the very first
       // transaction is ready for commit.
-      throttle.release_kv_throttle(costs);
+      throttle.release_kv_throttle(costs, txcs);
 
       // cleanup sync deferred keys
       for (auto b : deferred_stable) {
@@ -14309,7 +11937,7 @@ void BlueStore::_kv_sync_thread()
       auto sync_start = mono_clock::now();
 #endif
       // submit synct synchronously (block and wait for it to commit)
-      int r = db_was_opened_read_only || cct->_conf->bluestore_debug_omit_kv_commit ?
+      int r = cct->_conf->bluestore_debug_omit_kv_commit ?
 	0 : db->submit_transaction_sync(synct);
       ceph_assert(r == 0);
 
@@ -14333,7 +11961,7 @@ void BlueStore::_kv_sync_thread()
 	    bluestore,
 	    transaction_kv_sync_latency,
 	    txc->osr->get_sequencer_id(),
-	    txc->seq,
+	    (uint64_t)txc,
 	    kv_committing.size(),
 	    deferred_done.size(),
 	    deferred_stable.size(),
@@ -14467,9 +12095,6 @@ void BlueStore::_kv_finalize_thread()
 
       // this is as good a place as any ...
       _reap_collections();
-      logger->set(l_bluestore_fragmentation,
-	(uint64_t)(alloc ? alloc->get_fragmentation() * 1000 : 0));
-
       log_latency("kv_final",
 	l_bluestore_kv_final_lat,
 	mono_clock::now() - start,
@@ -14527,7 +12152,7 @@ void BlueStore::_deferred_queue(TransContext *txc)
     // So we should add osr into deferred_queue.
     if (!txc->osr->deferred_running && (tmp->txcs.size() == 1)) {
       deferred_lock.lock();
-      deferred_queue.push_back(*txc->osr);
+      deferred_queue->push_back(*txc->osr);
       deferred_lock.unlock();
     }
 
@@ -14542,14 +12167,14 @@ void BlueStore::_deferred_queue(TransContext *txc)
 
 void BlueStore::deferred_try_submit()
 {
-  dout(20) << __func__ << " " << deferred_queue.size() << " osrs, "
+  dout(20) << __func__ << " " << deferred_queue->size() << " osrs, "
 	   << deferred_queue_size << " txcs" << dendl;
   vector<OpSequencerRef> osrs;
 
   {
     std::lock_guard l(deferred_lock);
-    osrs.reserve(deferred_queue.size());
-    for (auto& osr : deferred_queue) {
+    osrs.reserve(deferred_queue->size());
+    for (auto& osr : *deferred_queue) {
       osrs.push_back(&osr);
     }
   }
@@ -14585,7 +12210,7 @@ void BlueStore::_deferred_submit_unlock(OpSequencer *osr)
   ceph_assert(!osr->deferred_running);
 
   auto b = osr->deferred_pending;
-  deferred_queue_size -= b->seq_bytes.size();
+  deferred_queue_size -= b->txcs.size();
   ceph_assert(deferred_queue_size >= 0);
 
   osr->deferred_running = osr->deferred_pending;
@@ -14655,8 +12280,8 @@ void BlueStore::_deferred_aio_finish(OpSequencer *osr)
       dout(20) << __func__ << " dequeueing" << dendl;
       {
 	deferred_lock.lock();
-	auto q = deferred_queue.iterator_to(*osr);
-	deferred_queue.erase(q);
+	auto q = deferred_queue->iterator_to(*osr);
+	deferred_queue->erase(q);
 	deferred_lock.unlock();
       }
       osr->deferred_lock.unlock();
@@ -14697,7 +12322,7 @@ void BlueStore::_deferred_aio_finish(OpSequencer *osr)
   }
 }
 
-int BlueStore::_deferred_replay()
+int BlueStore::_deferred_replay(std::vector<std::string>* keys_to_remove)
 {
   dout(10) << __func__ << " start" << dendl;
   int count = 0;
@@ -14711,48 +12336,57 @@ int BlueStore::_deferred_replay()
       }
     );
   }
-  CollectionRef ch = _get_collection(coll_t::meta());
-  bool fake_ch = false;
-  if (!ch) {
-    // hmm, replaying initial mkfs?
-    ch = static_cast<Collection*>(create_new_collection(coll_t::meta()).get());
-    fake_ch = true;
-  }
-  OpSequencer *osr = static_cast<OpSequencer*>(ch->osr.get());
+  dtr_deferred_replay_start();
+  IOContext ioctx(cct, nullptr);
   KeyValueDB::Iterator it = db->get_iterator(PREFIX_DEFERRED);
-  for (it->lower_bound(string()); it->valid(); it->next(), ++count) {
+  for (it->lower_bound(string()); it->valid(); /*iterator update outside*/) {
     dout(20) << __func__ << " replay " << pretty_binary_string(it->key())
 	     << dendl;
-    bluestore_deferred_transaction_t *deferred_txn =
-      new bluestore_deferred_transaction_t;
+    if (keys_to_remove) {
+      keys_to_remove->push_back(it->key());
+    }
+    bluestore_deferred_transaction_t deferred_txn;
     bufferlist bl = it->value();
     auto p = bl.cbegin();
     try {
-      decode(*deferred_txn, p);
+      decode(deferred_txn, p);
+
+      bool has_some = _eliminate_outdated_deferred(&deferred_txn, bluefs_extents);
+      if (has_some) {
+        dtr_deferred_replay_track(deferred_txn);
+        for (auto& op: deferred_txn.ops) {
+          dout(10) << __func__ << std::hex << " 0x" << op.data.length()
+            << std::dec << " writing to " << op.extents << dendl;
+          for (auto& e : op.extents) {
+            bufferlist t;
+            op.data.splice(0, e.length, &t);
+            bdev->aio_write(e.offset, t, &ioctx, false);
+          }
+        }
+      } else {
+        dout(10) << __func__ << deferred_txn.seq << " fully eliminated" << dendl;
+      }
     } catch (ceph::buffer::error& e) {
       derr << __func__ << " failed to decode deferred txn "
 	   << pretty_binary_string(it->key()) << dendl;
-      delete deferred_txn;
       r = -EIO;
-      goto out;
     }
-    bool has_some = _eliminate_outdated_deferred(deferred_txn, bluefs_extents);
-    if (has_some) {
-      TransContext *txc = _txc_create(ch.get(), osr,  nullptr);
-      txc->deferred_txn = deferred_txn;
-      txc->set_state(TransContext::STATE_KV_DONE);
-      _txc_state_proc(txc);
-    } else {
-      delete deferred_txn;
+    // update loop iteration here, so we can inject action
+    ++count;
+    it->next();
+    if (ioctx.num_pending.load() >= 1 || !it->valid()) {
+      // must submit after each deferred, see https://tracker.ceph.com/issues/70581
+      dout(20) << __func__ << " submitting IO batch" << dendl;
+      bdev->aio_submit(&ioctx);
+      ioctx.aio_wait();
+      dout(20) << __func__ << " wait done" << dendl;
+      ioctx.release_running_aios();
     }
   }
- out:
-  dout(20) << __func__ << " draining osr" << dendl;
-  _osr_register_zombie(osr);
-  _osr_drain_all();
-  if (fake_ch) {
-    new_coll_map.clear();
-  }
+  // the callers remove the keys of these writes next, and the DB may be
+  // on another device: make the data stable first
+  bdev->flush();
+  dtr_deferred_replay_end();
   dout(10) << __func__ << " completed " << count << " events" << dendl;
   return r;
 }
@@ -14780,7 +12414,7 @@ bool BlueStore::_eliminate_outdated_deferred(bluestore_deferred_transaction_t* d
     PExtentVector new_extents;
     ceph::buffer::list new_data;
     uint32_t data_offset = 0; // this tracks location of extent 'e' inside it->data
-    dout(30) << __func__ << " input extents: " << it->extents << dendl;
+    dout(10) << __func__ << " input extents: " << it->extents << dendl;
     for (auto& e: it->extents) {
       interval_set<uint64_t> region;
       region.insert(e.offset, e.length);
@@ -14811,7 +12445,7 @@ bool BlueStore::_eliminate_outdated_deferred(bluestore_deferred_transaction_t* d
       }
       data_offset += e.length;
     }
-    dout(30) << __func__ << " output extents: " << new_extents << dendl;
+    dout(10) << __func__ << " output extents: " << new_extents << dendl;
     if (it->data.length() != new_data.length()) {
       dout(10) << __func__ << " trimmed deferred extents: " << it->extents << "->" << new_extents << dendl;
     }
@@ -14947,8 +12581,10 @@ void BlueStore::_txc_aio_submit(TransContext *txc)
   bdev->aio_submit(&txc->ioc);
 }
 
+
 void BlueStore::_txc_add_transaction(TransContext *txc, Transaction *t)
 {
+  BLUE_SCOPE(txc_add_transaction);
   Transaction::iterator i = t->begin();
 
   _dump_transaction<30>(cct, t);
@@ -15077,6 +12713,7 @@ void BlueStore::_txc_add_transaction(TransContext *txc, Transaction *t)
     // these operations implicity create the object
     bool create = false;
     if (op->op == Transaction::OP_TOUCH ||
+        op->op == Transaction::OP_TOUCH_TEMP ||
 	op->op == Transaction::OP_CREATE ||
 	op->op == Transaction::OP_WRITE ||
 	op->op == Transaction::OP_ZERO) {
@@ -15100,6 +12737,7 @@ void BlueStore::_txc_add_transaction(TransContext *txc, Transaction *t)
     switch (op->op) {
     case Transaction::OP_CREATE:
     case Transaction::OP_TOUCH:
+    case Transaction::OP_TOUCH_TEMP:
       r = _touch(txc, c, o);
       break;
 
@@ -15144,9 +12782,9 @@ void BlueStore::_txc_add_transaction(TransContext *txc, Transaction *t)
     case Transaction::OP_SETATTR:
       {
         string name = i.decode_string();
-        bufferptr bp;
-        i.decode_bp(bp);
-	r = _setattr(txc, c, o, name, bp);
+        bufferlist bl;
+        i.decode_bl(bl);
+	r = _setattr(txc, c, o, name, bl);
       }
       break;
 
@@ -15340,8 +12978,10 @@ int BlueStore::_touch(TransContext *txc,
 {
   dout(15) << __func__ << " " << c->cid << " " << o->oid << dendl;
   int r = 0;
+  auto start = mono_clock::now();
   _assign_nid(txc, o);
   txc->write_onode(o);
+  logger->tinc_with_max(l_bluestore_touch_lat, mono_clock::now() - start);
   dout(10) << __func__ << " " << c->cid << " " << o->oid << " = " << r << dendl;
   return r;
 }
@@ -15420,20 +13060,16 @@ void BlueStore::_do_write_small(
 	   << std::dec << dendl;
   ceph_assert(length < min_alloc_size);
 
-  uint64_t end_offs = offset + length;
-
   logger->inc(l_bluestore_write_small);
   logger->inc(l_bluestore_write_small_bytes, length);
 
   bufferlist bl;
   blp.copy(length, bl);
 
+  uint32_t alloc_len = min_alloc_size;
+
   auto max_bsize = std::max(wctx->target_blob_size, min_alloc_size);
   auto min_off = offset >= max_bsize ? offset - max_bsize : 0;
-  uint32_t alloc_len = min_alloc_size;
-  auto offset0 = p2align<uint64_t>(offset, alloc_len);
-
-  bool any_change;
 
   // search suitable extent in both forward and reverse direction in
   // [offset - target_max_blob_size, offset + target_max_blob_size] range
@@ -15441,6 +13077,52 @@ void BlueStore::_do_write_small(
   // direct/deferred write (the latter for extents including or higher
   // than 'offset' only).
   o->extent_map.fault_range(db, min_off, offset + max_bsize - min_off);
+
+  if (!wctx->full_write) {
+    alloc_len = _do_write_small_with_maybe_blob_reuse(txc,
+      c, o, offset, length, bl, wctx);
+  }
+  if (alloc_len) {
+    // we still need new blob allocation
+    uint64_t b_off = p2phase<uint64_t>(offset, alloc_len);
+    uint64_t b_off0 = b_off;
+    o->extent_map.punch_hole(c, offset, length, &wctx->old_extents);
+
+    // Zero detection -- small block
+    if (!cct->_conf->bluestore_zero_block_detection || !bl.is_zero()) {
+      // new blob.
+      BlobRef b = c->new_blob();
+      _pad_zeros(&bl, &b_off0, block_size);
+      wctx->write(offset, b, alloc_len, b_off0, bl, b_off, length,
+	  min_alloc_size != block_size, // use 'unused' bitmap when alloc granularity
+					// doesn't match disk one only
+	  true);
+    } else { // if (bl.is_zero())
+      dout(20) << __func__ << " skip small zero block " << std::hex
+	<< " (0x" << b_off0 << "~" << bl.length() << ")"
+	<< " (0x" << b_off << "~" << length << ")"
+	<< std::dec << dendl;
+      logger->inc(l_bluestore_write_small_skipped);
+      logger->inc(l_bluestore_write_small_skipped_bytes, length);
+    }
+  }
+}
+
+uint32_t BlueStore::_do_write_small_with_maybe_blob_reuse(
+      TransContext* txc,
+      CollectionRef& c,
+      OnodeRef& o,
+      uint64_t offset, uint64_t length,
+      bufferlist& bl,
+      WriteContext* wctx)
+{
+  uint32_t alloc_len = min_alloc_size;
+  auto offset0 = p2align<uint64_t>(offset, alloc_len);
+
+  auto max_bsize = std::max(wctx->target_blob_size, min_alloc_size);
+  auto min_off = offset >= max_bsize ? offset - max_bsize : 0;
+
+  uint64_t end_offs = offset + length;
 
   // Look for an existing mutable blob we can use.
   auto begin = o->extent_map.extent_map.begin();
@@ -15469,6 +13151,7 @@ void BlueStore::_do_write_small(
   uint64_t max_off = 0;
   auto start_ep = ep;
   auto end_ep = ep; // exclusively
+  bool any_change;
   do {
     any_change = false;
 
@@ -15511,45 +13194,43 @@ void BlueStore::_do_write_small(
 	uint64_t b_off = offset - head_pad - bstart;
 	uint64_t b_len = length + head_pad + tail_pad;
 
-	// direct write into unused blocks of an existing mutable blob?
-	if ((b_off % chunk_size == 0 && b_len % chunk_size == 0) &&
-	    b->get_blob().get_ondisk_length() >= b_off + b_len &&
-	    b->get_blob().is_unused(b_off, b_len) &&
-	    b->get_blob().is_allocated(b_off, b_len)) {
-	  _apply_padding(head_pad, tail_pad, bl);
+        // direct write into unused blocks of an existing mutable blob?
+        if ((b_off % chunk_size == 0 && b_len % chunk_size == 0) &&
+            b->get_blob().get_ondisk_capacity() >= b_off + b_len &&
+            b->get_blob().is_unused(b_off, b_len) &&
+            b->get_blob().is_allocated(b_off, b_len)) {
+          _buffer_cache_write(txc, o, offset, bl,
+                              wctx->buffered ? 0 : Buffer::FLAG_NOCACHE);
+          _apply_padding(head_pad, tail_pad, bl);
 
-	  dout(20) << __func__ << "  write to unused 0x" << std::hex
-		   << b_off << "~" << b_len
-		   << " pad 0x" << head_pad << " + 0x" << tail_pad
-		   << std::dec << " of mutable " << *b << dendl;
-	  _buffer_cache_write(txc, b, b_off, bl,
-			      wctx->buffered ? 0 : Buffer::FLAG_NOCACHE);
+          dout(20) << __func__ << "  write to unused 0x" << std::hex << b_off
+                   << "~" << b_len << " pad 0x" << head_pad << " + 0x"
+                   << tail_pad << std::dec << " of mutable " << *b << dendl;
 
-	  if (!g_conf()->bluestore_debug_omit_block_device_write) {
-	    if (b_len < prefer_deferred_size) {
-	      dout(20) << __func__ << " deferring small 0x" << std::hex
-		       << b_len << std::dec << " unused write via deferred" << dendl;
-	      bluestore_deferred_op_t *op = _get_deferred_op(txc, bl.length());
-	      op->op = bluestore_deferred_op_t::OP_WRITE;
-	      b->get_blob().map(
-		b_off, b_len,
-		[&](uint64_t offset, uint64_t length) {
-		  op->extents.emplace_back(bluestore_pextent_t(offset, length));
-		  return 0;
-		});
-	      op->data = bl;
-	    } else {
-	      b->get_blob().map_bl(
-		b_off, bl,
-		[&](uint64_t offset, bufferlist& t) {
-		  bdev->aio_write(offset, t,
-				  &txc->ioc, wctx->buffered);
-		});
-	    }
-	  }
-	  b->dirty_blob().calc_csum(b_off, bl);
-	  dout(20) << __func__ << "  lex old " << *ep << dendl;
-	  Extent *le = o->extent_map.set_lextent(c, offset, b_off + head_pad, length,
+          if (!g_conf()->bluestore_debug_omit_block_device_write) {
+            if (b_len < prefer_deferred_size) {
+              dout(20) << __func__ << " deferring small 0x" << std::hex
+                       << b_len << std::dec << " unused write via deferred" << dendl;
+              bluestore_deferred_op_t *op = _get_deferred_op(txc, bl.length());
+              op->op = bluestore_deferred_op_t::OP_WRITE;
+              b->get_blob().map(
+                b_off, b_len,
+                [&](uint64_t offset, uint64_t length) {
+                  op->extents.emplace_back(bluestore_pextent_t(offset, length));
+                  return 0;
+                });
+              op->data = bl;
+            } else {
+              b->get_blob().map_bl(
+                b_off, bl,
+                [&](uint64_t offset, bufferlist& t) {
+                  bdev->aio_write(offset, t, &txc->ioc, wctx->buffered);
+              });
+            }
+          }
+          b->dirty_blob().calc_csum(b_off, bl);
+          dout(20) << __func__ << "  lex old " << *ep << dendl;
+          Extent *le = o->extent_map.set_lextent(c, offset, b_off + head_pad, length,
 						 b,
 						 &wctx->old_extents);
 	  b->dirty_blob().mark_used(le->blob_offset, le->length);
@@ -15557,13 +13238,13 @@ void BlueStore::_do_write_small(
 	  txc->statfs_delta.stored() += le->length;
 	  dout(20) << __func__ << "  lex " << *le << dendl;
 	  logger->inc(l_bluestore_write_small_unused);
-	  return;
+	  return 0;
 	}
 	// read some data to fill out the chunk?
 	uint64_t head_read = p2phase(b_off, chunk_size);
 	uint64_t tail_read = p2nphase(b_off + b_len, chunk_size);
 	if ((head_read || tail_read) &&
-	    (b->get_blob().get_ondisk_length() >= b_off + b_len + tail_read) &&
+	    (b->get_blob().get_ondisk_capacity() >= b_off + b_len + tail_read) &&
 	    head_read + tail_read < min_alloc_size) {
 	  b_off -= head_read;
 	  b_len += head_read + tail_read;
@@ -15573,7 +13254,7 @@ void BlueStore::_do_write_small(
 	}
 
 	// chunk-aligned deferred overwrite?
-	if (b->get_blob().get_ondisk_length() >= b_off + b_len &&
+	if (b->get_blob().get_ondisk_capacity() >= b_off + b_len &&
 	    b_off % chunk_size == 0 &&
 	    b_len % chunk_size == 0 &&
 	    b->get_blob().is_allocated(b_off, b_len)) {
@@ -15611,41 +13292,41 @@ void BlueStore::_do_write_small(
 	  }
           logger->inc(l_bluestore_write_small_pre_read);
 
-	  _buffer_cache_write(txc, b, b_off, bl,
-			      wctx->buffered ? 0 : Buffer::FLAG_NOCACHE);
+          _buffer_cache_write(txc, o, offset - head_read - head_pad, bl,
+                              wctx->buffered ? 0 : Buffer::FLAG_NOCACHE);
 
-	  b->dirty_blob().calc_csum(b_off, bl);
+          b->dirty_blob().calc_csum(b_off, bl);
 
-	  if (!g_conf()->bluestore_debug_omit_block_device_write) {
-	    bluestore_deferred_op_t *op = _get_deferred_op(txc, bl.length());
-	    op->op = bluestore_deferred_op_t::OP_WRITE;
-	    int r = b->get_blob().map(
-	      b_off, b_len,
-	      [&](uint64_t offset, uint64_t length) {
-		op->extents.emplace_back(bluestore_pextent_t(offset, length));
-		return 0;
-	      });
-	    ceph_assert(r == 0);
-	    op->data = std::move(bl);
-	    dout(20) << __func__ << "  deferred write 0x" << std::hex << b_off << "~"
-		     << b_len << std::dec << " of mutable " << *b
-		     << " at " << op->extents << dendl;
-	  }
+          if (!g_conf()->bluestore_debug_omit_block_device_write) {
+            bluestore_deferred_op_t *op = _get_deferred_op(txc, bl.length());
+            op->op = bluestore_deferred_op_t::OP_WRITE;
+            int r = b->get_blob().map(
+              b_off, b_len,
+              [&](uint64_t offset, uint64_t length) {
+                op->extents.emplace_back(bluestore_pextent_t(offset, length));
+                return 0;
+              });
+            ceph_assert(r == 0);
+            op->data = std::move(bl);
+            dout(20) << __func__ << "  deferred write 0x" << std::hex << b_off
+                     << "~" << b_len << std::dec << " of mutable " << *b << " at "
+                     << op->extents << dendl;
+          }
 
-	  Extent *le = o->extent_map.set_lextent(c, offset, offset - bstart, length,
+          Extent *le = o->extent_map.set_lextent(c, offset, offset - bstart, length,
 						 b, &wctx->old_extents);
-	  b->dirty_blob().mark_used(le->blob_offset, le->length);
-	  txc->statfs_delta.stored() += le->length;
-	  dout(20) << __func__ << "  lex " << *le << dendl;
-	  return;
-	}
-	// try to reuse blob if we can
-	if (b->can_reuse_blob(min_alloc_size,
+          b->dirty_blob().mark_used(le->blob_offset, le->length);
+          txc->statfs_delta.stored() += le->length;
+          dout(20) << __func__ << "  lex " << *le << dendl;
+          return 0;
+        }
+        // try to reuse blob if we can
+        if (b->can_reuse_blob(min_alloc_size,
 			      max_bsize,
 			      offset0 - bstart,
 			      &alloc_len)) {
 	  ceph_assert(alloc_len == min_alloc_size); // expecting data always
-					       // fit into reused blob
+                                                    // fit into reused blob
 	  // Need to check for pending writes desiring to
 	  // reuse the same pextent. The rationale is that during GC two chunks
 	  // from garbage blobs(compressed?) can share logical space within the same
@@ -15683,8 +13364,7 @@ void BlueStore::_do_write_small(
 	      logger->inc(l_bluestore_write_small_skipped);
 	      logger->inc(l_bluestore_write_small_skipped_bytes, length);
 	    }
-
-	    return;
+	    return 0;
 	  }
 	}
       }
@@ -15709,7 +13389,7 @@ void BlueStore::_do_write_small(
                             offset0 - bstart,
                             &alloc_len)) {
 	ceph_assert(alloc_len == min_alloc_size); // expecting data always
-					     // fit into reused blob
+						  // fit into reused blob
 	// Need to check for pending writes desiring to
 	// reuse the same pextent. The rationale is that during GC two chunks
 	// from garbage blobs(compressed?) can share logical space within the same
@@ -15747,7 +13427,7 @@ void BlueStore::_do_write_small(
 	    logger->inc(l_bluestore_write_small_skipped_bytes, length);
 	  }
 
-	  return;
+	  return 0;
 	}
       } 
       if (prev_ep != begin) {
@@ -15777,91 +13457,14 @@ void BlueStore::_do_write_small(
               << std::hex << offset << "~" << length
 	      << std::dec << dendl;
   }
-  uint64_t b_off = p2phase<uint64_t>(offset, alloc_len);
-  uint64_t b_off0 = b_off;
-  o->extent_map.punch_hole(c, offset, length, &wctx->old_extents);
-
-  // Zero detection -- small block
-  if (!cct->_conf->bluestore_zero_block_detection || !bl.is_zero()) {
-    // new blob.
-    BlobRef b = c->new_blob();
-    _pad_zeros(&bl, &b_off0, block_size);
-    wctx->write(offset, b, alloc_len, b_off0, bl, b_off, length,
-	min_alloc_size != block_size, // use 'unused' bitmap when alloc granularity
-                                      // doesn't match disk one only
-	true);
-  } else { // if (bl.is_zero())
-    dout(20) << __func__ << " skip small zero block " << std::hex
-      << " (0x" << b_off0 << "~" << bl.length() << ")"
-      << " (0x" << b_off << "~" << length << ")"
-      << std::dec << dendl;
-    logger->inc(l_bluestore_write_small_skipped);
-    logger->inc(l_bluestore_write_small_skipped_bytes, length);
-  }
-
-  return;
-}
-
-bool BlueStore::BigDeferredWriteContext::can_defer(
-    BlueStore::extent_map_t::iterator ep,
-    uint64_t prefer_deferred_size,
-    uint64_t block_size,
-    uint64_t offset,
-    uint64_t l)
-{
-  bool res = false;
-  auto& blob = ep->blob->get_blob();
-  if (offset >= ep->blob_start() &&
-    blob.is_mutable()) {
-    off = offset;
-    b_off = offset - ep->blob_start();
-    uint64_t chunk_size = blob.get_chunk_size(block_size);
-    uint64_t ondisk = blob.get_ondisk_length();
-    used = std::min(l, ondisk - b_off);
-
-    // will read some data to fill out the chunk?
-    head_read = p2phase<uint64_t>(b_off, chunk_size);
-    tail_read = p2nphase<uint64_t>(b_off + used, chunk_size);
-    b_off -= head_read;
-
-    ceph_assert(b_off % chunk_size == 0);
-    ceph_assert(blob_aligned_len() % chunk_size == 0);
-
-    res = blob_aligned_len() < prefer_deferred_size &&
-      blob_aligned_len() <= ondisk &&
-      blob.is_allocated(b_off, blob_aligned_len());
-    if (res) {
-      blob_ref = ep->blob;
-      blob_start = ep->blob_start();
-    }
-  }
-  return res;
-}
-
-bool BlueStore::BigDeferredWriteContext::apply_defer()
-{
-  int r = blob_ref->get_blob().map(
-    b_off, blob_aligned_len(),
-    [&](const bluestore_pextent_t& pext,
-      uint64_t offset,
-      uint64_t length) {
-        // apply deferred if overwrite breaks blob continuity only.
-        // if it totally overlaps some pextent - fallback to regular write
-        if (pext.offset < offset ||
-          pext.end() > offset + length) {
-          res_extents.emplace_back(bluestore_pextent_t(offset, length));
-          return 0;
-        }
-        return -1;
-    });
-  return r >= 0;
+  return alloc_len;
 }
 
 void BlueStore::_do_write_big_apply_deferred(
     TransContext* txc,
     CollectionRef& c,
     OnodeRef& o,
-    BlueStore::BigDeferredWriteContext& dctx,
+    BigDeferredWriteContext& dctx,
     bufferlist::iterator& blp,
     WriteContext* wctx)
 {
@@ -15899,7 +13502,7 @@ void BlueStore::_do_write_big_apply_deferred(
     logger->inc(l_bluestore_write_penalty_read_ops);
   }
   auto& b0 = dctx.blob_ref;
-  _buffer_cache_write(txc, b0, dctx.b_off, bl,
+  _buffer_cache_write(txc, o, dctx.off - dctx.head_read, bl,
     wctx->buffered ? 0 : Buffer::FLAG_NOCACHE);
 
   b0->dirty_blob().calc_csum(dctx.b_off, bl);
@@ -15943,7 +13546,7 @@ void BlueStore::_do_write_big(
     uint32_t l = 0;
 
     //attempting to reuse existing blob
-    if (!wctx->compress) {
+    if (!wctx->compress && !wctx->full_write) {
       // enforce target blob alignment with max_bsize
       l = max_bsize - p2phase(offset, max_bsize);
       l = std::min(uint64_t(l), length);
@@ -16146,57 +13749,8 @@ int BlueStore::_do_alloc_write(
     return 0;
   }
 
-  CompressorRef c;
-  double crr = 0;
-  if (wctx->compress) {
-    c = select_option(
-      "compression_algorithm",
-      compressor,
-      [&]() {
-        string val;
-        if (coll->pool_opts.get(pool_opts_t::COMPRESSION_ALGORITHM, &val)) {
-          CompressorRef cp = compressor;
-          if (!cp || cp->get_type_name() != val) {
-            cp = Compressor::create(cct, val);
-	    if (!cp) {
-	      if (_set_compression_alert(false, val.c_str())) {
-	        derr << __func__ << " unable to initialize " << val.c_str()
-		     << " compressor" << dendl;
-	      }
-	    }
-          }
-          return std::optional<CompressorRef>(cp);
-        }
-        return std::optional<CompressorRef>();
-      }
-    );
-
-    crr = select_option(
-      "compression_required_ratio",
-      cct->_conf->bluestore_compression_required_ratio,
-      [&]() {
-        double val;
-        if (coll->pool_opts.get(pool_opts_t::COMPRESSION_REQUIRED_RATIO, &val)) {
-          return std::optional<double>(val);
-        }
-        return std::optional<double>();
-      }
-    );
-  }
-
   // checksum
-  int64_t csum = csum_type.load();
-  csum = select_option(
-    "csum_type",
-    csum,
-    [&]() {
-      int64_t val;
-      if (coll->pool_opts.get(pool_opts_t::CSUM_TYPE, &val)) {
-        return std::optional<int64_t>(val);
-      }
-      return std::optional<int64_t>();
-    }
-  );
+  int64_t csum = wctx->csum_type;
 
   // compress (as needed) and calc needed space
   uint64_t need = 0;
@@ -16214,7 +13768,7 @@ int BlueStore::_do_alloc_write(
 
   auto max_bsize = std::max(wctx->target_blob_size, min_alloc_size);
   for (auto& wi : wctx->writes) {
-    if (c && wi.blob_length > min_alloc_size) {
+    if (wctx->compressor && wi.blob_length > min_alloc_size) {
       auto start = mono_clock::now();
 
       // compress
@@ -16224,8 +13778,8 @@ int BlueStore::_do_alloc_write(
       // FIXME: memory alignment here is bad
       bufferlist t;
       std::optional<int32_t> compressor_message;
-      int r = c->compress(wi.bl, t, compressor_message);
-      uint64_t want_len_raw = wi.blob_length * crr;
+      int r = wctx->compressor->compress(wi.bl, t, compressor_message);
+      uint64_t want_len_raw = wi.blob_length * wctx->crr;
       uint64_t want_len = p2roundup(want_len_raw, min_alloc_size);
       bool rejected = false;
       uint64_t compressed_len = t.length();
@@ -16234,7 +13788,7 @@ int BlueStore::_do_alloc_write(
       uint64_t result_len = p2roundup(compressed_len, min_alloc_size);
       if (r == 0 && result_len <= want_len && result_len < wi.blob_length) {
 	bluestore_compression_header_t chdr;
-	chdr.type = c->get_type();
+	chdr.type = wctx->compressor->get_type();
 	chdr.length = t.length();
 	chdr.compressor_message = compressor_message;
 	encode(chdr, wi.compressed_bl);
@@ -16251,7 +13805,7 @@ int BlueStore::_do_alloc_write(
 	  logger->inc(l_bluestore_write_pad_bytes, result_len - compressed_len);
 	  dout(20) << __func__ << std::hex << "  compressed 0x" << wi.blob_length
 		   << " -> 0x" << compressed_len << " => 0x" << result_len
-		   << " with " << c->get_type()
+		   << " with " << wctx->compressor->get_type()
 		   << std::dec << dendl;
 	  txc->statfs_delta.compressed() += compressed_len;
 	  txc->statfs_delta.compressed_original() += wi.blob_length;
@@ -16264,7 +13818,7 @@ int BlueStore::_do_alloc_write(
 	}
       } else if (r != 0) {
 	dout(5) << __func__ << std::hex << "  0x" << wi.blob_length
-		 << " bytes compressed using " << c->get_type_name()
+		 << " bytes compressed using " << wctx->compressor->get_type_name()
 		 << std::dec
 		 << " failed with errcode = " << r
 		 << ", leaving uncompressed"
@@ -16279,7 +13833,7 @@ int BlueStore::_do_alloc_write(
       if (rejected) {
 	dout(20) << __func__ << std::hex << "  0x" << wi.blob_length
 		 << " compressed to 0x" << compressed_len << " -> 0x" << result_len
-		 << " with " << c->get_type()
+		 << " with " << wctx->compressor->get_type()
 		 << ", which is more than required 0x" << want_len_raw
 		 << " -> 0x" << want_len
 		 << ", leaving uncompressed"
@@ -16303,7 +13857,8 @@ int BlueStore::_do_alloc_write(
   auto start = mono_clock::now();
   prealloc_left = alloc->allocate(
     need, min_alloc_size, need,
-    0, &prealloc);
+    use_last_allocator_lookup_position ? -1 : 0,
+    &prealloc);
   log_latency("allocator@_do_alloc_write",
     l_bluestore_allocator_lat,
     mono_clock::now() - start,
@@ -16436,7 +13991,9 @@ int BlueStore::_do_alloc_write(
     wi.b->dirty_blob().mark_used(le->blob_offset, le->length);
     txc->statfs_delta.stored() += le->length;
     dout(20) << __func__ << "  lex " << *le << dendl;
-    _buffer_cache_write(txc, wi.b, b_off, wi.bl,
+    bufferlist without_pad;
+    without_pad.substr_of(wi.bl, wi.b_off0-wi.b_off, wi.length0);
+    _buffer_cache_write(txc, o, wi.logical_offset, std::move(without_pad),
                         wctx->buffered ? 0 : Buffer::FLAG_NOCACHE);
 
     // queue io
@@ -16455,7 +14012,7 @@ int BlueStore::_do_alloc_write(
 	    return 0;
 	  });
         ceph_assert(r == 0);
-	op->data = *l;
+        op->data = *l;
       } else {
 	wi.b->get_blob().map_bl(
 	  b_off, *l,
@@ -16487,7 +14044,7 @@ void BlueStore::_wctx_finish(
     const bluestore_blob_t& blob = b->get_blob();
     if (blob.is_compressed()) {
       if (lo.blob_empty) {
-	txc->statfs_delta.compressed() -= blob.get_compressed_payload_length();
+        txc->statfs_delta.compressed() -= blob.get_compressed_payload_length();
       }
       txc->statfs_delta.compressed_original() -= lo.e.length;
     }
@@ -16517,13 +14074,8 @@ void BlueStore::_wctx_finish(
 	r.swap(final);
       }
     }
-    // we can't invalidate our logical extents as we drop them because
-    // other lextents (either in our onode or others) may still
-    // reference them.  but we can throw out anything that is no
-    // longer allocated.  Note that this will leave behind edge bits
-    // that are no longer referenced but not deallocated (until they
-    // age out of the cache naturally).
-    b->discard_unallocated(c.get());
+
+    b->maybe_prune_tail();
     for (auto e : r) {
       dout(20) << __func__ << "  release " << e << dendl;
       txc->released.insert(e.offset, e.length);
@@ -16554,6 +14106,8 @@ void BlueStore::_do_write_data(
   uint64_t end = offset + length;
   bufferlist::iterator p = bl.begin();
 
+  wctx->full_write = offset == 0 && length >= o->onode.size;
+
   if (offset / min_alloc_size == (end - 1) / min_alloc_size &&
       (length != min_alloc_size)) {
     // we fall within the same block
@@ -16575,8 +14129,20 @@ void BlueStore::_do_write_data(
     if (head_length) {
       _do_write_small(txc, c, o, head_offset, head_length, p, wctx);
     }
-
-    _do_write_big(txc, c, o, middle_offset, middle_length, p, wctx);
+    uint32_t segment_size = o->onode.segment_size;
+    if (segment_size) {
+      // split data to chunks
+      uint64_t write_offset = middle_offset;
+      while (write_offset < middle_offset + middle_length) {
+	uint64_t segment_end = std::min(
+	  p2roundup<uint64_t>(write_offset + 1, segment_size),
+	  middle_offset + middle_length);
+	_do_write_big(txc, c, o, write_offset, segment_end - write_offset, p, wctx);
+	write_offset = segment_end;
+      }
+    } else {
+      _do_write_big(txc, c, o, middle_offset, middle_length, p, wctx);
+    }
 
     if (tail_length) {
       _do_write_small(txc, c, o, tail_offset, tail_length, p, wctx);
@@ -16603,20 +14169,17 @@ void BlueStore::_choose_write_options(
   // apply basic csum block size
   wctx->csum_order = block_size_order;
 
+  // checksum
+  wctx->csum_type= c->csum_type.has_value() ?
+    *(c->csum_type):
+    csum_type.load();
+
   // compression parameters
   unsigned alloc_hints = o->onode.alloc_hint_flags;
-  auto cm = select_option(
-    "compression_mode",
-    comp_mode.load(),
-    [&]() {
-      string val;
-      if (c->pool_opts.get(pool_opts_t::COMPRESSION_MODE, &val)) {
-	return std::optional<Compressor::CompressionMode>(
-	  Compressor::get_comp_mode_type(val));
-      }
-      return std::optional<Compressor::CompressionMode>();
-    }
-  );
+
+  auto cm = c->compression_mode.has_value() ?
+    *(c->compression_mode) :
+    comp_mode.load();
 
   wctx->compress = (cm != Compressor::COMP_NONE) &&
     ((cm == Compressor::COMP_FORCE) ||
@@ -16641,31 +14204,15 @@ void BlueStore::_choose_write_options(
     }
 
     if (wctx->compress) {
-      wctx->target_blob_size = select_option(
-        "compression_max_blob_size",
-        comp_max_blob_size.load(),
-        [&]() {
-          int64_t val;
-          if (c->pool_opts.get(pool_opts_t::COMPRESSION_MAX_BLOB_SIZE, &val)) {
-   	    return std::optional<uint64_t>((uint64_t)val);
-          }
-          return std::optional<uint64_t>();
-        }
-      );
+      wctx->target_blob_size = c->comp_max_blob_size.has_value() ?
+        *(c->comp_max_blob_size):
+        comp_max_blob_size.load();
     }
   } else {
     if (wctx->compress) {
-      wctx->target_blob_size = select_option(
-        "compression_min_blob_size",
-        comp_min_blob_size.load(),
-        [&]() {
-          int64_t val;
-          if (c->pool_opts.get(pool_opts_t::COMPRESSION_MIN_BLOB_SIZE, &val)) {
-   	    return std::optional<uint64_t>((uint64_t)val);
-          }
-          return std::optional<uint64_t>();
-        }
-      );
+      wctx->target_blob_size = c->comp_min_blob_size.has_value() ?
+        *(c->comp_min_blob_size):
+        comp_min_blob_size.load();
     }
   }
 
@@ -16680,6 +14227,14 @@ void BlueStore::_choose_write_options(
   if (wctx->compress &&
       wctx->target_blob_size < min_alloc_size * 2) {
     wctx->target_blob_size = min_alloc_size * 2;
+  }
+  if (wctx->compress) {
+    wctx->compressor = c->compression_algorithm.has_value() ?
+      compressors[*(c->compression_algorithm)]:
+      compressors[def_compressor_alg];
+    wctx->crr = c->compression_req_ratio.has_value() ?
+      *(c->compression_req_ratio) :
+      cct->_conf->bluestore_compression_required_ratio;
   }
 
   dout(20) << __func__ << " prefer csum_order " << wctx->csum_order
@@ -16729,7 +14284,7 @@ int BlueStore::_do_gc(
     }
   }
   if (dirty_range_updated) {
-    o->extent_map.fault_range(db, *dirty_start, *dirty_end);
+    o->extent_map.fault_range(db, *dirty_start, *dirty_end - *dirty_start);
   }
 
   dout(30) << __func__ << " alloc write" << dendl;
@@ -16839,6 +14394,145 @@ int BlueStore::_do_write(
   return r;
 }
 
+int BlueStore::_do_write_v2(
+  TransContext *txc,
+  CollectionRef& c,
+  OnodeRef& o,
+  uint64_t offset,
+  uint64_t length,
+  bufferlist& bl,
+  uint32_t fadvise_flags)
+{
+  int r = 0;
+
+  dout(20) << __func__
+	   << " " << o->oid
+	   << " 0x" << std::hex << offset << "~" << length
+	   << " - have 0x" << o->onode.size
+	   << " (" << std::dec << o->onode.size << ")"
+	   << " bytes" << std::hex
+	   << " fadvise_flags 0x" << fadvise_flags
+	   << " alloc_hint 0x" << o->onode.alloc_hint_flags
+           << " expected_object_size " << o->onode.expected_object_size
+           << " expected_write_size " << o->onode.expected_write_size
+           << std::dec
+	   << dendl;
+  _dump_onode<30>(cct, *o);
+  if (length == 0) {
+    return 0;
+  }
+
+  if (bl.length() != length) {
+    bl.splice(length, bl.length() - length);
+  }
+
+  WriteContext wctx;
+  _choose_write_options(c, o, fadvise_flags, &wctx);
+  if (wctx.compressor) {
+    uint32_t end = offset + length;
+    uint32_t segment_size = o->onode.segment_size;
+    if (segment_size) {
+      // split data into segments
+      // first and last segments will do lookaround scan
+      uint32_t write_offset = offset;
+      while (write_offset != end) {
+        uint32_t this_segment_begin = p2align(write_offset, segment_size);
+        uint32_t this_segment_end = this_segment_begin + segment_size;
+        uint32_t write_length = std::min(this_segment_end, end) - write_offset;
+        bufferlist chunk;
+        bl.splice(0, write_length, &chunk);
+        _do_write_v2_compressed(txc, c, o, wctx, write_offset, write_length, chunk,
+                                this_segment_begin, this_segment_end);
+        write_offset += write_length;
+      };
+    } else {
+      const uint32_t scan_range = 0x20000; //128kB
+      uint32_t scan_left = offset < scan_range ? 0: offset - scan_range;
+      uint32_t scan_right = end + scan_range;
+      _do_write_v2_compressed(txc, c, o, wctx, offset, length, bl,
+                              scan_left, scan_right);
+    }
+  } else {
+    // normal uncompressed path
+    uint64_t start = p2align(offset, min_alloc_size);
+    uint64_t end = p2roundup(offset + length, min_alloc_size);
+    BlueStore::Writer wr(this, txc, &wctx, o, start, end);
+    std::tie(wr.left_shard_bound, wr.right_shard_bound) =
+      o->extent_map.fault_range_ex(db, start, end - start);
+    wr.do_write(offset, bl);
+    o->extent_map.dirty_range(wr.left_affected_range, wr.right_affected_range - wr.left_affected_range);
+    o->extent_map.maybe_reshard(wr.left_affected_range, wr.right_affected_range);
+  }
+  return r;
+}
+
+int BlueStore::_do_write_v2_compressed(
+  TransContext *txc,
+  CollectionRef &c,
+  OnodeRef& o,
+  WriteContext& wctx,
+  uint32_t offset, uint32_t length,
+  ceph::buffer::list& input_bl,
+  uint32_t scan_left, uint32_t scan_right)
+{
+  o->extent_map.fault_range(db, scan_left, scan_right - scan_left);
+  if (!c->estimator) c->estimator.reset(create_estimator());
+  Estimator* estimator = c->estimator.get();
+  estimator->set_wctx(&wctx);
+  Scanner scanner(this);
+  scanner.write_lookaround(o.get(), offset, length, scan_left, scan_right, estimator);
+  std::vector<Estimator::region_t> regions;
+  estimator->get_regions(regions);
+  dout(15) << __func__ << " " << std::hex << offset << "~" << length << " -> ";
+  for (const auto& i : regions) {
+    *_dout << i.offset << "~" << i.length << " ";
+  }
+  *_dout << std::dec << dendl;
+  uint32_t changes_start = regions.front().offset;
+  uint32_t changes_end = regions.back().offset + regions.back().length;
+  for (const auto& i : regions) {
+    ceph::buffer::list data_bl;
+    if (i.offset <= offset && offset < i.offset + i.length) {
+      // the starting point is withing the region, so the end must too
+      ceph_assert(offset + length <= i.offset + i.length);
+      if (i.offset < offset) {
+        _do_read_and_pad(c.get(), o, i.offset, offset - i.offset, data_bl);
+      }
+      data_bl.claim_append(input_bl);
+      if (offset + length < i.offset + i.length) {
+        ceph::buffer::list right_bl;
+        _do_read_and_pad(c.get(), o, offset + length,
+          i.offset + i.length - (offset + length), right_bl);
+        data_bl.claim_append(right_bl);
+      }
+    } else {
+      // the starting point is not within region, so the end is not allowed either
+      ceph_assert(offset + length < i.offset || offset + length >= i.offset + i.length);
+      _do_read_and_pad(c.get(), o, i.offset, i.length, data_bl);
+    }
+    ceph_assert(data_bl.length() == i.length);
+    Writer::blob_vec bd;
+    int32_t disk_for_compressed;
+    int32_t disk_for_raw;
+    uint32_t au_size = min_alloc_size;
+    disk_for_compressed = estimator->split_and_compress(data_bl, bd);
+    disk_for_raw = p2roundup(i.offset + i.length, au_size) - p2align(i.offset, au_size);
+    BlueStore::Writer wr(this, txc, &wctx, o);
+    if (disk_for_compressed < disk_for_raw) {
+      wr.do_write_with_blobs(i.offset, i.offset + i.length, i.offset + i.length, bd);
+    } else {
+      wr.do_write(i.offset, data_bl);
+    }
+    changes_start = std::min(changes_start, wr.left_affected_range);
+    changes_end = std::max(changes_end, wr.right_affected_range);
+  }
+  estimator->finish();
+  o->extent_map.compress_extent_map(changes_start, changes_end - changes_start);
+  o->extent_map.dirty_range(changes_start, changes_end - changes_start);
+  o->extent_map.maybe_reshard(changes_start, changes_end);
+  return 0;
+}
+
 int BlueStore::_write(TransContext *txc,
 		      CollectionRef& c,
 		      OnodeRef& o,
@@ -16849,14 +14543,21 @@ int BlueStore::_write(TransContext *txc,
   dout(15) << __func__ << " " << c->cid << " " << o->oid
 	   << " 0x" << std::hex << offset << "~" << length << std::dec
 	   << dendl;
+  auto start = mono_clock::now();
   int r = 0;
   if (offset + length >= OBJECT_MAX_SIZE) {
     r = -E2BIG;
   } else {
     _assign_nid(txc, o);
-    r = _do_write(txc, c, o, offset, length, bl, fadvise_flags);
+    if (use_write_v2) {
+      r = _do_write_v2(txc, c, o, offset, length, bl, fadvise_flags);
+    } else {
+      r = _do_write(txc, c, o, offset, length, bl, fadvise_flags);
+    }
     txc->write_onode(o);
   }
+  auto finish = mono_clock::now();
+  logger->tinc_with_max(l_bluestore_write_lat, finish - start);
   dout(10) << __func__ << " " << c->cid << " " << o->oid
 	   << " 0x" << std::hex << offset << "~" << length << std::dec
 	   << " = " << r << dendl;
@@ -16871,6 +14572,7 @@ int BlueStore::_zero(TransContext *txc,
   dout(15) << __func__ << " " << c->cid << " " << o->oid
 	   << " 0x" << std::hex << offset << "~" << length << std::dec
 	   << dendl;
+  auto start = mono_clock::now();
   int r = 0;
   if (offset + length >= OBJECT_MAX_SIZE) {
     r = -E2BIG;
@@ -16878,6 +14580,7 @@ int BlueStore::_zero(TransContext *txc,
     _assign_nid(txc, o);
     r = _do_zero(txc, c, o, offset, length);
   }
+  logger->tinc_with_max(l_bluestore_zero_lat, mono_clock::now() - start);
   dout(10) << __func__ << " " << c->cid << " " << o->oid
 	   << " 0x" << std::hex << offset << "~" << length << std::dec
 	   << " = " << r << dendl;
@@ -16899,6 +14602,7 @@ int BlueStore::_do_zero(TransContext *txc,
   WriteContext wctx;
   o->extent_map.fault_range(db, offset, length);
   o->extent_map.punch_hole(c, offset, length, &wctx.old_extents);
+  o->bc.discard(o->c->cache, offset, length);
   o->extent_map.dirty_range(offset, length);
   _wctx_finish(txc, c, o, &wctx);
 
@@ -16930,6 +14634,7 @@ void BlueStore::_do_truncate(
   WriteContext wctx;
   if (offset < o->onode.size) {
     uint64_t length = o->onode.size - offset;
+    o->bc.discard(o->c->cache, offset, length);
     o->extent_map.fault_range(db, offset, length);
     o->extent_map.punch_hole(c, offset, length, &wctx.old_extents);
     o->extent_map.dirty_range(offset, length);
@@ -16995,7 +14700,8 @@ int BlueStore::_do_remove(
 {
   set<SharedBlob*> maybe_unshared_blobs;
   bool is_gen = !o->oid.is_no_gen();
-  _do_truncate(txc, c, o, 0, is_gen ? &maybe_unshared_blobs : nullptr);
+  bool is_snap = o->oid.hobj.is_snap();
+  _do_truncate(txc, c, o, 0, (is_gen || is_snap) ? &maybe_unshared_blobs : nullptr);
   if (o->onode.has_omap()) {
     o->flush();
     _do_omap_clear(txc, o);
@@ -17017,7 +14723,7 @@ int BlueStore::_do_remove(
   o->onode = bluestore_onode_t();
   _debug_obj_on_delete(o->oid);
 
-  if (!is_gen || maybe_unshared_blobs.empty()) {
+  if (maybe_unshared_blobs.empty()) {
     return 0;
   }
 
@@ -17025,12 +14731,26 @@ int BlueStore::_do_remove(
   dout(10) << __func__ << " gen and maybe_unshared_blobs "
 	   << maybe_unshared_blobs << dendl;
   ghobject_t nogen = o->oid;
-  nogen.generation = ghobject_t::NO_GEN;
+  if (is_gen)
+    nogen.generation = ghobject_t::NO_GEN;
+  else if (is_snap)
+    nogen.hobj.snap = CEPH_NOSNAP;
   OnodeRef h = c->get_onode(nogen, false);
 
-  if (!h || !h->exists) {
-    return 0;
+  if (h && h->exists) {
+    return _maybe_unshare_on_remove(txc, c, h, std::move(maybe_unshared_blobs));
   }
+  return 0;
+}
+
+int BlueStore::_maybe_unshare_on_remove(
+  TransContext *txc,
+  CollectionRef& c,
+  OnodeRef& h,
+  std::set<SharedBlob*>&& maybe_unshared_blobs)
+{
+  //Populate the extent map structure from DB; required for shared blob processing below.
+  h->extent_map.fault_range(db, 0, h->onode.size);
   // Set maybe_unshared_blobs contains those shared blobs that have all nref=1.
   // Is .head object is using all those segments?
   // If it is using all, then no one else can use the shared blob,
@@ -17041,33 +14761,29 @@ int BlueStore::_do_remove(
   // that is not yet loaded! We must have had inspected it to even check nrefs.
   dout(20) << __func__ << " checking for unshareable blobs on " << h
 	   << " " << h->oid << dendl;
-  map<SharedBlob*,bluestore_extent_ref_map_t> expect;
+  map<const Blob*, bluestore_extent_ref_map_t> expect;
   for (auto& e : h->extent_map.extent_map) {
-    const bluestore_blob_t& b = e.blob->get_blob();
-    SharedBlob *sb = e.blob->get_shared_blob().get();
-    if (b.is_shared() &&
-	sb->loaded &&
-	maybe_unshared_blobs.count(sb)) {
-      if (b.is_compressed()) {
-	expect[sb].get(0, b.get_ondisk_length());
-      } else {
-	// todo: it seems to be an overkill to go through map()
-	b.map(e.blob_offset, e.length, [&](uint64_t off, uint64_t len) {
-	    expect[sb].get(off, len);
-	    return 0;
-	  });
+    const Blob* B = e.blob.get();
+    const bluestore_blob_t& b = B->get_blob();
+    SharedBlob *sb = B->get_shared_blob().get();
+    if (b.is_shared() && sb->loaded && maybe_unshared_blobs.count(sb)) {
+      for (const auto& e: b.get_extents()) {
+        if (e.is_valid()) {
+          expect[B].get(e.offset, e.length);
+        }
       }
+      maybe_unshared_blobs.erase(sb);
     }
   }
 
   // expect has now refs set exactly as .head is using it
   vector<SharedBlob*> unshared_blobs;
-  unshared_blobs.reserve(maybe_unshared_blobs.size());
-  for (auto& p : expect) {
-    dout(20) << " ? " << *p.first << " vs " << p.second << dendl;
-    if (p.first->persistent->ref_map == p.second) {
+  unshared_blobs.reserve(expect.size());
+  for (const auto& [B, expect_refs] : expect) {
+    SharedBlob* sb = B->get_shared_blob().get();
+    dout(20) << __func__ << " ? " << *sb << " vs " << expect_refs << dendl;
+    if (sb->persistent->ref_map == expect_refs) {
       // yup, .head is only one that is using the shared blob now
-      SharedBlob *sb = p.first;
       dout(20) << __func__ << "  unsharing " << *sb << dendl;
       unshared_blobs.push_back(sb);
       txc->unshare_blob(sb);
@@ -17093,7 +14809,7 @@ int BlueStore::_do_remove(
       bluestore_blob_t& blob = e.blob->dirty_blob();
       blob.clear_flag(bluestore_blob_t::FLAG_SHARED);
       e.blob->get_dirty_shared_blob() = nullptr;
-      h->extent_map.dirty_range(e.logical_offset, 1);
+      h->extent_map.dirty_range(e.logical_offset, e.length);
     }
   }
   txc->write_onode(h);
@@ -17129,25 +14845,32 @@ int BlueStore::_remove(TransContext *txc,
   return r;
 }
 
+
+
 int BlueStore::_setattr(TransContext *txc,
 			CollectionRef& c,
 			OnodeRef& o,
 			const string& name,
-			bufferptr& val)
+			bufferlist& val)
 {
   dout(15) << __func__ << " " << c->cid << " " << o->oid
 	   << " " << name << " (" << val.length() << " bytes)"
 	   << dendl;
+  auto start = mono_clock::now();
   int r = 0;
-  if (val.is_partial()) {
-    auto& b = o->onode.attrs[name.c_str()] = bufferptr(val.c_str(),
-						       val.length());
-    b.reassign_to_mempool(mempool::mempool_bluestore_cache_meta);
+  auto& b = o->onode.attrs[name.c_str()];
+  if (val.length() == 0) {
+    b = bufferptr("", 0);
   } else {
-    auto& b = o->onode.attrs[name.c_str()] = val;
-    b.reassign_to_mempool(mempool::mempool_bluestore_cache_meta);
+    if (!val.is_contiguous() || val.front().is_partial()) {
+      val.rebuild();
+    }
+    b = val.front();
   }
+  b.reassign_to_mempool(mempool::mempool_bluestore_cache_meta);
+
   txc->write_onode(o);
+  logger->tinc_with_max(l_bluestore_change_attr_lat, mono_clock::now() - start);
   dout(10) << __func__ << " " << c->cid << " " << o->oid
 	   << " " << name << " (" << val.length() << " bytes)"
 	   << " = " << r << dendl;
@@ -17162,6 +14885,7 @@ int BlueStore::_setattrs(TransContext *txc,
   dout(15) << __func__ << " " << c->cid << " " << o->oid
 	   << " " << aset.size() << " keys"
 	   << dendl;
+  auto start = mono_clock::now();
   int r = 0;
   for (map<string,bufferptr>::const_iterator p = aset.begin();
        p != aset.end(); ++p) {
@@ -17175,6 +14899,7 @@ int BlueStore::_setattrs(TransContext *txc,
     }
   }
   txc->write_onode(o);
+  logger->tinc_with_max(l_bluestore_change_attr_lat, mono_clock::now() - start);
   dout(10) << __func__ << " " << c->cid << " " << o->oid
 	   << " " << aset.size() << " keys"
 	   << " = " << r << dendl;
@@ -17189,6 +14914,7 @@ int BlueStore::_rmattr(TransContext *txc,
 {
   dout(15) << __func__ << " " << c->cid << " " << o->oid
 	   << " " << name << dendl;
+  auto start = mono_clock::now();
   int r = 0;
   auto it = o->onode.attrs.find(name.c_str());
   if (it == o->onode.attrs.end())
@@ -17197,7 +14923,8 @@ int BlueStore::_rmattr(TransContext *txc,
   o->onode.attrs.erase(it);
   txc->write_onode(o);
 
- out:
+out:
+  logger->tinc_with_max(l_bluestore_change_attr_lat, mono_clock::now() - start);
   dout(10) << __func__ << " " << c->cid << " " << o->oid
 	   << " " << name << " = " << r << dendl;
   return r;
@@ -17208,6 +14935,7 @@ int BlueStore::_rmattrs(TransContext *txc,
 			OnodeRef& o)
 {
   dout(15) << __func__ << " " << c->cid << " " << o->oid << dendl;
+  auto start = mono_clock::now();
   int r = 0;
 
   if (o->onode.attrs.empty())
@@ -17217,6 +14945,7 @@ int BlueStore::_rmattrs(TransContext *txc,
   txc->write_onode(o);
 
  out:
+  logger->tinc_with_max(l_bluestore_change_attr_lat, mono_clock::now() - start);
   dout(10) << __func__ << " " << c->cid << " " << o->oid << " = " << r << dendl;
   return r;
 }
@@ -17248,7 +14977,7 @@ int BlueStore::_omap_clear(TransContext *txc,
     _do_omap_clear(txc, o);
     txc->write_onode(o);
   }
-  logger->tinc(l_bluestore_omap_clear_lat, mono_clock::now() - t0);
+  logger->tinc_with_max(l_bluestore_omap_clear_lat, mono_clock::now() - t0);
 
   dout(10) << __func__ << " " << c->cid << " " << o->oid << " = " << r << dendl;
   return r;
@@ -17260,6 +14989,7 @@ int BlueStore::_omap_setkeys(TransContext *txc,
 			     bufferlist &bl)
 {
   dout(15) << __func__ << " " << c->cid << " " << o->oid << dendl;
+  auto start = mono_clock::now();
   int r;
   auto p = bl.cbegin();
   __u32 num;
@@ -17302,6 +15032,7 @@ int BlueStore::_omap_setkeys(TransContext *txc,
   logger->inc(l_bluestore_omap_setkeys_records, num0);
   logger->inc(l_bluestore_omap_setkeys_bytes, total_bytes);
   r = 0;
+  logger->tinc_with_max(l_bluestore_omap_set_lat, mono_clock::now() - start);
   dout(10) << __func__ << " " << c->cid << " " << o->oid << " = " << r << dendl;
   return r;
 }
@@ -17312,6 +15043,7 @@ int BlueStore::_omap_setheader(TransContext *txc,
 			       bufferlist& bl)
 {
   dout(15) << __func__ << " " << c->cid << " " << o->oid << dendl;
+  auto start = mono_clock::now();
   int r;
   string key;
   if (!o->onode.has_omap()) {
@@ -17336,6 +15068,7 @@ int BlueStore::_omap_setheader(TransContext *txc,
   logger->inc(l_bluestore_omap_setheader_count);
   logger->inc(l_bluestore_omap_setheader_bytes, bl.length());
   r = 0;
+  logger->tinc_with_max(l_bluestore_omap_set_lat, mono_clock::now() - start);
   dout(10) << __func__ << " " << c->cid << " " << o->oid << " = " << r << dendl;
   return r;
 }
@@ -17346,6 +15079,7 @@ int BlueStore::_omap_rmkeys(TransContext *txc,
 			    bufferlist& bl)
 {
   dout(15) << __func__ << " " << c->cid << " " << o->oid << dendl;
+  auto start = mono_clock::now();
   int r = 0;
   auto p = bl.cbegin();
   __u32 num;
@@ -17372,6 +15106,7 @@ int BlueStore::_omap_rmkeys(TransContext *txc,
   txc->note_modified_object(o);
 
  out:
+  logger->tinc_with_max(l_bluestore_omap_set_lat, mono_clock::now() - start);
   dout(10) << __func__ << " " << c->cid << " " << o->oid << " = " << r << dendl;
   return r;
 }
@@ -17382,6 +15117,7 @@ int BlueStore::_omap_rmkey_range(TransContext *txc,
 				 const string& first, const string& last)
 {
   dout(15) << __func__ << " " << c->cid << " " << o->oid << dendl;
+  auto start = mono_clock::now();
   string key_first, key_last;
   int r = 0;
   if (!o->onode.has_omap()) {
@@ -17401,6 +15137,7 @@ int BlueStore::_omap_rmkey_range(TransContext *txc,
   txc->note_modified_object(o);
 
  out:
+  logger->tinc_with_max(l_bluestore_omap_set_lat, mono_clock::now() - start);
   return r;
 }
 
@@ -17417,11 +15154,13 @@ int BlueStore::_set_alloc_hint(
 	   << " write_size " << expected_write_size
 	   << " flags " << ceph_osd_alloc_hint_flag_string(flags)
 	   << dendl;
+  auto start = mono_clock::now();
   int r = 0;
   o->onode.expected_object_size = expected_object_size;
   o->onode.expected_write_size = expected_write_size;
   o->onode.alloc_hint_flags = flags;
   txc->write_onode(o);
+  logger->tinc_with_max(l_bluestore_other_ops_lat, mono_clock::now() - start);
   dout(10) << __func__ << " " << c->cid << " " << o->oid
 	   << " object_size " << expected_object_size
 	   << " write_size " << expected_write_size
@@ -17443,7 +15182,7 @@ int BlueStore::_clone(TransContext *txc,
 	 << " and " << newo->oid << dendl;
     return -EINVAL;
   }
-
+  auto start = mono_clock::now();
   _assign_nid(txc, newo);
 
   // clone data
@@ -17509,6 +15248,7 @@ int BlueStore::_clone(TransContext *txc,
   r = 0;
 
  out:
+  logger->tinc_with_max(l_bluestore_clone_lat, mono_clock::now() - start);
   dout(10) << __func__ << " " << c->cid << " " << oldo->oid << " -> "
 	   << newo->oid << " = " << r << dendl;
   return r;
@@ -17529,6 +15269,8 @@ int BlueStore::_do_clone_range(
 	   << " 0x" << dstoff << "~" << length << std::dec << dendl;
   oldo->extent_map.fault_range(db, srcoff, length);
   newo->extent_map.fault_range(db, dstoff, length);
+  // it is possible the onode had previous buffers written
+  newo->bc.discard(c->cache, dstoff, length);
   _dump_onode<30>(cct, *oldo);
   _dump_onode<30>(cct, *newo);
 
@@ -17553,7 +15295,7 @@ int BlueStore::_clone_range(TransContext *txc,
 	   << newo->oid << " from 0x" << std::hex << srcoff << "~" << length
 	   << " to offset 0x" << dstoff << std::dec << dendl;
   int r = 0;
-
+  auto start = mono_clock::now();
   if (srcoff + length >= OBJECT_MAX_SIZE ||
       dstoff + length >= OBJECT_MAX_SIZE) {
     r = -E2BIG;
@@ -17585,6 +15327,7 @@ int BlueStore::_clone_range(TransContext *txc,
   r = 0;
 
  out:
+  logger->tinc_with_max(l_bluestore_clone_lat, mono_clock::now() - start);
   dout(10) << __func__ << " " << c->cid << " " << oldo->oid << " -> "
 	   << newo->oid << " from 0x" << std::hex << srcoff << "~" << length
 	   << " to offset 0x" << dstoff << std::dec
@@ -17600,6 +15343,7 @@ int BlueStore::_rename(TransContext *txc,
 {
   dout(15) << __func__ << " " << c->cid << " " << oldo->oid << " -> "
 	   << new_oid << dendl;
+  auto start = mono_clock::now();
   int r;
   ghobject_t old_oid = oldo->oid;
   mempool::bluestore_cache_meta::string new_okey;
@@ -17643,6 +15387,7 @@ int BlueStore::_rename(TransContext *txc,
   txc->note_modified_object(oldo);
 
  out:
+  logger->tinc_with_max(l_bluestore_rename_lat, mono_clock::now() - start);
   dout(10) << __func__ << " " << c->cid << " " << old_oid << " -> "
 	   << new_oid << " = " << r << dendl;
   return r;
@@ -17657,6 +15402,7 @@ int BlueStore::_create_collection(
   CollectionRef *c)
 {
   dout(15) << __func__ << " " << cid << " bits " << bits << dendl;
+  auto start = mono_clock::now();
   int r;
   bufferlist bl;
 
@@ -17678,6 +15424,7 @@ int BlueStore::_create_collection(
   r = 0;
 
  out:
+  logger->tinc_with_max(l_bluestore_other_ops_lat, mono_clock::now() - start);
   dout(10) << __func__ << " " << cid << " bits " << bits << " = " << r << dendl;
   return r;
 }
@@ -17686,6 +15433,7 @@ int BlueStore::_remove_collection(TransContext *txc, const coll_t &cid,
 				  CollectionRef *c)
 {
   dout(15) << __func__ << " " << cid << dendl;
+  auto start = mono_clock::now();
   int r;
 
   (*c)->flush_all_but_last();
@@ -17742,6 +15490,7 @@ int BlueStore::_remove_collection(TransContext *txc, const coll_t &cid,
     }
   }
 out:
+  logger->tinc_with_max(l_bluestore_remove_collection_lat, mono_clock::now() - start);
   dout(10) << __func__ << " " << cid << " = " << r << dendl;
   return r;
 }
@@ -17764,6 +15513,7 @@ int BlueStore::_split_collection(TransContext *txc,
 {
   dout(15) << __func__ << " " << c->cid << " to " << d->cid << " "
 	   << " bits " << bits << dendl;
+  auto start = mono_clock::now();
   std::unique_lock l(c->lock);
   std::unique_lock l2(d->lock);
   int r;
@@ -17804,6 +15554,7 @@ int BlueStore::_split_collection(TransContext *txc,
   encode(c->cnode, bl);
   txc->t->set(PREFIX_COLL, stringify(c->cid), bl);
 
+  logger->tinc_with_max(l_bluestore_split_collection_lat, mono_clock::now() - start);
   dout(10) << __func__ << " " << c->cid << " to " << d->cid << " "
 	   << " bits " << bits << " = " << r << dendl;
   return r;
@@ -17817,6 +15568,7 @@ int BlueStore::_merge_collection(
 {
   dout(15) << __func__ << " " << (*c)->cid << " to " << d->cid
 	   << " bits " << bits << dendl;
+  auto start = mono_clock::now();
   std::unique_lock l((*c)->lock);
   std::unique_lock l2(d->lock);
   int r;
@@ -17860,9 +15612,93 @@ int BlueStore::_merge_collection(
   encode(d->cnode, bl);
   txc->t->set(PREFIX_COLL, stringify(d->cid), bl);
 
+  logger->tinc_with_max(l_bluestore_merge_collection_lat, mono_clock::now() - start);
   dout(10) << __func__ << " " << cid << " to " << d->cid << " "
 	   << " bits " << bits << " = " << r << dendl;
   return r;
+}
+
+std::pair<size_t, size_t> BlueStore::_trim_slow_op_event_queue(
+  mono_clock::time_point cur_time)
+{
+  ceph_assert(ceph_mutex_is_locked(qlock));
+  auto warn_duration = std::chrono::seconds(cct->_conf->bluestore_slow_ops_warn_lifetime);
+  while (!slow_op_event_queue.empty() && 
+    ((slow_op_event_queue.front().first < cur_time - warn_duration) ||
+      (slow_op_event_count > cct->_conf->bluestore_slow_ops_warn_threshold) ||
+        (slow_scrub_op_event_count > cct->_conf->bluestore_slow_scrub_ops_warn_threshold))) {
+      if (!slow_op_event_queue.front().second) {
+        slow_op_event_count--;
+        logger->dec(l_bluestore_slow_op_normal_count);
+      } else {
+        slow_scrub_op_event_count--;
+        logger->dec(l_bluestore_slow_op_scrub_count);
+      }
+      slow_op_event_queue.pop();
+  }
+  return {slow_op_event_count, slow_scrub_op_event_count};
+}
+
+void BlueStore::_add_slow_op_event() {
+  if (!cct->_conf->bluestore_slow_ops_warn_threshold) {
+    return;
+  }
+  std::lock_guard lock(qlock);
+  auto cur_time = mono_clock::now();
+  slow_op_event_queue.push({cur_time, false});
+  slow_op_event_count++;
+  logger->inc(l_bluestore_slow_op_normal_count);
+  _trim_slow_op_event_queue(cur_time);
+}
+
+void BlueStore::_add_slow_scrub_op_event() {
+  if (!cct->_conf->bluestore_slow_scrub_ops_warn_threshold) {
+    return;
+  }
+  std::lock_guard lock(qlock);
+  auto cur_time = mono_clock::now();
+  slow_op_event_queue.push({cur_time, true});
+  slow_scrub_op_event_count++;
+  logger->inc(l_bluestore_slow_op_scrub_count);
+  _trim_slow_op_event_queue(cur_time);
+}
+
+bluestore::OnodeRef BlueStore::debug_get_onode(const coll_t& cid, const ghobject_t& hoid)
+{
+  std::shared_lock l(coll_lock);
+  auto cp = coll_map.find(cid);
+  if (cp == coll_map.end())
+    return OnodeRef();
+  auto& c = cp->second;
+  std::shared_lock ll(c->lock);
+  OnodeRef o = c->get_onode(hoid, false);
+  return o;
+}
+
+void BlueStore::debug_punch_hole(
+  CollectionRef& c,
+  OnodeRef& o,
+  uint32_t off,
+  uint32_t len)
+{
+  BlueStore::TransContext txc(cct, c.get(), nullptr, nullptr);
+  BlueStore::WriteContext wctx;
+  o->extent_map.punch_hole(c, off, len, &wctx.old_extents);
+  _wctx_finish(&txc, c, o, &wctx, nullptr);
+}
+
+void BlueStore::debug_punch_hole_2(
+  CollectionRef& c,
+  OnodeRef& o,
+  uint32_t offset,
+  uint32_t length,
+  PExtentVector& released,
+  std::vector<BlobRef>& pruned_blobs,
+  std::set<SharedBlobRef>& shared_changed,
+  volatile_statfs& statfs_delta)
+{
+  o->extent_map.punch_hole_2(c.get(), o, offset, length, released,
+    pruned_blobs, shared_changed, statfs_delta);
 }
 
 void BlueStore::log_latency(
@@ -17871,15 +15707,38 @@ void BlueStore::log_latency(
   const ceph::timespan& l,
   double lat_threshold,
   const char* info,
-  int idx2) const
+  int idx2)
 {
-  logger->tinc(idx, l);
+  logger->tinc_with_max(idx, l);
   if (lat_threshold > 0.0 &&
       l >= make_timespan(lat_threshold)) {
     dout(0) << __func__ << " slow operation observed for " << name
       << ", latency = " << l
       << info
       << dendl;
+    _add_slow_op_event();
+    if (idx2 > l_bluestore_first && idx2 < l_bluestore_last) {
+      logger->inc(idx2);
+    }
+  }
+}
+
+void BlueStore::log_latency_scrub(
+  const char* name,
+  int idx,
+  const ceph::timespan& l,
+  double lat_threshold,
+  const char* info,
+  int idx2)
+{
+  logger->tinc_with_max(idx, l);
+  if (lat_threshold > 0.0 &&
+      l >= make_timespan(lat_threshold)) {
+    dout(0) << __func__ << " slow operation observed in scrub for " << name
+      << ", latency = " << l
+      << info
+      << dendl;
+    _add_slow_scrub_op_event();
     if (idx2 > l_bluestore_first && idx2 < l_bluestore_last) {
       logger->inc(idx2);
     }
@@ -17892,15 +15751,38 @@ void BlueStore::log_latency_fn(
   const ceph::timespan& l,
   double lat_threshold,
   std::function<string (const ceph::timespan& lat)> fn,
-  int idx2) const
+  int idx2)
 {
-  logger->tinc(idx, l);
+  logger->tinc_with_max(idx, l);
   if (lat_threshold > 0.0 &&
       l >= make_timespan(lat_threshold)) {
     dout(0) << __func__ << " slow operation observed for " << name
       << ", latency = " << l
       << fn(l)
       << dendl;
+    _add_slow_op_event();
+    if (idx2 > l_bluestore_first && idx2 < l_bluestore_last) {
+      logger->inc(idx2);
+    }
+  }
+}
+
+void BlueStore::log_latency_fn_scrub(
+  const char* name,
+  int idx,
+  const ceph::timespan& l,
+  double lat_threshold,
+  std::function<string (const ceph::timespan& lat)> fn,
+  int idx2)
+{
+  logger->tinc_with_max(idx, l);
+  if (lat_threshold > 0.0 &&
+      l >= make_timespan(lat_threshold)) {
+    dout(0) << __func__ << " slow operation observed in scrub for " << name
+      << ", latency = " << l
+      << fn(l)
+      << dendl;
+    _add_slow_scrub_op_event();
     if (idx2 > l_bluestore_first && idx2 < l_bluestore_last) {
       logger->inc(idx2);
     }
@@ -17908,6 +15790,21 @@ void BlueStore::log_latency_fn(
 }
 
 #if defined(WITH_LTTNG)
+static bool txc_tracepoints_enabled()
+{
+#if defined(WITH_EVENTTRACE)
+  return true;
+#else
+  return tracepoint_enabled(bluestore, transaction_initial_state) ||
+    tracepoint_enabled(bluestore, transaction_initial_state_rocksdb) ||
+    tracepoint_enabled(bluestore, transaction_state_duration) ||
+    tracepoint_enabled(bluestore, transaction_kv_submit_latency) ||
+    tracepoint_enabled(bluestore, transaction_kv_sync_latency) ||
+    tracepoint_enabled(bluestore, transaction_commit_latency) ||
+    tracepoint_enabled(bluestore, transaction_total_duration);
+#endif
+}
+
 void BlueStore::BlueStoreThrottle::emit_initial_tracepoint(
   KeyValueDB &db,
   TransContext &txc,
@@ -17918,49 +15815,19 @@ void BlueStore::BlueStoreThrottle::emit_initial_tracepoint(
     pending_deferred_ios += txc.ios;
   }
 
+  if (!txc_tracepoints_enabled()) {
+    return;
+  }
+
   uint64_t started = 0;
   uint64_t completed = 0;
   if (should_trace(&started, &completed)) {
     txc.tracing = true;
-    uint64_t rocksdb_base_level,
-      rocksdb_estimate_pending_compaction_bytes,
-      rocksdb_cur_size_all_mem_tables,
-      rocksdb_compaction_pending,
-      rocksdb_mem_table_flush_pending,
-      rocksdb_num_running_compactions,
-      rocksdb_num_running_flushes,
-      rocksdb_actual_delayed_write_rate;
-    db.get_property(
-      "rocksdb.base-level",
-      &rocksdb_base_level);
-    db.get_property(
-      "rocksdb.estimate-pending-compaction-bytes",
-      &rocksdb_estimate_pending_compaction_bytes);
-    db.get_property(
-      "rocksdb.cur-size-all-mem-tables",
-      &rocksdb_cur_size_all_mem_tables);
-    db.get_property(
-      "rocksdb.compaction-pending",
-      &rocksdb_compaction_pending);
-    db.get_property(
-      "rocksdb.mem-table-flush-pending",
-      &rocksdb_mem_table_flush_pending);
-    db.get_property(
-      "rocksdb.num-running-compactions",
-      &rocksdb_num_running_compactions);
-    db.get_property(
-      "rocksdb.num-running-flushes",
-      &rocksdb_num_running_flushes);
-    db.get_property(
-      "rocksdb.actual-delayed-write-rate",
-      &rocksdb_actual_delayed_write_rate);
-
-  
     tracepoint(
       bluestore,
       transaction_initial_state,
       txc.osr->get_sequencer_id(),
-      txc.seq,
+      (uint64_t)&txc,
       throttle_bytes.get_current(),
       throttle_deferred_bytes.get_current(),
       pending_kv_ios,
@@ -17969,19 +15836,53 @@ void BlueStore::BlueStoreThrottle::emit_initial_tracepoint(
       completed,
       ceph::to_seconds<double>(mono_clock::now() - start_throttle_acquire));
 
-    tracepoint(
-      bluestore,
-      transaction_initial_state_rocksdb,
-      txc.osr->get_sequencer_id(),
-      txc.seq,
-      rocksdb_base_level,
-      rocksdb_estimate_pending_compaction_bytes,
-      rocksdb_cur_size_all_mem_tables,
-      rocksdb_compaction_pending,
-      rocksdb_mem_table_flush_pending,
-      rocksdb_num_running_compactions,
-      rocksdb_num_running_flushes,
-      rocksdb_actual_delayed_write_rate);
+    if (tracepoint_enabled(bluestore, transaction_initial_state_rocksdb)) {
+      uint64_t rocksdb_base_level = 0,
+        rocksdb_estimate_pending_compaction_bytes = 0,
+        rocksdb_cur_size_all_mem_tables = 0,
+        rocksdb_compaction_pending = 0,
+        rocksdb_mem_table_flush_pending = 0,
+        rocksdb_num_running_compactions = 0,
+        rocksdb_num_running_flushes = 0,
+        rocksdb_actual_delayed_write_rate = 0;
+      db.get_property(
+        "rocksdb.base-level",
+        &rocksdb_base_level);
+      db.get_property(
+        "rocksdb.estimate-pending-compaction-bytes",
+        &rocksdb_estimate_pending_compaction_bytes);
+      db.get_property(
+        "rocksdb.cur-size-all-mem-tables",
+        &rocksdb_cur_size_all_mem_tables);
+      db.get_property(
+        "rocksdb.compaction-pending",
+        &rocksdb_compaction_pending);
+      db.get_property(
+        "rocksdb.mem-table-flush-pending",
+        &rocksdb_mem_table_flush_pending);
+      db.get_property(
+        "rocksdb.num-running-compactions",
+        &rocksdb_num_running_compactions);
+      db.get_property(
+        "rocksdb.num-running-flushes",
+        &rocksdb_num_running_flushes);
+      db.get_property(
+        "rocksdb.actual-delayed-write-rate",
+        &rocksdb_actual_delayed_write_rate);
+      do_tracepoint(
+        bluestore,
+        transaction_initial_state_rocksdb,
+        txc.osr->get_sequencer_id(),
+        (uint64_t)&txc,
+        rocksdb_base_level,
+        rocksdb_estimate_pending_compaction_bytes,
+        rocksdb_cur_size_all_mem_tables,
+        rocksdb_compaction_pending,
+        rocksdb_mem_table_flush_pending,
+        rocksdb_num_running_compactions,
+        rocksdb_num_running_flushes,
+        rocksdb_actual_delayed_write_rate);
+    }
   }
 }
 #endif
@@ -17991,7 +15892,7 @@ mono_clock::duration BlueStore::BlueStoreThrottle::log_state_latency(
 {
   mono_clock::time_point now = mono_clock::now();
   mono_clock::duration lat = now - txc.last_stamp;
-  logger->tinc(state, lat);
+  logger->tinc_with_max(state, lat);
 #if defined(WITH_LTTNG)
   if (txc.tracing &&
       state >= l_bluestore_state_prepare_lat &&
@@ -18001,7 +15902,7 @@ mono_clock::duration BlueStore::BlueStoreThrottle::log_state_latency(
       bluestore,
       transaction_state_duration,
       txc.osr->get_sequencer_id(),
-      txc.seq,
+      (uint64_t)&txc,
       state,
       ceph::to_seconds<double>(lat));
   }
@@ -18015,6 +15916,20 @@ bool BlueStore::BlueStoreThrottle::try_start_transaction(
   TransContext &txc,
   mono_clock::time_point start_throttle_acquire)
 {
+  {
+    std::lock_guard l(lock);
+    auto cost0 = throttle_bytes.get_current();
+    if (std::cmp_greater(cost0 + txc.cost, bytes_observed_max)) {
+      bytes_observed_max = cost0 + txc.cost;
+      bytes_max_ts = ceph_clock_now();
+    }
+    auto txcs = ++transactions;
+    if (txcs > transactions_observed_max) {
+      transactions_observed_max = txcs;
+      transactions_max_ts = ceph_clock_now();
+    }
+  }
+
   throttle_bytes.get(txc.cost);
 
   if (!txc.deferred_txn || throttle_deferred_bytes.get_or_fail(txc.cost)) {
@@ -18039,13 +15954,15 @@ void BlueStore::BlueStoreThrottle::finish_start_transaction(
 void BlueStore::BlueStoreThrottle::complete_kv(TransContext &txc)
 {
   pending_kv_ios -= 1;
-  ios_completed_since_last_traced++;
+  if (txc_tracepoints_enabled()) {
+    ios_completed_since_last_traced++;
+  }
   if (txc.tracing) {
     tracepoint(
       bluestore,
       transaction_commit_latency,
       txc.osr->get_sequencer_id(),
-      txc.seq,
+      (uint64_t)&txc,
       ceph::to_seconds<double>(mono_clock::now() - txc.start));
   }
 }
@@ -18064,7 +15981,7 @@ void BlueStore::BlueStoreThrottle::complete(TransContext &txc)
       bluestore,
       transaction_total_duration,
       txc.osr->get_sequencer_id(),
-      txc.seq,
+      (uint64_t)&txc,
       ceph::to_seconds<double>(lat));
   }
 }
@@ -18076,6 +15993,10 @@ const string prefix_other = "Z";
 //Itrerates through the db and collects the stats
 void BlueStore::generate_db_histogram(Formatter *f)
 {
+  if (db == nullptr) {
+    return;
+  }
+
   //globals
   uint64_t num_onodes = 0;
   uint64_t num_shards = 0;
@@ -18187,6 +16108,9 @@ void BlueStore::_shutdown_cache()
     ceph_assert(i->empty());
   }
   for (auto& p : coll_map) {
+    // Clear deferred write buffers before clearing up Onodes
+    std::unique_lock l(p.second->lock);
+
     p.second->onode_space.clear();
     if (!p.second->shared_blob_set.empty()) {
       derr << __func__ << " stray shared blobs on " << p.first << dendl;
@@ -18194,11 +16118,13 @@ void BlueStore::_shutdown_cache()
     }
     ceph_assert(p.second->onode_space.empty());
     ceph_assert(p.second->shared_blob_set.empty());
+    ceph_assert(p.second->get_nref() == 1);
   }
   coll_map.clear();
   for (auto i : onode_cache_shards) {
     ceph_assert(i->empty());
   }
+  ceph_assert(Buffer::total == 0);
 }
 
 // For external caller.
@@ -18240,7 +16166,7 @@ void BlueStore::_record_onode(OnodeRef& o, KeyValueDB::Transaction &txn)
   // finalize extent_map shards
   o->extent_map.update(txn, false);
   if (o->extent_map.needs_reshard()) {
-    o->extent_map.reshard(db, txn);
+    o->extent_map.reshard(db, txn, o->onode.segment_size);
     o->extent_map.update(txn, true);
     if (o->extent_map.needs_reshard()) {
       dout(20) << __func__ << " warning: still wants reshard, check options?"
@@ -18252,7 +16178,8 @@ void BlueStore::_record_onode(OnodeRef& o, KeyValueDB::Transaction &txn)
 
   // bound encode
   size_t bound = 0;
-  denc(o->onode, bound);
+  uint64_t flag = segment_size != 0 ? 0 : bluestore_onode_t::FLAG_DEBUG_FORCE_V2;
+  denc(o->onode, bound, flag);
   o->extent_map.bound_encode_spanning_blobs(bound);
   if (o->onode.extent_map_shards.empty()) {
     denc(o->extent_map.inline_bl, bound);
@@ -18263,7 +16190,7 @@ void BlueStore::_record_onode(OnodeRef& o, KeyValueDB::Transaction &txn)
   unsigned onode_part, blob_part, extent_part;
   {
     auto p = bl.get_contiguous_appender(bound, true);
-    denc(o->onode, p);
+    denc(o->onode, p, flag);
     onode_part = p.get_logical_offset();
     o->extent_map.encode_spanning_blobs(p);
     blob_part = p.get_logical_offset() - onode_part;
@@ -18290,7 +16217,7 @@ void BlueStore::_log_alerts(osd_alert_list_t& alerts)
     bluefs->get_used(BlueFS::BDEV_SLOW) : 0;
   if (used > 0) {
       auto db_used = bluefs->get_used(BlueFS::BDEV_DB);
-      auto db_total = bluefs->get_total(BlueFS::BDEV_DB);
+      auto db_total = bluefs->get_block_device_size(BlueFS::BDEV_DB);
       ostringstream ss;
       ss << "spilled over " << byte_u_t(used)
          << " metadata from 'db' device (" << byte_u_t(db_used)
@@ -18299,7 +16226,43 @@ void BlueStore::_log_alerts(osd_alert_list_t& alerts)
   } else if (!spillover_alert.empty()){
     spillover_alert.clear();
   }
+  // CHECK: BlueFS usage relative to main device size
+  if (bluefs) {
+    uint64_t db_used = bluefs->get_used(BlueFS::BDEV_DB);
+    uint64_t wal_used = bluefs->get_used(BlueFS::BDEV_WAL);
+    uint64_t slow_used = bluefs->get_used(BlueFS::BDEV_SLOW);
+    uint64_t main_size = bdev->get_size();
 
+    if (main_size > 0) {
+      uint64_t total_bluefs_usage = db_used + wal_used + slow_used;
+      double ratio = static_cast<double>(total_bluefs_usage) /
+                     static_cast<double>(main_size);
+      double warn_ratio =
+        cct->_conf.get_val<double>("bluestore_bluefs_warn_ratio");
+
+      if (ratio > warn_ratio) {
+        ostringstream ss;
+        ss << "BlueFS usage (" << byte_u_t(total_bluefs_usage)
+           << ") exceeds " << std::fixed << std::setprecision(4)
+           << (warn_ratio * 100.0) << "% of main device ("
+           << byte_u_t(main_size) << ", "
+           << std::fixed << std::setprecision(2)
+           << ratio * 100.0 << "%)";
+        alerts.emplace("BLUESTORE_BLUEFS_OVERSIZED", ss.str());
+      }
+    }
+  }
+  if (cct->_conf->bluestore_slow_ops_warn_threshold) {
+    auto [qsize, scrub_qsize] = _trim_slow_op_event_queue(mono_clock::now());
+    if (qsize >= cct->_conf->bluestore_slow_ops_warn_threshold ||
+        scrub_qsize >= cct->_conf->bluestore_slow_scrub_ops_warn_threshold) {
+      ostringstream ss;
+      ss << "observed slow operation indications in BlueStore";
+      alerts.emplace("BLUESTORE_SLOW_OP_ALERT", ss.str());
+    }
+  }
+  bdev->collect_alerts(alerts, "BLOCK");
+  bluefs->collect_alerts(alerts);
   if (!spurious_read_errors_alert.empty() &&
       cct->_conf->bluestore_warn_on_spurious_read_errors) {
     alerts.emplace(
@@ -18332,6 +16295,16 @@ void BlueStore::_log_alerts(osd_alert_list_t& alerts)
       "BLUESTORE_NO_PER_POOL_OMAP",
       no_per_pool_omap_alert);
   }
+  if (!no_db_sharding_alert.empty()) {
+    alerts.emplace(
+      "BLUESTORE_NO_DB_SHARDING",
+      no_db_sharding_alert);
+  }
+  if (!legacy_min_alloc_size_alert.empty()) {
+    alerts.emplace(
+      "BLUESTORE_LEGACY_MIN_ALLOC_SIZE",
+      legacy_min_alloc_size_alert);
+  }
   string s0(failed_cmode);
 
   if (!failed_compressors.empty()) {
@@ -18351,6 +16324,18 @@ void BlueStore::_log_alerts(osd_alert_list_t& alerts)
     alerts.emplace(
       "BLUESTORE_NO_COMPRESSION",
       s0);
+  }
+  if (logger->get(l_bluestore_fragmentation) >
+    cct->_conf.get_val<double>("bluestore_warn_on_free_fragmentation") * 1e6) {
+    alerts.emplace("BLUESTORE_FREE_FRAGMENTATION",
+      fmt::format("{0:.6f}", logger->get(l_bluestore_fragmentation) * 1e-6));
+  }
+  if (!ebd_health_alert.empty()) {
+    std::string& v = alerts["EXTBLKDEV"];
+    if (!v.empty()) {
+      v += "; ";
+    }
+    v.append(ebd_health_alert);
   }
 }
 
@@ -18504,7 +16489,7 @@ bool BlueStoreRepairer::fix_statfs(KeyValueDB *db,
   if (!fix_statfs_txn) {
     fix_statfs_txn = db->get_transaction();
   }
-  BlueStore::volatile_statfs vstatfs;
+  volatile_statfs vstatfs;
   vstatfs = new_statfs;
   bufferlist bl;
   vstatfs.encode(bl);
@@ -18621,1609 +16606,3 @@ unsigned BlueStoreRepairer::apply(KeyValueDB* db)
   return repaired;
 }
 
-// =======================================================
-// RocksDBBlueFSVolumeSelector
-
-uint8_t RocksDBBlueFSVolumeSelector::select_prefer_bdev(void* h) {
-  ceph_assert(h != nullptr);
-  uint64_t hint = reinterpret_cast<uint64_t>(h);
-  uint8_t res;
-  switch (hint) {
-  case LEVEL_SLOW:
-    res = BlueFS::BDEV_SLOW;
-    if (db_avail4slow > 0) {
-      // considering statically available db space vs.
-      // - observed maximums on DB dev for DB/WAL/UNSORTED data
-      // - observed maximum spillovers
-      uint64_t max_db_use = 0; // max db usage we potentially observed
-      max_db_use += per_level_per_dev_max.at(BlueFS::BDEV_DB, LEVEL_LOG - LEVEL_FIRST);
-      max_db_use += per_level_per_dev_max.at(BlueFS::BDEV_DB, LEVEL_WAL - LEVEL_FIRST);
-      max_db_use += per_level_per_dev_max.at(BlueFS::BDEV_DB, LEVEL_DB - LEVEL_FIRST);
-      // this could go to db hence using it in the estimation
-      max_db_use += per_level_per_dev_max.at(BlueFS::BDEV_SLOW, LEVEL_DB - LEVEL_FIRST);
-
-      auto db_total = l_totals[LEVEL_DB - LEVEL_FIRST];
-      uint64_t avail = min(
-        db_avail4slow,
-        max_db_use < db_total ? db_total - max_db_use : 0);
-
-      // considering current DB dev usage for SLOW data
-      if (avail > per_level_per_dev_usage.at(BlueFS::BDEV_DB, LEVEL_SLOW - LEVEL_FIRST)) {
-        res = BlueFS::BDEV_DB;
-      }
-    }
-    break;
-  case LEVEL_LOG:
-  case LEVEL_WAL:
-    res = BlueFS::BDEV_WAL;
-    break;
-  case LEVEL_DB:
-  default:
-    res = BlueFS::BDEV_DB;
-    break;
-  }
-  return res;
-}
-
-void RocksDBBlueFSVolumeSelector::get_paths(const std::string& base, paths& res) const
-{
-  auto db_size = l_totals[LEVEL_DB - LEVEL_FIRST];
-  res.emplace_back(base, db_size);
-  auto slow_size = l_totals[LEVEL_SLOW - LEVEL_FIRST];
-  if (slow_size == 0) {
-    slow_size = db_size;
-  }
-  res.emplace_back(base + ".slow", slow_size);
-}
-
-void* RocksDBBlueFSVolumeSelector::get_hint_by_dir(std::string_view dirname) const {
-  uint8_t res = LEVEL_DB;
-  if (dirname.length() > 5) {
-    // the "db.slow" and "db.wal" directory names are hard-coded at
-    // match up with bluestore.  the slow device is always the second
-    // one (when a dedicated block.db device is present and used at
-    // bdev 0).  the wal device is always last.
-    if (boost::algorithm::ends_with(dirname, ".slow")) {
-      res = LEVEL_SLOW;
-    }
-    else if (boost::algorithm::ends_with(dirname, ".wal")) {
-      res = LEVEL_WAL;
-    }
-  }
-  return reinterpret_cast<void*>(res);
-}
-
-void RocksDBBlueFSVolumeSelector::dump(ostream& sout) {
-  auto max_x = per_level_per_dev_usage.get_max_x();
-  auto max_y = per_level_per_dev_usage.get_max_y();
-
-  sout << "RocksDBBlueFSVolumeSelector " << std::endl;
-  sout << ">>Settings<<"
-       << " extra=" << byte_u_t(db_avail4slow)
-       << ", l0_size=" << byte_u_t(level0_size)
-       << ", l_base=" << byte_u_t(level_base)
-       << ", l_multi=" << byte_u_t(level_multiplier)
-       << std::endl;
-  constexpr std::array<const char*, 8> names{ {
-    "DEV/LEV",
-    "WAL",
-    "DB",
-    "SLOW",
-    "*",
-    "*",
-    "REAL",
-    "FILES",
-  } };
-  const size_t width = 12;
-  for (size_t i = 0; i < names.size(); ++i) {
-    sout.setf(std::ios::left, std::ios::adjustfield);
-    sout.width(width);
-    sout << names[i];
-  }
-  sout << std::endl;
-  for (size_t l = 0; l < max_y; l++) {
-    sout.setf(std::ios::left, std::ios::adjustfield);
-    sout.width(width);
-    switch (l + LEVEL_FIRST) {
-    case LEVEL_LOG:
-      sout << "LOG"; break;
-    case LEVEL_WAL:
-      sout << "WAL"; break;
-    case LEVEL_DB:
-      sout << "DB"; break;
-    case LEVEL_SLOW:
-      sout << "SLOW"; break;
-    case LEVEL_MAX:
-      sout << "TOTAL"; break;
-    }
-    for (size_t d = 0; d < max_x; d++) {
-      sout.setf(std::ios::left, std::ios::adjustfield);
-      sout.width(width);
-      sout << stringify(byte_u_t(per_level_per_dev_usage.at(d, l)));
-    }
-    sout.setf(std::ios::left, std::ios::adjustfield);
-    sout.width(width);
-    sout << stringify(per_level_files[l]) << std::endl;
-  }
-  ceph_assert(max_x == per_level_per_dev_max.get_max_x());
-  ceph_assert(max_y == per_level_per_dev_max.get_max_y());
-  sout << "MAXIMUMS:" << std::endl;
-  for (size_t l = 0; l < max_y; l++) {
-    sout.setf(std::ios::left, std::ios::adjustfield);
-    sout.width(width);
-    switch (l + LEVEL_FIRST) {
-    case LEVEL_LOG:
-      sout << "LOG"; break;
-    case LEVEL_WAL:
-      sout << "WAL"; break;
-    case LEVEL_DB:
-      sout << "DB"; break;
-    case LEVEL_SLOW:
-      sout << "SLOW"; break;
-    case LEVEL_MAX:
-      sout << "TOTAL"; break;
-    }
-    for (size_t d = 0; d < max_x - 1; d++) {
-      sout.setf(std::ios::left, std::ios::adjustfield);
-      sout.width(width);
-      sout << stringify(byte_u_t(per_level_per_dev_max.at(d, l)));
-    }
-    sout.setf(std::ios::left, std::ios::adjustfield);
-    sout.width(width);
-    sout << stringify(byte_u_t(per_level_per_dev_max.at(max_x - 1, l)));
-    sout << std::endl;
-  }
-  string sizes[] = {
-    ">> SIZE <<",
-    stringify(byte_u_t(l_totals[LEVEL_WAL - LEVEL_FIRST])),
-    stringify(byte_u_t(l_totals[LEVEL_DB - LEVEL_FIRST])),
-    stringify(byte_u_t(l_totals[LEVEL_SLOW - LEVEL_FIRST])),
-  };
-  for (size_t i = 0; i < (sizeof(sizes) / sizeof(sizes[0])); i++) {
-    sout.setf(std::ios::left, std::ios::adjustfield);
-    sout.width(width);
-    sout << sizes[i];
-  }
-  sout << std::endl;
-}
-
-BlueFSVolumeSelector* RocksDBBlueFSVolumeSelector::clone_empty() const {
-  RocksDBBlueFSVolumeSelector* ns =
-    new RocksDBBlueFSVolumeSelector(0, 0, 0,
-				    0, 0, 0,
-				    0, 0, false);
-  return ns;
-}
-
-bool RocksDBBlueFSVolumeSelector::compare(BlueFSVolumeSelector* other) {
-  RocksDBBlueFSVolumeSelector* o = dynamic_cast<RocksDBBlueFSVolumeSelector*>(other);
-  ceph_assert(o);
-  bool equal = true;
-  for (size_t x = 0; x < BlueFS::MAX_BDEV + 1; x++) {
-    for (size_t y = 0; y <LEVEL_MAX - LEVEL_FIRST + 1; y++) {
-      equal &= (per_level_per_dev_usage.at(x, y) == o->per_level_per_dev_usage.at(x, y));
-    }
-  }
-  for (size_t t = 0; t < LEVEL_MAX - LEVEL_FIRST + 1; t++) {
-    equal &= (per_level_files[t] == o->per_level_files[t]);
-  }
-  return equal;
-}
-
-// =======================================================
-
-//================================================================================================================
-// BlueStore is committing all allocation information (alloc/release) into RocksDB before the client Write is performed.
-// This cause a delay in write path and add significant load to the CPU/Memory/Disk.
-// The reason for the RocksDB updates is that it allows Ceph to survive any failure without losing the allocation state.
-//
-// We changed the code skiping RocksDB updates on allocation time and instead performing a full desatge of the allocator object
-// with all the OSD allocation state in a single step during umount().
-// This change leads to a 25% increase in IOPS and reduced latency in small random-write workload, but exposes the system
-// to losing allocation info in failure cases where we don't call umount.
-// We add code to perform a full allocation-map rebuild from information stored inside the ONode which is used in failure cases.
-// When we perform a graceful shutdown there is no need for recovery and we simply read the allocation-map from a flat file
-// where we store the allocation-map during umount().
-//================================================================================================================
-
-#undef dout_prefix
-#define dout_prefix *_dout << "bluestore::NCB::" << __func__ << "::"
-
-static const std::string allocator_dir    = "ALLOCATOR_NCB_DIR";
-static const std::string allocator_file   = "ALLOCATOR_NCB_FILE";
-static uint32_t    s_format_version = 0x01; // support future changes to allocator-map file
-static uint32_t    s_serial         = 0x01;
-
-#if 1
-#define CEPHTOH_32 le32toh
-#define CEPHTOH_64 le64toh
-#define HTOCEPH_32 htole32
-#define HTOCEPH_64 htole64
-#else
-// help debug the encode/decode by forcing alien format
-#define CEPHTOH_32 be32toh
-#define CEPHTOH_64 be64toh
-#define HTOCEPH_32 htobe32
-#define HTOCEPH_64 htobe64
-#endif
-
-// 48 Bytes header for on-disk alloator image
-const uint64_t ALLOCATOR_IMAGE_VALID_SIGNATURE = 0x1FACE0FF;
-struct allocator_image_header {
-  uint32_t format_version;	// 0x00
-  uint32_t valid_signature;	// 0x04
-  utime_t  timestamp;		// 0x08
-  uint32_t serial;		// 0x10
-  uint32_t pad[0x7];		// 0x14
-
-  allocator_image_header() {
-    memset((char*)this, 0, sizeof(allocator_image_header));
-  }
-
-  // create header in CEPH format
-  allocator_image_header(utime_t timestamp, uint32_t format_version, uint32_t serial) {
-    this->format_version  = format_version;
-    this->timestamp       = timestamp;
-    this->valid_signature = ALLOCATOR_IMAGE_VALID_SIGNATURE;
-    this->serial          = serial;
-    memset(this->pad, 0, sizeof(this->pad));
-  }
-
-  friend std::ostream& operator<<(std::ostream& out, const allocator_image_header& header) {
-    out << "format_version  = " << header.format_version << std::endl;
-    out << "valid_signature = " << header.valid_signature << "/" << ALLOCATOR_IMAGE_VALID_SIGNATURE << std::endl;
-    out << "timestamp       = " << header.timestamp << std::endl;
-    out << "serial          = " << header.serial << std::endl;
-    for (unsigned i = 0; i < sizeof(header.pad)/sizeof(uint32_t); i++) {
-      if (header.pad[i]) {
-	out << "header.pad[" << i << "] = " << header.pad[i] << std::endl;
-      }
-    }
-    return out;
-  }
-
-  DENC(allocator_image_header, v, p) {
-    denc(v.format_version, p);
-    denc(v.valid_signature, p);
-    denc(v.timestamp.tv.tv_sec, p);
-    denc(v.timestamp.tv.tv_nsec, p);
-    denc(v.serial, p);
-    for (auto& pad: v.pad) {
-      denc(pad, p);
-    }
-  }
-
-
-  int verify(CephContext* cct, const std::string &path) {
-    if (valid_signature == ALLOCATOR_IMAGE_VALID_SIGNATURE) {
-      for (unsigned i = 0; i < (sizeof(pad) / sizeof(uint32_t)); i++) {
-	if (this->pad[i]) {
-	  derr << "Illegal Header - pad[" << i << "]="<< pad[i] << dendl;
-	  return -1;
-	}
-      }
-      return 0;
-    }
-    else {
-      derr << "Illegal Header - signature="<< valid_signature << "(" << ALLOCATOR_IMAGE_VALID_SIGNATURE << ")" << dendl;
-      return -1;
-    }
-  }
-};
-WRITE_CLASS_DENC(allocator_image_header)
-
-// 56 Bytes trailer for on-disk alloator image
-struct allocator_image_trailer {
-  extent_t null_extent;         // 0x00
-
-  uint32_t format_version;	// 0x10
-  uint32_t valid_signature;	// 0x14
-
-  utime_t  timestamp;		// 0x18
-
-  uint32_t serial;		// 0x20
-  uint32_t pad;		// 0x24
-  uint64_t entries_count;	// 0x28
-  uint64_t allocation_size;	// 0x30
-
-  // trailer is created in CEPH format
-  allocator_image_trailer(utime_t timestamp, uint32_t format_version, uint32_t serial, uint64_t entries_count, uint64_t allocation_size) {
-    memset((char*)&(this->null_extent), 0, sizeof(this->null_extent));
-    this->format_version  = format_version;
-    this->valid_signature = ALLOCATOR_IMAGE_VALID_SIGNATURE;
-    this->timestamp       = timestamp;
-    this->serial          = serial;
-    this->pad             = 0;
-    this->entries_count   = entries_count;
-    this->allocation_size = allocation_size;
-  }
-
-  allocator_image_trailer() {
-    memset((char*)this, 0, sizeof(allocator_image_trailer));
-  }
-
-  friend std::ostream& operator<<(std::ostream& out, const allocator_image_trailer& trailer) {
-    if (trailer.null_extent.offset || trailer.null_extent.length) {
-      out << "trailer.null_extent.offset = " << trailer.null_extent.offset << std::endl;
-      out << "trailer.null_extent.length = " << trailer.null_extent.length << std::endl;
-    }
-    out << "format_version  = " << trailer.format_version << std::endl;
-    out << "valid_signature = " << trailer.valid_signature << "/" << ALLOCATOR_IMAGE_VALID_SIGNATURE << std::endl;
-    out << "timestamp       = " << trailer.timestamp << std::endl;
-    out << "serial          = " << trailer.serial << std::endl;
-    if (trailer.pad) {
-      out << "trailer.pad= " << trailer.pad << std::endl;
-    }
-    out << "entries_count   = " << trailer.entries_count   << std::endl;
-    out << "allocation_size = " << trailer.allocation_size << std::endl;
-    return out;
-  }
-
-  int verify(CephContext* cct, const std::string &path, const allocator_image_header *p_header, uint64_t entries_count, uint64_t allocation_size) {
-    if (valid_signature == ALLOCATOR_IMAGE_VALID_SIGNATURE) {
-
-      // trailer must starts with null extents (both fields set to zero) [no need to convert formats for zero)
-      if (null_extent.offset || null_extent.length) {
-	derr << "illegal trailer - null_extent = [" << null_extent.offset << "," << null_extent.length << "]"<< dendl;
-	return -1;
-      }
-
-      if (serial != p_header->serial) {
-	derr << "Illegal trailer: header->serial(" << p_header->serial << ") != trailer->serial(" << serial << ")" << dendl;
-	return -1;
-      }
-
-      if (format_version != p_header->format_version) {
-	derr << "Illegal trailer: header->format_version(" << p_header->format_version
-	     << ") != trailer->format_version(" << format_version << ")" << dendl;
-	return -1;
-      }
-
-      if (timestamp != p_header->timestamp) {
-	derr << "Illegal trailer: header->timestamp(" << p_header->timestamp
-	     << ") != trailer->timestamp(" << timestamp << ")" << dendl;
-	return -1;
-      }
-
-      if (this->entries_count != entries_count) {
-	derr << "Illegal trailer: entries_count(" << entries_count << ") != trailer->entries_count("
-	     << this->entries_count << ")" << dendl;
-	return -1;
-      }
-
-      if (this->allocation_size != allocation_size) {
-	derr << "Illegal trailer: allocation_size(" << allocation_size << ") != trailer->allocation_size("
-	     << this->allocation_size << ")" << dendl;
-	return -1;
-      }
-
-      if (pad) {
-	derr << "Illegal Trailer - pad="<< pad << dendl;
-	return -1;
-      }
-
-      // if arrived here -> trailer is valid !!
-      return 0;
-    } else {
-      derr << "Illegal Trailer - signature="<< valid_signature << "(" << ALLOCATOR_IMAGE_VALID_SIGNATURE << ")" << dendl;
-      return -1;
-    }
-  }
-
-  DENC(allocator_image_trailer, v, p) {
-    denc(v.null_extent.offset, p);
-    denc(v.null_extent.length, p);
-    denc(v.format_version, p);
-    denc(v.valid_signature, p);
-    denc(v.timestamp.tv.tv_sec, p);
-    denc(v.timestamp.tv.tv_nsec, p);
-    denc(v.serial, p);
-    denc(v.pad, p);
-    denc(v.entries_count, p);
-    denc(v.allocation_size, p);
-  }
-};
-WRITE_CLASS_DENC(allocator_image_trailer)
-
-
-//-------------------------------------------------------------------------------------
-// invalidate old allocation file if exists so will go directly to recovery after failure
-// we can safely ignore non-existing file
-int BlueStore::invalidate_allocation_file_on_bluefs()
-{
-  // mark that allocation-file was invalidated and we should destage a new copy whne closing db
-  need_to_destage_allocation_file = true;
-  dout(10) << __func__ << " need_to_destage_allocation_file was set" << dendl;
-
-  BlueFS::FileWriter *p_handle = nullptr;
-  if (!bluefs->dir_exists(allocator_dir)) {
-    dout(5) << "allocator_dir(" << allocator_dir << ") doesn't exist" << dendl;
-    // nothing to do -> return
-    return 0;
-  }
-
-  int ret = bluefs->stat(allocator_dir, allocator_file, nullptr, nullptr);
-  if (ret != 0) {
-    dout(5) << __func__ << " allocator_file(" << allocator_file << ") doesn't exist" << dendl;
-    // nothing to do -> return
-    return 0;
-  }
-
-
-  ret = bluefs->open_for_write(allocator_dir, allocator_file, &p_handle, true);
-  if (ret != 0) {
-    derr << __func__ << "::NCB:: Failed open_for_write with error-code "
-         << ret << dendl;
-    return -1;
-  }
-
-  dout(5) << "invalidate using bluefs->truncate(p_handle, 0)" << dendl;
-  ret = bluefs->truncate(p_handle, 0);
-  if (ret != 0) {
-    derr << __func__ << "::NCB:: Failed truncaste with error-code "
-         << ret << dendl;
-    bluefs->close_writer(p_handle);
-    return -1;
-  }
-
-  bluefs->fsync(p_handle);
-  bluefs->close_writer(p_handle);
-
-  return 0;
-}
-
-//-----------------------------------------------------------------------------------
-int BlueStore::copy_allocator(Allocator* src_alloc, Allocator* dest_alloc, uint64_t* p_num_entries)
-{
-  *p_num_entries = 0;
-  auto count_entries = [&](uint64_t extent_offset, uint64_t extent_length) {
-    (*p_num_entries)++;
-  };
-  src_alloc->foreach(count_entries);
-
-  dout(5) << "count num_entries=" << *p_num_entries << dendl;
-
-  // add 16K extra entries in case new allocation happened
-  (*p_num_entries) += 16*1024;
-  unique_ptr<extent_t[]> arr;
-  try {
-    arr = make_unique<extent_t[]>(*p_num_entries);
-  } catch (std::bad_alloc&) {
-    derr << "****Failed dynamic allocation, num_entries=" << *p_num_entries << dendl;
-    return -1;
-  }
-
-  uint64_t idx         = 0;
-  auto copy_entries = [&](uint64_t extent_offset, uint64_t extent_length) {
-    if (extent_length > 0) {
-      if (idx < *p_num_entries) {
-	arr[idx] = {extent_offset, extent_length};
-      }
-      idx++;
-    }
-    else {
-      derr << "zero length extent!!! offset=" << extent_offset << ", index=" << idx << dendl;
-    }
-  };
-  src_alloc->foreach(copy_entries);
-
-  dout(5) << "copy num_entries=" << idx << dendl;
-  if (idx > *p_num_entries) {
-    derr << "****spillover, num_entries=" << *p_num_entries << ", spillover=" << (idx - *p_num_entries) << dendl;
-    ceph_assert(idx <= *p_num_entries);
-  }
-
-  *p_num_entries = idx;
-
-  for (idx = 0; idx < *p_num_entries; idx++) {
-    const extent_t *p_extent = &arr[idx];
-    dest_alloc->init_add_free(p_extent->offset, p_extent->length);
-  }
-
-  return 0;
-}
-
-//-----------------------------------------------------------------------------------
-static uint32_t flush_extent_buffer_with_crc(BlueFS::FileWriter *p_handle, const char* buffer, const char *p_curr, uint32_t crc)
-{
-  std::ptrdiff_t length = p_curr - buffer;
-  p_handle->append(buffer, length);
-
-  crc = ceph_crc32c(crc, (const uint8_t*)buffer, length);
-  uint32_t encoded_crc = HTOCEPH_32(crc);
-  p_handle->append((byte*)&encoded_crc, sizeof(encoded_crc));
-
-  return crc;
-}
-
-const unsigned MAX_EXTENTS_IN_BUFFER = 4 * 1024; // 4K extents = 64KB of data
-// write the allocator to a flat bluefs file - 4K extents at a time
-//-----------------------------------------------------------------------------------
-int BlueStore::store_allocator(Allocator* src_allocator)
-{
-  // when storing allocations to file we must be sure there is no background compactions
-  // the easiest way to achieve it is to make sure db is closed
-  ceph_assert(db == nullptr);
-  utime_t  start_time = ceph_clock_now();
-  int ret = 0;
-
-  // create dir if doesn't exist already
-  if (!bluefs->dir_exists(allocator_dir) ) {
-    ret = bluefs->mkdir(allocator_dir);
-    if (ret != 0) {
-      derr << "Failed mkdir with error-code " << ret << dendl;
-      return -1;
-    }
-  }
-  bluefs->compact_log();
-  // reuse previous file-allocation if exists
-  ret = bluefs->stat(allocator_dir, allocator_file, nullptr, nullptr);
-  bool overwrite_file = (ret == 0);
-  BlueFS::FileWriter *p_handle = nullptr;
-  ret = bluefs->open_for_write(allocator_dir, allocator_file, &p_handle, overwrite_file);
-  if (ret != 0) {
-    derr <<  __func__ << "Failed open_for_write with error-code " << ret << dendl;
-    return -1;
-  }
-
-  uint64_t file_size = p_handle->file->fnode.size;
-  uint64_t allocated = p_handle->file->fnode.get_allocated();
-  dout(10) << "file_size=" << file_size << ", allocated=" << allocated << dendl;
-
-  bluefs->sync_metadata(false);
-  unique_ptr<Allocator> allocator(clone_allocator_without_bluefs(src_allocator));
-  if (!allocator) {
-    bluefs->close_writer(p_handle);
-    return -1;
-  }
-
-  // store all extents (except for the bluefs extents we removed) in a single flat file
-  utime_t                 timestamp = ceph_clock_now();
-  uint32_t                crc       = -1;
-  {
-    allocator_image_header  header(timestamp, s_format_version, s_serial);
-    bufferlist              header_bl;
-    encode(header, header_bl);
-    crc = header_bl.crc32c(crc);
-    encode(crc, header_bl);
-    p_handle->append(header_bl);
-  }
-
-  crc = -1;					 // reset crc
-  extent_t        buffer[MAX_EXTENTS_IN_BUFFER]; // 64KB
-  extent_t       *p_curr          = buffer;
-  const extent_t *p_end           = buffer + MAX_EXTENTS_IN_BUFFER;
-  uint64_t        extent_count    = 0;
-  uint64_t        allocation_size = 0;
-  auto iterated_allocation = [&](uint64_t extent_offset, uint64_t extent_length) {
-    if (extent_length == 0) {
-      derr <<  __func__ << "" << extent_count << "::[" << extent_offset << "," << extent_length << "]" << dendl;
-      ret = -1;
-      return;
-    }
-    p_curr->offset = HTOCEPH_64(extent_offset);
-    p_curr->length = HTOCEPH_64(extent_length);
-    extent_count++;
-    allocation_size += extent_length;
-    p_curr++;
-
-    if (p_curr == p_end) {
-      crc = flush_extent_buffer_with_crc(p_handle, (const char*)buffer, (const char*)p_curr, crc);
-      p_curr = buffer; // recycle the buffer
-    }
-  };
-  allocator->foreach(iterated_allocation);
-  // if got null extent -> fail the operation
-  if (ret != 0) {
-    derr << "Illegal extent, fail store operation" << dendl;
-    derr << "invalidate using bluefs->truncate(p_handle, 0)" << dendl;
-    bluefs->truncate(p_handle, 0);
-    bluefs->close_writer(p_handle);
-    return -1;
-  }
-
-  // if we got any leftovers -> add crc and append to file
-  if (p_curr > buffer) {
-    crc = flush_extent_buffer_with_crc(p_handle, (const char*)buffer, (const char*)p_curr, crc);
-  }
-
-  {
-    allocator_image_trailer trailer(timestamp, s_format_version, s_serial, extent_count, allocation_size);
-    bufferlist trailer_bl;
-    encode(trailer, trailer_bl);
-    uint32_t crc = -1;
-    crc = trailer_bl.crc32c(crc);
-    encode(crc, trailer_bl);
-    p_handle->append(trailer_bl);
-  }
-
-  bluefs->fsync(p_handle);
-  bluefs->truncate(p_handle, p_handle->pos);
-  bluefs->fsync(p_handle);
-
-  utime_t duration = ceph_clock_now() - start_time;
-  dout(5) <<"WRITE-extent_count=" << extent_count << ", allocation_size=" << allocation_size << ", serial=" << s_serial << dendl;
-  dout(5) <<"p_handle->pos=" << p_handle->pos << " WRITE-duration=" << duration << " seconds" << dendl;
-
-  bluefs->close_writer(p_handle);
-  need_to_destage_allocation_file = false;
-  return 0;
-}
-
-//-----------------------------------------------------------------------------------
-Allocator* BlueStore::create_bitmap_allocator(uint64_t bdev_size) {
-  // create allocator
-  uint64_t alloc_size = min_alloc_size;
-  Allocator* alloc = Allocator::create(cct, "bitmap", bdev_size, alloc_size,
-				       "recovery");
-  if (alloc) {
-    return alloc;
-  } else {
-    derr << "Failed Allocator Creation" << dendl;
-    return nullptr;
-  }
-}
-
-//-----------------------------------------------------------------------------------
-size_t calc_allocator_image_header_size()
-{
-  utime_t                 timestamp = ceph_clock_now();
-  allocator_image_header  header(timestamp, s_format_version, s_serial);
-  bufferlist              header_bl;
-  encode(header, header_bl);
-  uint32_t crc = -1;
-  crc = header_bl.crc32c(crc);
-  encode(crc, header_bl);
-
-  return header_bl.length();
-}
-
-//-----------------------------------------------------------------------------------
-int calc_allocator_image_trailer_size()
-{
-  utime_t                 timestamp       = ceph_clock_now();
-  uint64_t                extent_count    = -1;
-  uint64_t                allocation_size = -1;
-  uint32_t                crc             = -1;
-  bufferlist              trailer_bl;
-  allocator_image_trailer trailer(timestamp, s_format_version, s_serial, extent_count, allocation_size);
-
-  encode(trailer, trailer_bl);
-  crc = trailer_bl.crc32c(crc);
-  encode(crc, trailer_bl);
-  return trailer_bl.length();
-}
-
-//-----------------------------------------------------------------------------------
-int BlueStore::__restore_allocator(Allocator* allocator, uint64_t *num, uint64_t *bytes)
-{
-  if (cct->_conf->bluestore_debug_inject_allocation_from_file_failure > 0) {
-     boost::mt11213b rng(time(NULL));
-    boost::uniform_real<> ur(0, 1);
-    if (ur(rng) < cct->_conf->bluestore_debug_inject_allocation_from_file_failure) {
-      derr << __func__ << " failure injected." << dendl;
-      return -1;
-    }
-  }
-  utime_t start_time = ceph_clock_now();
-  BlueFS::FileReader *p_temp_handle = nullptr;
-  int ret = bluefs->open_for_read(allocator_dir, allocator_file, &p_temp_handle, false);
-  if (ret != 0) {
-    dout(1) << "Failed open_for_read with error-code " << ret << dendl;
-    return -1;
-  }
-  unique_ptr<BlueFS::FileReader> p_handle(p_temp_handle);
-  uint64_t read_alloc_size = 0;
-  uint64_t file_size = p_handle->file->fnode.size;
-  dout(5) << "file_size=" << file_size << ",sizeof(extent_t)=" << sizeof(extent_t) << dendl;
-
-  // make sure we were able to store a valid copy
-  if (file_size == 0) {
-    dout(1) << "No Valid allocation info on disk (empty file)" << dendl;
-    return -1;
-  }
-
-  // first read the header
-  size_t                 offset = 0;
-  allocator_image_header header;
-  int                    header_size = calc_allocator_image_header_size();
-  {
-    bufferlist header_bl,temp_bl;
-    int        read_bytes = bluefs->read(p_handle.get(), offset, header_size, &temp_bl, nullptr);
-    if (read_bytes != header_size) {
-      derr << "Failed bluefs->read() for header::read_bytes=" << read_bytes << ", req_bytes=" << header_size << dendl;
-      return -1;
-    }
-
-    offset += read_bytes;
-
-    header_bl.claim_append(temp_bl);
-    auto p = header_bl.cbegin();
-    decode(header, p);
-    if (header.verify(cct, path) != 0 ) {
-      derr << "header = \n" << header << dendl;
-      return -1;
-    }
-
-    uint32_t crc_calc = -1, crc;
-    crc_calc = header_bl.cbegin().crc32c(p.get_off(), crc_calc); //crc from begin to current pos
-    decode(crc, p);
-    if (crc != crc_calc) {
-      derr << "crc mismatch!!! crc=" << crc << ", crc_calc=" << crc_calc << dendl;
-      derr << "header = \n" << header << dendl;
-      return -1;
-    }
-
-    // increment version for next store
-    s_serial = header.serial + 1;
-  }
-
-  // then read the payload (extents list) using a recycled buffer
-  extent_t        buffer[MAX_EXTENTS_IN_BUFFER]; // 64KB
-  uint32_t        crc                = -1;
-  int             trailer_size       = calc_allocator_image_trailer_size();
-  uint64_t        extent_count       = 0;
-  uint64_t        extents_bytes_left = file_size - (header_size + trailer_size + sizeof(crc));
-  while (extents_bytes_left) {
-    int req_bytes  = std::min(extents_bytes_left, static_cast<uint64_t>(sizeof(buffer)));
-    int read_bytes = bluefs->read(p_handle.get(), offset, req_bytes, nullptr, (char*)buffer);
-    if (read_bytes != req_bytes) {
-      derr << "Failed bluefs->read()::read_bytes=" << read_bytes << ", req_bytes=" << req_bytes << dendl;
-      return -1;
-    }
-
-    offset             += read_bytes;
-    extents_bytes_left -= read_bytes;
-
-    const unsigned  num_extent_in_buffer = read_bytes/sizeof(extent_t);
-    const extent_t *p_end                = buffer + num_extent_in_buffer;
-    for (const extent_t *p_ext = buffer; p_ext < p_end; p_ext++) {
-      uint64_t offset = CEPHTOH_64(p_ext->offset);
-      uint64_t length = CEPHTOH_64(p_ext->length);
-      read_alloc_size += length;
-
-      if (length > 0) {
-	allocator->init_add_free(offset, length);
-	extent_count ++;
-      } else {
-	derr << "extent with zero length at idx=" << extent_count << dendl;
-	return -1;
-      }
-    }
-
-    uint32_t calc_crc = ceph_crc32c(crc, (const uint8_t*)buffer, read_bytes);
-    read_bytes        = bluefs->read(p_handle.get(), offset, sizeof(crc), nullptr, (char*)&crc);
-    if (read_bytes == sizeof(crc) ) {
-      crc     = CEPHTOH_32(crc);
-      if (crc != calc_crc) {
-	derr << "data crc mismatch!!! crc=" << crc << ", calc_crc=" << calc_crc << dendl;
-	derr << "extents_bytes_left=" << extents_bytes_left << ", offset=" << offset << ", extent_count=" << extent_count << dendl;
-	return -1;
-      }
-
-      offset += read_bytes;
-      if (extents_bytes_left) {
-	extents_bytes_left -= read_bytes;
-      }
-    } else {
-      derr << "Failed bluefs->read() for crc::read_bytes=" << read_bytes << ", req_bytes=" << sizeof(crc) << dendl;
-      return -1;
-    }
-
-  }
-
-  // finally, read the trailer and verify it is in good shape and that we got all the extents
-  {
-    bufferlist trailer_bl,temp_bl;
-    int        read_bytes = bluefs->read(p_handle.get(), offset, trailer_size, &temp_bl, nullptr);
-    if (read_bytes != trailer_size) {
-      derr << "Failed bluefs->read() for trailer::read_bytes=" << read_bytes << ", req_bytes=" << trailer_size << dendl;
-      return -1;
-    }
-    offset += read_bytes;
-
-    trailer_bl.claim_append(temp_bl);
-    uint32_t crc_calc = -1;
-    uint32_t crc;
-    allocator_image_trailer trailer;
-    auto p = trailer_bl.cbegin();
-    decode(trailer, p);
-    if (trailer.verify(cct, path, &header, extent_count, read_alloc_size) != 0 ) {
-      derr << "trailer=\n" << trailer << dendl;
-      return -1;
-    }
-
-    crc_calc = trailer_bl.cbegin().crc32c(p.get_off(), crc_calc); //crc from begin to current pos
-    decode(crc, p);
-    if (crc != crc_calc) {
-      derr << "trailer crc mismatch!::crc=" << crc << ", crc_calc=" << crc_calc << dendl;
-      derr << "trailer=\n" << trailer << dendl;
-      return -1;
-    }
-  }
-
-  utime_t duration = ceph_clock_now() - start_time;
-  dout(5) << "READ--extent_count=" << extent_count << ", read_alloc_size=  "
-	    << read_alloc_size << ", file_size=" << file_size << dendl;
-  dout(5) << "READ duration=" << duration << " seconds, s_serial=" << header.serial << dendl;
-  *num   = extent_count;
-  *bytes = read_alloc_size;
-  return 0;
-}
-
-//-----------------------------------------------------------------------------------
-int BlueStore::restore_allocator(Allocator* dest_allocator, uint64_t *num, uint64_t *bytes)
-{
-  utime_t    start = ceph_clock_now();
-  auto temp_allocator = unique_ptr<Allocator>(create_bitmap_allocator(bdev->get_size()));
-  int ret = __restore_allocator(temp_allocator.get(), num, bytes);
-  if (ret != 0) {
-    return ret;
-  }
-
-  uint64_t num_entries = 0;
-  dout(5) << " calling copy_allocator(bitmap_allocator -> shared_alloc.a)" << dendl;
-  copy_allocator(temp_allocator.get(), dest_allocator, &num_entries);
-  utime_t duration = ceph_clock_now() - start;
-  dout(5) << "restored in " << duration << " seconds, num_entries=" << num_entries << dendl;
-  return ret;
-}
-
-//-----------------------------------------------------------------------------------
-void BlueStore::set_allocation_in_simple_bmap(SimpleBitmap* sbmap, uint64_t offset, uint64_t length)
-{
-  dout(30) << __func__ << " 0x" << std::hex
-           << offset << "~" << length
-           << " " << min_alloc_size_mask
-           << dendl;
-  ceph_assert((offset & min_alloc_size_mask) == 0);
-  ceph_assert((length & min_alloc_size_mask) == 0);
-  sbmap->set(offset >> min_alloc_size_order, length >> min_alloc_size_order);
-}
-
-void BlueStore::ExtentDecoderPartial::_consume_new_blob(bool spanning,
-                                                        uint64_t extent_no,
-                                                        uint64_t sbid,
-                                                        BlobRef b)
-{
-  [[maybe_unused]] auto cct = store.cct;
-  ceph_assert(per_pool_statfs);
-  ceph_assert(oid != ghobject_t());
-
-  auto &blob = b->get_blob();
-  if(spanning) {
-    dout(20) << __func__ << " " << spanning << " " << b->id << dendl;
-    ceph_assert(b->id >= 0);
-    spanning_blobs[b->id] = b;
-    ++stats.spanning_blob_count;
-  } else {
-    dout(20) << __func__ << " " << spanning << " " << extent_no << dendl;
-    blobs[extent_no] = b;
-  }
-  bool compressed = blob.is_compressed();
-  if (!blob.is_shared()) {
-    for (auto& pe : blob.get_extents()) {
-      if (pe.offset == bluestore_pextent_t::INVALID_OFFSET) {
-        ++stats.skipped_illegal_extent;
-        continue;
-      }
-      store.set_allocation_in_simple_bmap(&sbmap, pe.offset, pe.length);
-
-      per_pool_statfs->allocated() += pe.length;
-      if (compressed) {
-        per_pool_statfs->compressed_allocated() += pe.length;
-      }
-    }
-    if (compressed) {
-      per_pool_statfs->compressed() +=
-        blob.get_compressed_payload_length();
-      ++stats.compressed_blob_count;
-    }
-  } else {
-    auto it = sb_info.find(sbid);
-    if (it == sb_info.end()) {
-      derr << __func__ << " shared blob not found:" << sbid
-           << dendl;
-    }
-    auto &sbi = *it;
-    auto pool_id = oid.hobj.get_logical_pool();
-    if (sbi.pool_id == sb_info_t::INVALID_POOL_ID) {
-      sbi.pool_id = pool_id;
-      size_t alloc_delta = sbi.allocated_chunks << min_alloc_size_order;
-      per_pool_statfs->allocated() += alloc_delta;
-      if (compressed) {
-        per_pool_statfs->compressed_allocated() += alloc_delta;
-        ++stats.compressed_blob_count;
-      }
-    }
-    if (compressed) {
-      per_pool_statfs->compressed() +=
-        blob.get_compressed_payload_length();
-    }
-  }
-}
-
-void BlueStore::ExtentDecoderPartial::consume_blobid(Extent* le,
-                                                     bool spanning,
-                                                     uint64_t blobid)
-{
-  [[maybe_unused]] auto cct = store.cct;
-  dout(20) << __func__ << " " << spanning << " " << blobid << dendl;
-  auto &map = spanning ? spanning_blobs : blobs;
-  auto it = map.find(blobid);
-  ceph_assert(it != map.end());
-  per_pool_statfs->stored() += le->length;
-  if (it->second->get_blob().is_compressed()) {
-    per_pool_statfs->compressed_original() += le->length;
-  }
-}
-
-void BlueStore::ExtentDecoderPartial::consume_blob(Extent* le,
-                                                   uint64_t extent_no,
-                                                   uint64_t sbid,
-                                                   BlobRef b)
-{
-  _consume_new_blob(false, extent_no, sbid, b);
-  per_pool_statfs->stored() += le->length;
-  if (b->get_blob().is_compressed()) {
-    per_pool_statfs->compressed_original() += le->length;
-  }
-}
-
-void BlueStore::ExtentDecoderPartial::consume_spanning_blob(uint64_t sbid,
-                                                            BlobRef b)
-{
-  _consume_new_blob(true, 0/*doesn't matter*/, sbid, b);
-}
-
-void BlueStore::ExtentDecoderPartial::reset(const ghobject_t _oid,
-                                            volatile_statfs* _per_pool_statfs)
-{
-  oid = _oid;
-  per_pool_statfs = _per_pool_statfs;
-  blob_map_t empty;
-  blob_map_t empty2;
-  std::swap(blobs, empty);
-  std::swap(spanning_blobs, empty2);
-}
-
-int BlueStore::read_allocation_from_onodes(SimpleBitmap *sbmap, read_alloc_stats_t& stats)
-{
-  sb_info_space_efficient_map_t sb_info;
-  // iterate over all shared blobs
-  auto it = db->get_iterator(PREFIX_SHARED_BLOB, KeyValueDB::ITERATOR_NOCACHE);
-  if (!it) {
-    derr << "failed getting shared blob's iterator" << dendl;
-    return -ENOENT;
-  }
-  if (it) {
-    for (it->lower_bound(string()); it->valid(); it->next()) {
-      const auto& key = it->key();
-      dout(20) << __func__ << " decode sb " << pretty_binary_string(key) << dendl;
-      uint64_t sbid = 0;
-      if (get_key_shared_blob(key, &sbid) != 0) {
-	derr << __func__ << " bad shared blob key '" << pretty_binary_string(key)
-	     << "'" << dendl;
-      }
-      bluestore_shared_blob_t shared_blob(sbid);
-      bufferlist bl = it->value();
-      auto blp = bl.cbegin();
-      try {
-        decode(shared_blob, blp);
-      }
-      catch (ceph::buffer::error& e) {
-	derr << __func__ << " failed to decode Shared Blob"
-	     << pretty_binary_string(key) << dendl;
-	continue;
-      }
-      dout(20) << __func__ << "  " << shared_blob << dendl;
-      uint64_t allocated = 0;
-      for (auto& r : shared_blob.ref_map.ref_map) {
-        ceph_assert(r.first != bluestore_pextent_t::INVALID_OFFSET);
-        set_allocation_in_simple_bmap(sbmap, r.first, r.second.length);
-        allocated += r.second.length;
-      }
-      auto &sbi = sb_info.add_or_adopt(sbid);
-      ceph_assert(p2phase(allocated, min_alloc_size) == 0);
-      sbi.allocated_chunks += (allocated >> min_alloc_size_order);
-      ++stats.shared_blob_count;
-    }
-  }
-
-  it = db->get_iterator(PREFIX_OBJ, KeyValueDB::ITERATOR_NOCACHE);
-  if (!it) {
-    derr << "failed getting onode's iterator" << dendl;
-    return -ENOENT;
-  }
-
-  uint64_t            kv_count       = 0;
-  uint64_t            count_interval = 1'000'000;
-  ExtentDecoderPartial edecoder(*this,
-                                stats,
-                                *sbmap,
-                                sb_info,
-                                min_alloc_size_order);
-
-  // iterate over all ONodes stored in RocksDB
-  for (it->lower_bound(string()); it->valid(); it->next(), kv_count++) {
-    // trace an even after every million processed objects (typically every 5-10 seconds)
-    if (kv_count && (kv_count % count_interval == 0) ) {
-      dout(5) << __func__ << " processed objects count = " << kv_count << dendl;
-    }
-
-    auto key = it->key();
-    auto okey = key;
-    dout(20) << __func__ << " decode onode " << pretty_binary_string(key) << dendl;
-    ghobject_t oid;
-    if (!is_extent_shard_key(it->key())) {
-      int r = get_key_object(okey, &oid);
-      if (r != 0) {
-        derr << __func__ << " failed to decode onode key = "
-             << pretty_binary_string(okey) << dendl;
-        return -EIO;
-      }
-      edecoder.reset(oid,
-        &stats.actual_pool_vstatfs[oid.hobj.get_logical_pool()]);
-      Onode dummy_on(cct);
-      Onode::decode_raw(&dummy_on,
-        it->value(),
-        edecoder);
-      ++stats.onode_count;
-    } else {
-      uint32_t offset;
-      int r = get_key_extent_shard(key, &okey, &offset);
-      if (r != 0) {
-        derr << __func__ << " failed to decode onode extent key = "
-             << pretty_binary_string(key) << dendl;
-        return -EIO;
-      }
-      r = get_key_object(okey, &oid);
-      if (r != 0) {
-        derr << __func__
-             << " failed to decode onode key= " << pretty_binary_string(okey)
-             << " from extent key= " << pretty_binary_string(key)
-             << dendl;
-        return -EIO;
-      }
-      ceph_assert(oid == edecoder.get_oid());
-      edecoder.decode_some(it->value(), nullptr);
-      ++stats.shard_count;
-    }
-  }
-
-  std::lock_guard l(vstatfs_lock);
-  store_statfs_t s;
-  osd_pools.clear();
-  for (auto& p : stats.actual_pool_vstatfs) {
-    if (per_pool_stat_collection) {
-      osd_pools[p.first] = p.second;
-    }
-    stats.actual_store_vstatfs += p.second;
-    p.second.publish(&s);
-    dout(5) << __func__ << " recovered pool "
-            << std::hex
-            << p.first << "->" << s
-            << std::dec
-            << " per-pool:" << per_pool_stat_collection
-            << dendl;
-  }
-  vstatfs = stats.actual_store_vstatfs;
-  vstatfs.publish(&s);
-  dout(5) << __func__ << " recovered " << s
-          << dendl;
-  return 0;
-}
-
-//---------------------------------------------------------
-int BlueStore::reconstruct_allocations(SimpleBitmap *sbmap, read_alloc_stats_t &stats)
-{
-  // first set space used by superblock
-  auto super_length = std::max<uint64_t>(min_alloc_size, DB_SUPER_RESERVED);
-  set_allocation_in_simple_bmap(sbmap, 0, super_length);
-  stats.extent_count++;
-
-  // then set all space taken by Objects
-  int ret = read_allocation_from_onodes(sbmap, stats);
-  if (ret < 0) {
-    derr << "failed read_allocation_from_onodes()" << dendl;
-    return ret;
-  }
-
-  return 0;
-}
-
-//-----------------------------------------------------------------------------------
-static void copy_simple_bitmap_to_allocator(SimpleBitmap* sbmap, Allocator* dest_alloc, uint64_t alloc_size)
-{
-  int alloc_size_shift = std::countr_zero(alloc_size);
-  uint64_t offset = 0;
-  extent_t ext    = sbmap->get_next_clr_extent(offset);
-  while (ext.length != 0) {
-    dest_alloc->init_add_free(ext.offset << alloc_size_shift, ext.length << alloc_size_shift);
-    offset = ext.offset + ext.length;
-    ext = sbmap->get_next_clr_extent(offset);
-  }
-}
-
-//---------------------------------------------------------
-int BlueStore::read_allocation_from_drive_on_startup()
-{
-  int ret = 0;
-
-  ret = _open_collections();
-  if (ret < 0) {
-    return ret;
-  }
-  auto shutdown_cache = make_scope_guard([&] {
-    _shutdown_cache();
-  });
-
-  utime_t            start = ceph_clock_now();
-  read_alloc_stats_t stats = {};
-  SimpleBitmap sbmap(cct, (bdev->get_size()/ min_alloc_size));
-  ret = reconstruct_allocations(&sbmap, stats);
-  if (ret != 0) {
-    return ret;
-  }
-
-  copy_simple_bitmap_to_allocator(&sbmap, alloc, min_alloc_size);
-
-  utime_t duration = ceph_clock_now() - start;
-  dout(1) << "::Allocation Recovery was completed in " << duration << " seconds, extent_count=" << stats.extent_count << dendl;
-  return ret;
-}
-
-
-
-
-// Only used for debugging purposes - we build a secondary allocator from the Onodes and compare it to the existing one
-// Not meant to be run by customers
-#ifdef CEPH_BLUESTORE_TOOL_RESTORE_ALLOCATION
-
-//---------------------------------------------------------
-int cmpfunc (const void * a, const void * b)
-{
-  if ( ((extent_t*)a)->offset > ((extent_t*)b)->offset ) {
-    return 1;
-  }
-  else if( ((extent_t*)a)->offset < ((extent_t*)b)->offset ) {
-    return -1;
-  }
-  else {
-    return 0;
-  }
-}
-
-// compare the allocator built from Onodes with the system allocator (CF-B)
-//---------------------------------------------------------
-int BlueStore::compare_allocators(Allocator* alloc1, Allocator* alloc2, uint64_t req_extent_count, uint64_t memory_target)
-{
-  uint64_t allocation_size = std::min((req_extent_count) * sizeof(extent_t), memory_target / 3);
-  uint64_t extent_count    = allocation_size/sizeof(extent_t);
-  dout(5) << "req_extent_count=" << req_extent_count << ", granted extent_count="<< extent_count << dendl;
-
-  unique_ptr<extent_t[]> arr1;
-  unique_ptr<extent_t[]> arr2;
-  try {
-    arr1 = make_unique<extent_t[]>(extent_count);
-    arr2 = make_unique<extent_t[]>(extent_count);
-  } catch (std::bad_alloc&) {
-    derr << "****Failed dynamic allocation, extent_count=" << extent_count << dendl;
-    return -1;
-  }
-
-  // copy the extents from the allocators into simple array and then compare them
-  uint64_t size1 = 0, size2 = 0;
-  uint64_t idx1  = 0, idx2  = 0;
-  auto iterated_mapper1 = [&](uint64_t offset, uint64_t length) {
-    size1 += length;
-    if (idx1 < extent_count) {
-      arr1[idx1++] = {offset, length};
-    }
-    else if (idx1 == extent_count) {
-      derr << "(2)compare_allocators:: spillover"  << dendl;
-      idx1 ++;
-    }
-
-  };
-
-  auto iterated_mapper2 = [&](uint64_t offset, uint64_t length) {
-    size2 += length;
-    if (idx2 < extent_count) {
-      arr2[idx2++] = {offset, length};
-    }
-    else if (idx2 == extent_count) {
-      derr << "(2)compare_allocators:: spillover"  << dendl;
-      idx2 ++;
-    }
-  };
-
-  alloc1->foreach(iterated_mapper1);
-  alloc2->foreach(iterated_mapper2);
-
-  qsort(arr1.get(), std::min(idx1, extent_count), sizeof(extent_t), cmpfunc);
-  qsort(arr2.get(), std::min(idx2, extent_count), sizeof(extent_t), cmpfunc);
-
-  if (idx1 == idx2) {
-    idx1 = idx2 = std::min(idx1, extent_count);
-    if (memcmp(arr1.get(), arr2.get(), sizeof(extent_t) * idx2) == 0) {
-      return 0;
-    }
-    derr << "Failed memcmp(arr1, arr2, sizeof(extent_t)*idx2)"  << dendl;
-    for (uint64_t i = 0; i < idx1; i++) {
-      if (memcmp(arr1.get()+i, arr2.get()+i, sizeof(extent_t)) != 0) {
-	derr << "!!!![" << i << "] arr1::<" << arr1[i].offset << "," << arr1[i].length << ">" << dendl;
-	derr << "!!!![" << i << "] arr2::<" << arr2[i].offset << "," << arr2[i].length << ">" << dendl;
-	return -1;
-      }
-    }
-    return 0;
-  } else {
-    derr << "mismatch:: idx1=" << idx1 << " idx2=" << idx2 << dendl;
-    return -1;
-  }
-}
-
-//---------------------------------------------------------
-int BlueStore::add_existing_bluefs_allocation(Allocator* allocator, read_alloc_stats_t &stats)
-{
-  // then add space used by bluefs to store rocksdb
-  unsigned extent_count = 0;
-  if (bluefs) {
-    bluefs->foreach_block_extents(
-      bluefs_layout.shared_bdev,
-      [&](uint64_t start, uint32_t len) {
-        allocator->init_rm_free(start, len);
-        stats.extent_count++;
-      }
-    );
-  }
-
-  dout(5) << "bluefs extent_count=" << extent_count << dendl;
-  return 0;
-}
-
-//---------------------------------------------------------
-int BlueStore::read_allocation_from_drive_for_bluestore_tool()
-{
-  dout(5) << __func__ << dendl;
-  int ret = 0;
-  uint64_t memory_target = cct->_conf.get_val<Option::size_t>("osd_memory_target");
-  ret = _open_db_and_around(true, false);
-  if (ret < 0) {
-    return ret;
-  }
-
-  ret = _open_collections();
-  if (ret < 0) {
-    _close_db_and_around();
-    return ret;
-  }
-
-  utime_t            duration;
-  read_alloc_stats_t stats = {};
-  utime_t            start = ceph_clock_now();
-
-  auto shutdown_cache = make_scope_guard([&] {
-    dout(1) << "Allocation Recovery was completed in " << duration
-	    << " seconds; insert_count=" << stats.insert_count
-	    << "; extent_count=" << stats.extent_count << dendl;
-    _shutdown_cache();
-    _close_db_and_around();
-  });
-
-  {
-    auto allocator = unique_ptr<Allocator>(create_bitmap_allocator(bdev->get_size()));
-    //reconstruct allocations into a temp simple-bitmap and copy into allocator
-    {
-      SimpleBitmap sbmap(cct, (bdev->get_size()/ min_alloc_size));
-      ret = reconstruct_allocations(&sbmap, stats);
-      if (ret != 0) {
-	return ret;
-      }
-      copy_simple_bitmap_to_allocator(&sbmap, allocator.get(), min_alloc_size);
-    }
-
-    // add allocation space used by the bluefs itself
-    ret = add_existing_bluefs_allocation(allocator.get(), stats);
-    if (ret < 0) {
-      return ret;
-    }
-
-    duration = ceph_clock_now() - start;
-    stats.insert_count = 0;
-    auto count_entries = [&](uint64_t extent_offset, uint64_t extent_length) {
-      stats.insert_count++;
-    };
-    allocator->foreach(count_entries);
-    ret = compare_allocators(allocator.get(), alloc, stats.insert_count, memory_target);
-    if (ret == 0) {
-      dout(5) << "Allocator drive - file integrity check OK" << dendl;
-    } else {
-      derr << "FAILURE. Allocator from file and allocator from metadata differ::ret=" << ret << dendl;
-    }
-  }
-
-  dout(1) << stats << dendl;
-  return ret;
-}
-
-//---------------------------------------------------------
-Allocator* BlueStore::clone_allocator_without_bluefs(Allocator *src_allocator)
-{
-  uint64_t   bdev_size = bdev->get_size();
-  Allocator* allocator = create_bitmap_allocator(bdev_size);
-  if (allocator) {
-    dout(5) << "bitmap-allocator=" << allocator << dendl;
-  } else {
-    derr << "****failed create_bitmap_allocator()" << dendl;
-    return nullptr;
-  }
-
-  uint64_t num_entries = 0;
-  copy_allocator(src_allocator, allocator, &num_entries);
-
-  // BlueFS stores its internal allocation outside RocksDB (FM) so we should not destage them to the allcoator-file
-  // we are going to hide bluefs allocation during allocator-destage as they are stored elsewhere
-  {
-    bluefs->foreach_block_extents(
-      bluefs_layout.shared_bdev,
-      [&] (uint64_t start, uint32_t len) {
-        allocator->init_add_free(start, len);
-      }
-    );
-  }
-
-  return allocator;
-}
-
-//---------------------------------------------------------
-static void clear_allocation_objects_from_rocksdb(KeyValueDB *db, CephContext *cct, const std::string &path)
-{
-  dout(5) << "t->rmkeys_by_prefix(PREFIX_ALLOC_BITMAP)" << dendl;
-  KeyValueDB::Transaction t = db->get_transaction();
-  t->rmkeys_by_prefix(PREFIX_ALLOC_BITMAP);
-  db->submit_transaction_sync(t);
-}
-
-//---------------------------------------------------------
-void BlueStore::copy_allocator_content_to_fm(Allocator *allocator, FreelistManager *real_fm)
-{
-  unsigned max_txn = 1024;
-  dout(5) << "max_transaction_submit=" << max_txn << dendl;
-  uint64_t size = 0, idx = 0;
-  KeyValueDB::Transaction txn = db->get_transaction();
-  auto iterated_insert = [&](uint64_t offset, uint64_t length) {
-    size += length;
-    real_fm->release(offset, length, txn);
-    if ((++idx % max_txn) == 0) {
-      db->submit_transaction_sync(txn);
-      txn = db->get_transaction();
-    }
-  };
-  allocator->foreach(iterated_insert);
-  if (idx % max_txn != 0) {
-    db->submit_transaction_sync(txn);
-  }
-  dout(5) << "size=" << size << ", num extents=" << idx  << dendl;
-}
-
-//---------------------------------------------------------
-Allocator* BlueStore::initialize_allocator_from_freelist(FreelistManager *real_fm)
-{
-  dout(5) << "real_fm->enumerate_next" << dendl;
-  Allocator* allocator2 = create_bitmap_allocator(bdev->get_size());
-  if (allocator2) {
-    dout(5) << "bitmap-allocator=" << allocator2 << dendl;
-  } else {
-    return nullptr;
-  }
-
-  uint64_t size2 = 0, idx2 = 0;
-  real_fm->enumerate_reset();
-  uint64_t offset, length;
-  while (real_fm->enumerate_next(db, &offset, &length)) {
-    allocator2->init_add_free(offset, length);
-    ++idx2;
-    size2 += length;
-  }
-  real_fm->enumerate_reset();
-
-  dout(5) << "size2=" << size2 << ", num2=" << idx2 << dendl;
-  return allocator2;
-}
-
-//---------------------------------------------------------
-// close the active fm and open it in a new mode like makefs()
-// but make sure to mark the full device space as allocated
-// later we will mark all exetents from the allocator as free
-int BlueStore::reset_fm_for_restore()
-{
-  dout(5) << "<<==>> fm->clear_null_manager()" << dendl;
-  fm->shutdown();
-  delete fm;
-  fm = nullptr;
-  freelist_type = "bitmap";
-  KeyValueDB::Transaction t = db->get_transaction();
-  // call _open_fm() with fm_restore set to TRUE
-  // this will mark the full device space as allocated (and not just the reserved space)
-  _open_fm(t, true, true, true);
-  if (fm == nullptr) {
-    derr << "Failed _open_fm()" << dendl;
-    return -1;
-  }
-  db->submit_transaction_sync(t);
-  ceph_assert(!fm->is_null_manager());
-  dout(5) << "fm was reactivated in full mode" << dendl;
-  return 0;
-}
-
-
-//---------------------------------------------------------
-// create a temp allocator filled with allocation state from the fm
-// and compare it to the base allocator passed in
-int BlueStore::verify_rocksdb_allocations(Allocator *allocator)
-{
-  dout(5) << "verify that alloc content is identical to FM" << dendl;
-  // initialize from freelist
-  Allocator* temp_allocator = initialize_allocator_from_freelist(fm);
-  if (temp_allocator == nullptr) {
-    return -1;
-  }
-
-  uint64_t insert_count = 0;
-  auto count_entries = [&](uint64_t extent_offset, uint64_t extent_length) {
-    insert_count++;
-  };
-  temp_allocator->foreach(count_entries);
-  uint64_t memory_target = cct->_conf.get_val<Option::size_t>("osd_memory_target");
-  int ret = compare_allocators(allocator, temp_allocator, insert_count, memory_target);
-
-  delete temp_allocator;
-
-  if (ret == 0) {
-    dout(5) << "SUCCESS!!! compare(allocator, temp_allocator)" << dendl;
-    return 0;
-  } else {
-    derr << "**** FAILURE compare(allocator, temp_allocator)::ret=" << ret << dendl;
-    return -1;
-  }
-}
-
-//---------------------------------------------------------
-int BlueStore::db_cleanup(int ret)
-{
-  _shutdown_cache();
-  _close_db_and_around();
-  return ret;
-}
-
-//---------------------------------------------------------
-// convert back the system from null-allocator to using rocksdb to store allocation
-int BlueStore::push_allocation_to_rocksdb()
-{
-  if (cct->_conf->bluestore_allocation_from_file) {
-    derr << "cct->_conf->bluestore_allocation_from_file must be cleared first" << dendl;
-    derr << "please change default to false in ceph.conf file>" << dendl;
-    return -1;
-  }
-
-  dout(5) << "calling open_db_and_around() in read/write mode" << dendl;
-  int ret = _open_db_and_around(false);
-  if (ret < 0) {
-    return ret;
-  }
-
-  if (!fm->is_null_manager()) {
-    derr << "This is not a NULL-MANAGER -> nothing to do..." << dendl;
-    return db_cleanup(0);
-  }
-
-  // start by creating a clone copy of the shared-allocator
-  unique_ptr<Allocator> allocator(clone_allocator_without_bluefs(alloc));
-  if (!allocator) {
-    return db_cleanup(-1);
-  }
-
-  // remove all objects of PREFIX_ALLOC_BITMAP from RocksDB to guarantee a clean start
-  clear_allocation_objects_from_rocksdb(db, cct, path);
-
-  // then open fm in new mode with the full devie marked as alloctaed
-  if (reset_fm_for_restore() != 0) {
-    return db_cleanup(-1);
-  }
-
-  // push the free-space from the allocator (shared-alloc without bfs) to rocksdb
-  copy_allocator_content_to_fm(allocator.get(), fm);
-
-  // compare the allocator info with the info stored in the fm/rocksdb
-  if (verify_rocksdb_allocations(allocator.get()) == 0) {
-    // all is good -> we can commit to rocksdb allocator
-    commit_to_real_manager();
-  } else {
-    return db_cleanup(-1);
-  }
-
-  // can't be too paranoid :-)
-  dout(5) << "Running full scale verification..." << dendl;
-  // close db/fm/allocator and start fresh
-  db_cleanup(0);
-  dout(5) << "calling open_db_and_around() in read-only mode" << dendl;
-  ret = _open_db_and_around(true);
-  if (ret < 0) {
-    return db_cleanup(ret);
-  }
-  ceph_assert(!fm->is_null_manager());
-  ceph_assert(verify_rocksdb_allocations(allocator.get()) == 0);
-
-  return db_cleanup(ret);
-}
-
-#endif // CEPH_BLUESTORE_TOOL_RESTORE_ALLOCATION
-
-//-------------------------------------------------------------------------------------
-int BlueStore::commit_freelist_type()
-{
-  // When freelist_type to "bitmap" we will store allocation in RocksDB
-  // When allocation-info is stored in a single file we set freelist_type to "null"
-  // This will direct the startup code to read allocation from file and not RocksDB
-  KeyValueDB::Transaction t = db->get_transaction();
-  if (t == nullptr) {
-    derr << "db->get_transaction() failed!!!" << dendl;
-    return -1;
-  }
-
-  bufferlist bl;
-  bl.append(freelist_type);
-  t->set(PREFIX_SUPER, "freelist_type", bl);
-
-  int ret = db->submit_transaction_sync(t);
-  if (ret != 0) {
-    derr << "Failed db->submit_transaction_sync(t)" << dendl;
-  }
-  return ret;
-}
-
-//-------------------------------------------------------------------------------------
-int BlueStore::commit_to_null_manager()
-{
-  dout(5) << __func__ << " Set FreelistManager to NULL FM..." << dendl;
-  fm->set_null_manager();
-  freelist_type = "null";
-#if 1
-  return commit_freelist_type();
-#else
-  // should check how long this step take on a big configuration as deletes are expensive
-  if (commit_freelist_type() == 0) {
-    // remove all objects of PREFIX_ALLOC_BITMAP from RocksDB to guarantee a clean start
-    clear_allocation_objects_from_rocksdb(db, cct, path);
-  }
-#endif
-}
-
-
-//-------------------------------------------------------------------------------------
-int BlueStore::commit_to_real_manager()
-{
-  dout(5) << "Set FreelistManager to Real FM..." << dendl;
-  ceph_assert(!fm->is_null_manager());
-  freelist_type = "bitmap";
-  int ret = commit_freelist_type();
-  if (ret == 0) {
-    //remove the allocation_file
-    invalidate_allocation_file_on_bluefs();
-    ret = bluefs->unlink(allocator_dir, allocator_file);
-    bluefs->sync_metadata(false);
-    if (ret == 0) {
-      dout(5) << "Remove Allocation File successfully" << dendl;
-    }
-    else {
-      derr << "Remove Allocation File ret_code=" << ret << dendl;
-    }
-  }
-
-  return ret;
-}
-
-//================================================================================================================
-//================================================================================================================

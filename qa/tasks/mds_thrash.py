@@ -9,6 +9,7 @@ import time
 
 from gevent import sleep
 from teuthology import misc as teuthology
+from teuthology.orchestra.daemon.cephadmunit import CephadmUnit
 
 from tasks import ceph_manager
 from tasks.cephfs.filesystem import MDSCluster, Filesystem, FSMissing
@@ -174,7 +175,17 @@ class MDSThrasher(ThrasherGreenlet):
             remote.console.power_on()
             self.manager.make_admin_daemon_dir(self.ctx, remote)
         args = []
-        self.ctx.daemons.get_daemon('mds', mds).restart(*args)
+        daemon = self.ctx.daemons.get_daemon('mds', mds)
+        if isinstance(daemon, CephadmUnit):
+            # every start counts against the systemd unit's start rate
+            # limit (StartLimitBurst), which thrashing soon exhausts. This
+            # fails if systemd has unloaded the stopped unit, which also
+            # drops the count.
+            unit = f'ceph-{daemon.fsid}@mds.{mds}'
+            self.log(f'resetting systemd start limit for {unit}')
+            daemon.remote.run(args=['sudo', 'systemctl', 'reset-failed', unit],
+                              check_status=False)
+        daemon.restart(*args)
 
     def wait_for_stable(self, rank = None, gid = None):
         self.log('waiting for mds cluster to stabilize...')
@@ -230,7 +241,7 @@ class MDSThrasher(ThrasherGreenlet):
         while not self.is_stopped:
             delay = self.max_thrash_delay
             if self.randomize:
-                delay = random.randrange(0.0, self.max_thrash_delay)
+                delay = random.uniform(0.0, self.max_thrash_delay)
 
             if delay > 0.0:
                 self.log('waiting for {delay} secs before thrashing'.format(delay=delay))
@@ -307,7 +318,7 @@ class MDSThrasher(ThrasherGreenlet):
                 # standby
                 delay = self.max_revive_delay
                 if self.randomize:
-                    delay = random.randrange(0.0, self.max_revive_delay)
+                    delay = random.uniform(0.0, self.max_revive_delay)
 
                 self.log('waiting for {delay} secs before reviving {label}'.format(
                     delay=delay, label=label))
@@ -334,17 +345,17 @@ class MDSThrasher(ThrasherGreenlet):
              # don't do replay thrashing right now
 #            for info in status.get_replays(self.fs.id):
 #                # this might race with replay -> active transition...
-#                if status['state'] == 'up:replay' and random.randrange(0.0, 1.0) < self.thrash_in_replay:
+#                if status['state'] == 'up:replay' and random.uniform(0.0, 1.0) < self.thrash_in_replay:
 #                    delay = self.max_replay_thrash_delay
 #                    if self.randomize:
-#                        delay = random.randrange(0.0, self.max_replay_thrash_delay)
+#                        delay = random.uniform(0.0, self.max_replay_thrash_delay)
 #                sleep(delay)
 #                self.log('kill replaying mds.{id}'.format(id=self.to_kill))
 #                self.kill_mds(self.to_kill)
 #
 #                delay = self.max_revive_delay
 #                if self.randomize:
-#                    delay = random.randrange(0.0, self.max_revive_delay)
+#                    delay = random.uniform(0.0, self.max_revive_delay)
 #
 #                self.log('waiting for {delay} secs before reviving mds.{id}'.format(
 #                    delay=delay, id=self.to_kill))

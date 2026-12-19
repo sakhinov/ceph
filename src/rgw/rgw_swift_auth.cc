@@ -1,8 +1,9 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab ft=cpp
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
 #include <array>
 #include <algorithm>
+#include <span>
 #include <string_view>
 
 #include <boost/container/static_vector.hpp>
@@ -16,10 +17,10 @@
 #include "common/Clock.h"
 
 #include "include/random.h"
+#include "include/timegm.h"
 
 #include "rgw_client_io.h"
 #include "rgw_http_client.h"
-#include "rgw_sal_rados.h"
 #include "include/str_list.h"
 
 #define dout_context g_ceph_context
@@ -177,6 +178,7 @@ bool TempURLEngine::is_disallowed_header_present(const req_info& info) const
 {
   static const auto headers = {
     "HTTP_X_OBJECT_MANIFEST",
+    "HTTP_X_COPY_FROM",
   };
 
   return std::any_of(std::begin(headers), std::end(headers),
@@ -472,14 +474,13 @@ ExternalTokenEngine::authenticate(const DoutPrefixProvider* dpp,
   }
 
   auth_url.append("token");
-  char url_buf[auth_url.size() + 1 + token.length() + 1];
-  sprintf(url_buf, "%s/%s", auth_url.c_str(), token.c_str());
+  auto url_buf = fmt::format("{}/{}", auth_url, token);
 
   RGWHTTPHeadersCollector validator(cct, "GET", url_buf, { "X-Auth-Groups", "X-Auth-Ttl" });
 
   ldpp_dout(dpp, 10) << "rgw_swift_validate_token url=" << url_buf << dendl;
 
-  int ret = validator.process(y);
+  int ret = validator.process(dpp, y);
   if (ret < 0) {
     throw ret;
   }
@@ -522,9 +523,9 @@ ExternalTokenEngine::authenticate(const DoutPrefixProvider* dpp,
   }
 
   auto apl = apl_factory->create_apl_local(
-      cct, s, user->get_info(), std::move(account),
+      cct, s, std::move(user), std::move(account),
       std::move(policies), extract_swift_subuser(swift_user),
-      std::nullopt, LocalApplier::NO_ACCESS_KEY);
+      std::nullopt, LocalApplier::NO_ACCESS_KEY, false /* is_impersonating */);
   return result_t::grant(std::move(apl));
 }
 
@@ -541,8 +542,9 @@ static int build_token(const string& swift_user,
 
   bufferptr p(CEPH_CRYPTO_HMACSHA1_DIGESTSIZE);
 
-  char buf[bl.length() * 2 + 1];
-  buf_to_hex((const unsigned char *)bl.c_str(), bl.length(), buf);
+  std::string buf;
+  buf.reserve(bl.length() * 2);
+  buf_to_hex(std::span{bl.c_str(), bl.length()}, std::back_inserter(buf));
   dout(20) << "build_token token=" << buf << dendl;
 
   char k[CEPH_CRYPTO_HMACSHA1_DIGESTSIZE];
@@ -675,19 +677,21 @@ SignedTokenEngine::authenticate(const DoutPrefixProvider* dpp,
 
   if (memcmp(local_tok_bl.c_str(), tok_bl.c_str(),
              local_tok_bl.length()) != 0) {
-    char buf[local_tok_bl.length() * 2 + 1];
+    std::string buf;
+    buf.reserve(local_tok_bl.length() * 2);
 
-    buf_to_hex(reinterpret_cast<const unsigned char *>(local_tok_bl.c_str()),
-               local_tok_bl.length(), buf);
+    buf_to_hex(
+        std::span{local_tok_bl.c_str(), local_tok_bl.length()},
+        std::back_inserter(buf));
 
     ldpp_dout(dpp, 0) << "NOTICE: tokens mismatch tok=" << buf << dendl;
     return result_t::deny(-EPERM);
   }
 
   auto apl = apl_factory->create_apl_local(
-      cct, s, user->get_info(), std::move(account),
+      cct, s, std::move(user), std::move(account),
       std::move(policies), extract_swift_subuser(swift_user),
-      std::nullopt, LocalApplier::NO_ACCESS_KEY);
+      std::nullopt, LocalApplier::NO_ACCESS_KEY, false /* is_impersonating */);
   return result_t::grant(std::move(apl));
 }
 
@@ -800,12 +804,12 @@ void RGW_SWIFT_Auth_Get::execute(optional_yield y)
     goto done;
 
   {
-    static constexpr size_t PREFIX_LEN = sizeof("AUTH_rgwtk") - 1;
-    char token_val[PREFIX_LEN + bl.length() * 2 + 1];
+    static constexpr auto PREFIX = "AUTH_rgwtk"sv;
+    std::string token_val;
+    token_val.reserve(PREFIX.size() + bl.length() * 2 + 1);
 
-    snprintf(token_val, PREFIX_LEN + 1, "AUTH_rgwtk");
-    buf_to_hex((const unsigned char *)bl.c_str(), bl.length(),
-	       token_val + PREFIX_LEN);
+    token_val.append(PREFIX);
+    buf_to_hex(std::span{bl.c_str(), bl.length()}, std::back_inserter(token_val));
 
     dump_header(s, "X-Storage-Token", token_val);
     dump_header(s, "X-Auth-Token", token_val);

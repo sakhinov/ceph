@@ -5,9 +5,6 @@ CephFS Client Capabilities
 Ceph authentication capabilities are used to restrict CephFS clients to
 the lowest level of authority necessary.
 
-.. note:: Path restriction and layout-modification restriction were introduced
-   in the Jewel release of Ceph.
-
 .. note:: Using Erasure Coded (EC) pools with CephFS is supported only with
    :term:`BlueStore`. Erasure-coded pools cannot be used as metadata pools.
    Overwrites must be enabled on erasure-coded data pools.
@@ -28,11 +25,10 @@ This restriction impacts *only* the filesystem hierarchy, or, in other words,
 the metadata tree that is managed by the MDS. Clients will still be able to
 access the underlying file data in RADOS directly. To segregate clients fully,
 isolate untrusted clients in their own RADOS namespace. You can place a
-client's filesystem subtree in a particular namespace using `file layouts`_ and
-then restrict their RADOS access to that namespace using `OSD capabilities`_
+client's filesystem subtree in a particular namespace using :ref:`file
+layouts<file-layouts>` and then restrict their RADOS access to that namespace
+using :ref:`OSD capabilities<modify-user-capabilities>`.
 
-.. _file layouts: ./file-layouts
-.. _OSD capabilities: ../rados/operations/user-management/#authorization-capabilities
 
 Syntax
 ------
@@ -55,12 +51,12 @@ This results in::
 
  client.foo
    key: *key*
-   caps: [mds] allow r, allow rw path=/bar
-   caps: [mon] allow r
+   caps: [mds] allow r fsname=cephfs_a, allow rw fsname=cephfs_a path=/bar
+   caps: [mon] allow r fsname=cephfs_a
    caps: [osd] allow rw tag cephfs data=cephfs_a
 
 To completely restrict the client to the ``bar`` directory, omit the
-root directory :
+root directory:
 
 .. prompt:: bash #
 
@@ -106,6 +102,8 @@ the client::
 If quotas are not enabled or if no quota is set on the mounted sub-directory,
 then the overall usage of the file system will be reported irrespective of the
 value of this setting.
+
+.. _cephfs-layout-and-quota-restriction:
 
 Layout and Quota restriction (the 'p' flag)
 ===========================================
@@ -162,8 +160,8 @@ Network restriction
    caps: [mon] allow r network 10.0.0.0/8
    caps: [osd] allow rw tag cephfs data=cephfs_a network 10.0.0.0/8
 
-The optional ``{network/prefix}`` is a standard network-name-and-prefix length
-in CIDR notation (for example, ``10.3.0.0/16``). If ``{network/prefix}}`` is
+The optional ``{network/prefix}`` is a standard network-number-and-prefix-length
+in CIDR notation (for example, ``10.3.0.0/16``). If ``{network/prefix}`` is
 present, the use of this capability is restricted to clients connecting from
 this network.
 
@@ -225,6 +223,41 @@ Standby MDS daemons are always displayed. Information about restricted MDS
 daemons and file systems may become available by other means, such as by
 running ``ceph health detail``.
 
+To authorize a client for every file system in the cluster, give ``*`` as
+the file system name. Quote the ``*`` so that the shell does not expand it:
+
+.. prompt:: bash #
+
+   ceph fs authorize '*' client.alluser / rw
+
+The MDS and Monitor capabilities that this command creates have no
+``fsname``, and the OSD capability matches the data pools of every file
+system:
+
+.. prompt:: bash #
+
+   ceph auth get client.alluser
+
+::
+
+    [client.alluser]
+        key = AQDgvexqAAAAABAAQow+GdyuCoaJMOza4InJ4A==
+        caps mds = "allow rw"
+        caps mon = "allow r"
+        caps osd = "allow rw tag cephfs data=*"
+
+An MDS or Monitor capability without ``fsname`` applies to every file
+system. There is no ``fsname=*``: ``fsname`` takes the name of one file
+system, and ``ceph auth`` rejects a capability that contains ``fsname=*``.
+To grant access to every file system, omit ``fsname``.
+
+The ``ceph fs authorize`` command also accepts ``all`` in place of ``*``, and
+``all`` needs no quotes. It reads ``all`` as every file system, even when a
+file system is named ``all``. An OSD capability with ``data=all`` matches the
+same data pools as one with ``data=*``. In an MDS or Monitor capability,
+however, ``fsname=all`` is not a wildcard: it names a file system called
+``all``.
+
 MDS communication restriction
 =============================
 
@@ -272,10 +305,10 @@ Client ``someuser`` is authorized for only one file system:
     [client.someuser]
         key = AQBPSARfg8hCJRAAEegIxjlm7VkHuiuntm6wsA==
         caps mds = "allow rw fsname=cephfs"
-        caps mon = "allow r"
+        caps mon = "allow r fsname=cephfs"
         caps osd = "allow rw tag cephfs data=cephfs"
 
-Mounting ``cephfs1`` on the already-created mountpoint  ``/mnt/cephfs1``  with
+Mounting ``cephfs1`` on the already-created mount point  ``/mnt/cephfs1``  with
 ``someuser`` works:
 
 .. prompt:: bash #
@@ -298,7 +331,9 @@ Mounting ``cephfs1`` on the already-created mountpoint  ``/mnt/cephfs1``  with
 
     ceph-fuse on /mnt/cephfs1 type fuse.ceph-fuse (rw,nosuid,nodev,relatime,user_id=0,group_id=0,allow_other)
 
-Mounting ``cephfs2`` with ``someuser`` does not work:
+Mounting ``cephfs2`` with ``someuser`` does not work. The Monitor capability
+names only ``cephfs``, so the client cannot see ``cephfs2``, and the mount
+fails as though ``cephfs2`` does not exist:
 
 .. prompt:: bash #
 
@@ -307,7 +342,7 @@ Mounting ``cephfs2`` with ``someuser`` does not work:
 ::
 
    ceph-fuse[96599]: starting ceph client
-   ceph-fuse[96599]: ceph mount failed with (1) Operation not permitted
+   ceph-fuse[96599]: ceph mount failed with (2) No such file or directory
 
 Root squash
 ===========

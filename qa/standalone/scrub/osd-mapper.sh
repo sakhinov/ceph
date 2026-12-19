@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# -*- mode:text; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-# vim: ts=8 sw=2 smarttab
+# -*- mode:text; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+# vim: ts=8 sw=2 sts=2 expandtab
+
 #
 # test the handling of a corrupted SnapMapper DB by Scrub
 
@@ -13,7 +14,7 @@ function run() {
 
   export CEPH_MON="127.0.0.1:7144" # git grep '\<7144\>' : there must be only one
   export CEPH_ARGS
-  CEPH_ARGS+="--fsid=$(uuidgen) --auth-supported=none "
+  CEPH_ARGS+="--fsid=$(uuidgen) --auth_cluster_required=none --auth_service_required=none --auth_client_required=none "
   CEPH_ARGS+="--mon-host=$CEPH_MON "
 
   export -n CEPH_CLI_TEST_DUP_COMMAND

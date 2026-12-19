@@ -2,6 +2,10 @@
  Using libvirt with Ceph RBD
 =================================
 
+.. meta::
+   :description: Set up libvirt so that its virtual machines use images through QEMU and librbd.
+   :ceph-page-type: procedure
+
 .. index:: Ceph Block Device; livirt
 
 The ``libvirt`` library creates a virtual machine abstraction layer between
@@ -45,7 +49,7 @@ cloud solutions like OpenStack, OpenNebula or CloudStack. The cloud solution use
 ``libvirt`` to  interact with QEMU/KVM, and QEMU/KVM interacts with Ceph block
 devices via  ``librbd``. See `Block Devices and OpenStack`_,
 `Block Devices and OpenNebula`_ and `Block Devices and CloudStack`_ for details.
-See `Installation`_ for installation details.
+See :doc:`/install/install-vm-cloud` for installation details.
 
 You can also use Ceph block devices with ``libvirt``, ``virsh`` and the
 ``libvirt`` API. See `libvirt Virtualization API`_ for details.
@@ -63,7 +67,7 @@ Configuring Ceph
 
 To configure Ceph for use with ``libvirt``, perform the following steps:
 
-#. `Create a pool`_. The following example uses the
+#. :ref:`Create a pool <createpool>`. The following example uses the
    pool name ``libvirt-pool``.::
 
 	ceph osd pool create libvirt-pool
@@ -76,9 +80,8 @@ To configure Ceph for use with ``libvirt``, perform the following steps:
 
         rbd pool init <pool-name>
 
-#. `Create a Ceph User`_ (or use ``client.admin`` for version 0.9.7 and
-   earlier). The following example uses the Ceph user name ``client.libvirt``
-   and references ``libvirt-pool``. ::
+#. :ref:`Create a Ceph User <rados_ops_adding_a_user>`. The following example
+   uses the Ceph user name ``client.libvirt`` and references ``libvirt-pool``. ::
 
 	ceph auth get-or-create client.libvirt mon 'profile rbd' osd 'profile rbd pool=libvirt-pool'
 
@@ -87,7 +90,7 @@ To configure Ceph for use with ``libvirt``, perform the following steps:
 	ceph auth ls
 
    **NOTE**: ``libvirt`` will access Ceph using the ID ``libvirt``,
-   not the Ceph name ``client.libvirt``. See `User Management - User`_ and
+   not the Ceph name ``client.libvirt``. See :ref:`User Management - User <rados-ops-user>` and
    `User Management - CLI`_ for a detailed explanation of the difference
    between ID and name.
 
@@ -111,7 +114,7 @@ To configure Ceph for use with ``libvirt``, perform the following steps:
 	log file = /var/log/ceph/qemu-guest-$pid.log
 	admin socket = /var/run/ceph/$cluster-$type.$id.$pid.$cctid.asok
 
-   The ``client.libvirt`` section name should match the cephx user you created
+   The ``client.libvirt`` section name should match the CephX user you created
    above.
    If SELinux or AppArmor is enabled, note that this could prevent the client
    process (qemu via libvirt) from doing some operations, such as writing logs
@@ -197,8 +200,7 @@ commands, refer to `Virsh Command Reference`_.
 
 
    Replace ``/path/to/image/recent-linux.img`` with the path to the OS image.
-   The minimum kernel for using the faster ``virtio`` bus is 2.6.25. See
-   `Virtio`_ for details.
+   For the faster ``virtio`` bus, see `Virtio`_.
 
    **IMPORTANT:** Use ``sudo virsh edit`` instead of a text editor. If you edit
    the configuration file under ``/etc/libvirt/qemu`` with a text editor,
@@ -219,8 +221,9 @@ commands, refer to `Virsh Command Reference`_.
 
    Replace ``{monitor-host}`` with the name of your host, and replace the
    pool and/or image name as necessary. You may add multiple ``<host>``
-   entries for your Ceph monitors. The ``dev`` attribute is the logical
-   device name that will appear under the ``/dev`` directory of your
+   entries for your Ceph monitors. The ``dev`` attribute is a logical
+   device name. It is a hint for the order of the disks, and the guest may
+   give the disk another name under the ``/dev`` directory of your
    VM. The optional ``bus`` attribute indicates the type of disk device to
    emulate. The valid settings are driver specific (e.g., "ide", "scsi",
    "virtio", "xen", "usb" or "sata").
@@ -230,8 +233,8 @@ commands, refer to `Virsh Command Reference`_.
 
 #. Save the file.
 
-#. If your Ceph Storage Cluster has `Ceph Authentication`_ enabled (it does by
-   default), you must generate a secret. ::
+#. If your Ceph Storage Cluster has :ref:`rados-cephx-config-ref`
+   enabled (it does by default), you must generate a secret. ::
 
 	cat > secret.xml <<EOF
 	<secret ephemeral='no' private='no'>
@@ -246,13 +249,14 @@ commands, refer to `Virsh Command Reference`_.
 	sudo virsh secret-define --file secret.xml
 	{uuid of secret}
 
-#. Get the ``client.libvirt`` key and save the key string to a file. ::
+#. Get the ``client.libvirt`` key and save the key string to a file that only
+   you can read. ::
 
-	ceph auth get-key client.libvirt | sudo tee client.libvirt.key
+	(umask 077; ceph auth get-key client.libvirt > client.libvirt.key)
 
-#. Set the UUID of the secret. ::
+#. Set the value of the secret. ::
 
-	sudo virsh secret-set-value --secret {uuid of secret} --base64 $(cat client.libvirt.key) && rm client.libvirt.key secret.xml
+	sudo virsh secret-set-value --secret {uuid of secret} --file client.libvirt.key && rm client.libvirt.key secret.xml
 
    You must also set the secret manually by adding the following ``<auth>``
    entry to the ``<disk>`` element you entered earlier (replacing the
@@ -271,7 +275,7 @@ commands, refer to `Virsh Command Reference`_.
 
 
    **NOTE:** The exemplary ID is ``libvirt``, not the Ceph name
-   ``client.libvirt`` as generated at step 2 of `Configuring Ceph`_. Ensure
+   ``client.libvirt`` as generated at step 3 of `Configuring Ceph`_. Ensure
    you use the ID component of the Ceph name you generated. If for some reason
    you need to regenerate the secret, you will have to execute
    ``sudo virsh secret-undefine {uuid}`` before executing
@@ -307,19 +311,14 @@ If everything looks okay, you may begin using the Ceph block device
 within your VM.
 
 
-.. _Installation: ../../install
-.. _libvirt Virtualization API: http://www.libvirt.org
+.. _libvirt Virtualization API: https://www.libvirt.org
 .. _Block Devices and OpenStack: ../rbd-openstack
-.. _Block Devices and OpenNebula: https://docs.opennebula.io/stable/open_cluster_deployment/storage_setup/ceph_ds.html#datastore-internals
+.. _Block Devices and OpenNebula: https://docs.opennebula.io/stable/product/cluster_configuration/storage_system/ceph_ds/#datastore-internals
 .. _Block Devices and CloudStack: ../rbd-cloudstack
-.. _Create a pool: ../../rados/operations/pools#create-a-pool
-.. _Create a Ceph User: ../../rados/operations/user-management#add-a-user
 .. _create an image: ../qemu-rbd#creating-images-with-qemu
-.. _Virsh Command Reference: http://www.libvirt.org/virshcmdref.html
-.. _KVM/VirtManager: https://help.ubuntu.com/community/KVM/VirtManager
-.. _Ceph Authentication: ../../rados/configuration/auth-config-ref
-.. _Disks: http://www.libvirt.org/formatdomain.html#elementsDisks
+.. _Virsh Command Reference: https://libvirt.org/manpages/virsh.html
+.. _KVM/VirtManager: https://ubuntu.com/server/docs/how-to/virtualisation/virtual-machine-manager/
+.. _Disks: https://www.libvirt.org/formatdomain.html#hard-drives-floppy-disks-cdroms
 .. _rbd create: ../rados-rbd-cmds#creating-a-block-device-image
-.. _User Management - User: ../../rados/operations/user-management#user
 .. _User Management - CLI: ../../rados/operations/user-management#command-line-usage
-.. _Virtio: http://www.linux-kvm.org/page/Virtio
+.. _Virtio: https://www.linux-kvm.org/page/Virtio

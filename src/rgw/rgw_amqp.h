@@ -1,5 +1,5 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*- 
-// vim: ts=8 sw=2 smarttab ft=cpp
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*- 
+// vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
 #pragma once
 
@@ -26,10 +26,10 @@ void shutdown();
 // key class for the connection list
 struct connection_id_t {
   std::string host;
-  int port;
+  int port = 0;
   std::string vhost;
   std::string exchange;
-  bool ssl;
+  bool ssl = false;
   connection_id_t() = default;
   connection_id_t(const amqp_connection_info& info, const std::string& _exchange);
 };

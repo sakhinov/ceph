@@ -1,5 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*- 
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*- 
+// vim: ts=8 sw=2 sts=2 expandtab
+
 /*
  * Ceph - scalable distributed file system
  *
@@ -15,10 +16,22 @@
 #ifndef CEPH_KEYSSERVER_H
 #define CEPH_KEYSSERVER_H
 
+#include <cstdint>
+#include <list>
+#include <map>
+#include <string>
+
+#include <boost/intrusive_ptr.hpp>
+
 #include "auth/KeyRing.h"
+#include "common/ceph_context.h" // for intrusive_ptr_release(CephContext*)
 #include "CephxProtocol.h"
 #include "common/ceph_mutex.h"
 #include "include/common_fwd.h"
+#include "include/encoding.h"
+#include "include/types.h" // for version_t
+
+namespace ceph { class Formatter; }
 
 struct KeyServerData {
   version_t version{0};
@@ -37,50 +50,18 @@ struct KeyServerData {
       extra_secrets(extra),
       rotating_ver(0) {}
 
-  void encode(ceph::buffer::list& bl) const {
-     __u8 struct_v = 1;
-    using ceph::encode;
-    encode(struct_v, bl);
-    encode(version, bl);
-    encode(rotating_ver, bl);
-    encode(secrets, bl);
-    encode(rotating_secrets, bl);
-  }
-  void decode(ceph::buffer::list::const_iterator& bl) {
-    using ceph::decode;
-    __u8 struct_v;
-    decode(struct_v, bl);
-    decode(version, bl);
-    decode(rotating_ver, bl);
-    decode(secrets, bl);
-    decode(rotating_secrets, bl);
-  }
+  void encode(ceph::buffer::list& bl) const;
+  void decode(ceph::buffer::list::const_iterator& bl);
 
-  void encode_rotating(ceph::buffer::list& bl) const {
-    using ceph::encode;
-     __u8 struct_v = 1;
-    encode(struct_v, bl);
-    encode(rotating_ver, bl);
-    encode(rotating_secrets, bl);
-  }
-  void decode_rotating(ceph::buffer::list& rotating_bl) {
-    using ceph::decode;
-    auto iter = rotating_bl.cbegin();
-    __u8 struct_v;
-    decode(struct_v, iter);
-    decode(rotating_ver, iter);
-    decode(rotating_secrets, iter);
-  }
-  void dump(ceph::Formatter *f) const {
-    f->dump_unsigned("version", version);
-    f->dump_unsigned("rotating_version", rotating_ver);
-    encode_json("secrets", secrets, f);
-    encode_json("rotating_secrets", rotating_secrets, f);
-  }
-  static void generate_test_instances(std::list<KeyServerData*>& ls) {
-    ls.push_back(new KeyServerData);
-    ls.push_back(new KeyServerData);
-    ls.back()->version = 1;
+  void encode_rotating(ceph::buffer::list& bl) const;
+  void decode_rotating(ceph::buffer::list& rotating_bl);
+  void dump(ceph::Formatter *f) const;
+  static std::list<KeyServerData> generate_test_instances() {
+    std::list<KeyServerData> ls;
+    ls.emplace_back();
+    ls.emplace_back();
+    ls.back().version = 1;
+    return ls;
   }
   bool contains(const EntityName& name) const {
     return (secrets.find(name) != secrets.end());
@@ -93,7 +74,7 @@ struct KeyServerData {
     rotating_secrets.clear();
   }
 
-  void add_auth(const EntityName& name, EntityAuth& auth) {
+  void add_auth(const EntityName& name, const EntityAuth& auth) {
     secrets[name] = auth;
   }
 
@@ -109,11 +90,12 @@ struct KeyServerData {
 			  double& ttl) const;
   bool get_service_secret(CephContext *cct, uint32_t service_id,
 			  uint64_t secret_id, CryptoKey& secret) const;
-  bool get_auth(const EntityName& name, EntityAuth& auth) const;
-  bool get_secret(const EntityName& name, CryptoKey& secret) const;
+  bool get_auth(CephContext *cct, const EntityName& name, EntityAuth& auth) const;
+  bool get_secret(CephContext *cct, const EntityName& name, CryptoKey& secret) const;
   bool get_caps(CephContext *cct, const EntityName& name,
 		const std::string& type, AuthCapsInfo& caps) const;
 
+  auto const& get_secrets() const { return secrets; }
   std::map<EntityName, EntityAuth>::iterator secrets_begin()
   { return secrets.begin(); }
   std::map<EntityName, EntityAuth>::const_iterator secrets_begin() const 
@@ -142,46 +124,18 @@ struct KeyServerData {
     EntityName name;
     EntityAuth auth;
 
-    void encode(ceph::buffer::list& bl) const {
-      using ceph::encode;
-      __u8 struct_v = 1;
-      encode(struct_v, bl);
-     __u32 _op = (__u32)op;
-      encode(_op, bl);
-      if (op == AUTH_INC_SET_ROTATING) {
-	encode(rotating_bl, bl);
-      } else {
-	encode(name, bl);
-	encode(auth, bl);
-      }
-    }
-    void decode(ceph::buffer::list::const_iterator& bl) {
-      using ceph::decode;
-      __u8 struct_v;
-      decode(struct_v, bl);
-      __u32 _op;
-      decode(_op, bl);
-      op = (IncrementalOp)_op;
-      ceph_assert(op >= AUTH_INC_NOP && op <= AUTH_INC_SET_ROTATING);
-      if (op == AUTH_INC_SET_ROTATING) {
-	decode(rotating_bl, bl);
-      } else {
-	decode(name, bl);
-	decode(auth, bl);
-      }
-    }
-    void dump(ceph::Formatter *f) const {
-      f->dump_unsigned("op", op);
-      f->dump_object("name", name);
-      f->dump_object("auth", auth);
-    }
-    static void generate_test_instances(std::list<Incremental*>& ls) {
-      ls.push_back(new Incremental);
-      ls.back()->op = AUTH_INC_DEL;
-      ls.push_back(new Incremental);
-      ls.back()->op = AUTH_INC_ADD;
-      ls.push_back(new Incremental);
-      ls.back()->op = AUTH_INC_SET_ROTATING;
+    void encode(ceph::buffer::list& bl) const;
+    void decode(ceph::buffer::list::const_iterator& bl);
+    void dump(ceph::Formatter *f) const;
+    static std::list<Incremental> generate_test_instances() {
+      std::list<Incremental> ls;
+      ls.emplace_back();
+      ls.back().op = AUTH_INC_DEL;
+      ls.emplace_back();
+      ls.back().op = AUTH_INC_ADD;
+      ls.emplace_back();
+      ls.back().op = AUTH_INC_SET_ROTATING;
+      return ls;
     }
   };
   
@@ -213,7 +167,7 @@ WRITE_CLASS_ENCODER(KeyServerData::Incremental)
 
 
 class KeyServer : public KeyStore {
-  CephContext *cct;
+  boost::intrusive_ptr<CephContext> kscct;
   KeyServerData data;
   std::map<EntityName, CryptoKey> used_pending_keys;
   mutable ceph::mutex lock;
@@ -222,6 +176,7 @@ class KeyServer : public KeyStore {
   void _dump_rotating_secrets();
   int _build_session_auth_info(uint32_t service_id, 
 			       const AuthTicket& parent_ticket,
+                               std::optional<int> key_type,
 			       CephXSessionAuthInfo& info,
 			       double ttl);
   bool _get_service_caps(const EntityName& name, uint32_t service_id,
@@ -230,7 +185,11 @@ public:
   KeyServer() : lock{ceph::make_mutex("KeyServer::lock")} {}
   KeyServer(CephContext *cct_, KeyRing *extra_secrets);
   KeyServer& operator=(const KeyServer&) = delete;
-  bool generate_secret(CryptoKey& secret);
+  bool generate_secret(CryptoKey& secret, std::optional<int> type = std::nullopt);
+
+  auto const& get_rotating_secrets() const {
+    return data.rotating_secrets;
+  }
 
   bool get_secret(const EntityName& name, CryptoKey& secret) const override;
   bool get_auth(const EntityName& name, EntityAuth& auth) const;
@@ -238,7 +197,6 @@ public:
   bool get_active_rotating_secret(const EntityName& name, CryptoKey& secret) const;
 
   void note_used_pending_key(const EntityName& name, const CryptoKey& key);
-  void clear_used_pending_keys();
   std::map<EntityName,CryptoKey> get_used_pending_keys();
 
   int start_server();
@@ -248,11 +206,13 @@ public:
   
   int build_session_auth_info(uint32_t service_id,
 			      const AuthTicket& parent_ticket,
+                              std::optional<int> key_type,
 			      CephXSessionAuthInfo& info);
   int build_session_auth_info(uint32_t service_id,
 			      const AuthTicket& parent_ticket,
 			      const CryptoKey& service_secret,
 			      uint64_t secret_id,
+                              std::optional<int> key_type,
 			      CephXSessionAuthInfo& info);
 
   /* get current secret for specific service type */
@@ -261,19 +221,11 @@ public:
   bool get_service_secret(uint32_t service_id, uint64_t secret_id,
 			  CryptoKey& secret) const override;
 
-  bool generate_secret(EntityName& name, CryptoKey& secret);
+  void encode(ceph::buffer::list& bl) const;
+  void decode(ceph::buffer::list::const_iterator& bl);
 
-  void encode(ceph::buffer::list& bl) const {
-    using ceph::encode;
-    encode(data, bl);
-  }
-  void decode(ceph::buffer::list::const_iterator& bl) {
-    std::scoped_lock l{lock};
-    using ceph::decode;
-    decode(data, bl);
-  }
   void dump(ceph::Formatter *f) const;
-  static void generate_test_instances(std::list<KeyServer*>& ls);
+  static std::list<KeyServer> generate_test_instances();
   bool contains(const EntityName& name) const;
   int encode_secrets(ceph::Formatter *f, std::stringstream *ds) const;
   void encode_formatted(std::string label, ceph::Formatter *f, ceph::buffer::list &bl);
@@ -300,7 +252,7 @@ public:
     data.version = ver;
   }
 
-  void add_auth(const EntityName& name, EntityAuth& auth) {
+  void add_auth(const EntityName& name, const EntityAuth& auth) {
     std::scoped_lock l{lock};
     data.add_auth(name, auth);
   }
@@ -330,7 +282,7 @@ public:
     }
   }
 
-  bool prepare_rotating_update(ceph::buffer::list& rotating_bl);
+  bool prepare_rotating_update(ceph::buffer::list& rotating_bl, bool wipe);
 
   bool get_rotating_encrypted(const EntityName& name, ceph::buffer::list& enc_bl) const;
 
@@ -338,10 +290,21 @@ public:
   bool get_service_caps(const EntityName& name, uint32_t service_id,
 			AuthCapsInfo& caps) const;
 
+  auto const& get_secrets() const { return data.get_secrets(); }
   std::map<EntityName, EntityAuth>::iterator secrets_begin()
   { return data.secrets_begin(); }
   std::map<EntityName, EntityAuth>::iterator secrets_end()
   { return data.secrets_end(); }
+
+  virtual int get_service_cipher() const {
+    return CEPH_CRYPTO_AES256KRB5;
+  }
+  virtual bool is_cipher_allowed(int cipher) const {
+    return cipher == CEPH_CRYPTO_AES256KRB5;
+  }
+  virtual std::vector<int> get_ciphers_allowed() const {
+    return {CEPH_CRYPTO_AES256KRB5};
+  }
 };
 WRITE_CLASS_ENCODER(KeyServer)
 

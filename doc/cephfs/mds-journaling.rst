@@ -24,7 +24,7 @@ CephFS uses journaling for couple of reasons:
 #. Consistency: On an MDS failover, the journal events can be replayed to reach a
    consistent file system state. Also, metadata operations that require multiple
    updates to the backing store need to be journaled for crash consistency (along
-   with other consistency mechanisms such as locking, etc..).
+   with other consistency mechanisms such as locking, etc.).
 
 #. Performance: Journal updates are (mostly) sequential, hence updates to journals
    are fast. Furthermore, updates can be batched into single write, thereby saving
@@ -41,7 +41,7 @@ Journal Events
 
 Apart from journaling file system metadata updates, CephFS journals various other events
 such as client session info and directory import/export state to name a few. These events
-are used by the metadata sever to reestablish correct state as required, e.g., Ceph MDS
+are used by the metadata server to reestablish correct state as required, e.g., Ceph MDS
 tries to reconnect clients on restart when journal events get replayed and a specific
 event type in the journal specifies that a client entity type has a session with the MDS
 before it was restarted.
@@ -79,7 +79,7 @@ Following are various event types that are journaled by the MDS.
 
 #. `EVENT_SESSION`: Tracks open client sessions.
 
-#. `EVENT_SLAVEUPDATE`: Logs various stages of an operation that has been forwarded to a (slave) mds.
+#. `EVENT_PEERUPDATE`: Logs various stages of an operation that has been forwarded to a peer MDS.
 
 #. `EVENT_SUBTREEMAP`: Map of directory inodes to directory contents (subtree partition).
 
@@ -137,18 +137,16 @@ the rank from this initial state.
 Configurations
 --------------
 
-The targetted size of a log segment in terms of number of events is controlled by:
+The targeted size of a log segment in terms of number of events is controlled by:
 
 .. confval:: mds_log_events_per_segment
 
-The frequency of major segments (noted by the journaling of the latest ``ESubtreeMap``) is controlled by:
+The number of minor mds log segments since last major segment is controlled by:
 
-.. confval:: mds_log_major_segment_event_ratio
+.. confval:: mds_log_minor_segments_per_major_segment
 
-When ``mds_log_events_per_segment * mds_log_major_segment_event_ratio``
-non-``ESubtreeMap`` events are logged, the MDS will journal a new
-``ESubtreeMap``. This is necessary to allow the journal to shrink in size
-during the trimming of expired segments.
+This controls how often the MDS trims expired log segments (higher the value, less
+often the MDS updates the journal expiry position for trimming).
 
 The target maximum number of segments is controlled by:
 

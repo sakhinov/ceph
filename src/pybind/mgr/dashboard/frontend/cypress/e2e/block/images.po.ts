@@ -22,7 +22,7 @@ export class ImagesPageHelper extends PageHelper {
     cy.get('#size').type(size);
 
     // Click the create button and wait for image to be made
-    cy.get('[data-cy=submitBtn]').click();
+    cy.get('[data-testid=submitBtn]').click();
     this.getFirstTableCell(name).should('exist');
   }
 
@@ -35,56 +35,49 @@ export class ImagesPageHelper extends PageHelper {
     cy.get('#name').clear().type(newName);
     cy.get('#size').clear().type(newSize); // click the size box and send new size
 
-    cy.get('[data-cy=submitBtn]').click();
-
-    this.getExpandCollapseElement(newName).click();
-    cy.get('.table.table-striped.table-bordered').contains('td', newSize);
+    cy.get('[data-testid=submitBtn]').click();
+    this.getTableCell(4, newSize, true).should('exist');
   }
 
   // Selects RBD image and moves it to the trash,
   // checks that it is present in the trash table
   moveToTrash(name: string) {
     // wait for image to be created
-    cy.get('.datatable-body').first().should('not.contain.text', '(Creating...)');
-
-    this.getFirstTableCell(name).click();
+    cy.get('table[cdstable] tbody').first().should('not.contain.text', '(Creating...)');
 
     // click on the drop down and selects the move to trash option
-    cy.get('.table-actions button.dropdown-toggle').first().click();
-    cy.get('button.move-to-trash').click();
+    cy.get('[data-testid="table-action-btn"]').click({ multiple: true });
+    cy.get('button.move-to-trash').click({ force: true });
 
-    cy.get('[data-cy=submitBtn]').should('be.visible').click();
+    cy.get('[data-testid=submitBtn] button').should('be.visible').click({ force: true });
 
     // Clicks trash tab
     cy.contains('.nav-link', 'Trash').click();
-    this.getFirstTableCell(name).should('exist');
+    this.getTableCell(2, name).should('exist');
   }
 
   // Checks trash tab table for image and then restores it to the RBD Images table
   // (could change name if new name is given)
-  restoreImage(name: string, newName?: string) {
+  restoreImage(name: string, newName = name) {
     // clicks on trash tab
     cy.contains('.nav-link', 'Trash').click();
 
-    // wait for table to load
-    this.getFirstTableCell(name).click();
-    cy.contains('button', 'Restore').click();
+    this.clickRowActionButton(name, 'restore');
 
-    // wait for pop-up to be visible (checks for title of pop-up)
-    cy.get('cd-modal #name').should('be.visible');
+    // Wait for the modal's initial focus before replacing the initialized value.
+    cy.get('cds-modal #name')
+      .should('have.value', name)
+      .and('be.focused')
+      .type(`{selectall}${newName}`);
+    cy.get('cds-modal #name').should('have.value', newName);
 
-    // If a new name for the image is passed, it changes the name of the image
-    if (newName !== undefined) {
-      // click name box and send new name
-      cy.get('cd-modal #name').clear().type(newName);
-    }
-
-    cy.get('[data-cy=submitBtn]').click();
+    cy.get('cds-modal [data-testid=submitBtn]').click();
+    cy.get('cds-modal').should('not.exist');
 
     // clicks images tab
     cy.contains('.nav-link', 'Images').click();
 
-    this.getFirstTableCell(newName).should('exist');
+    this.getTableCell(1, newName).should('exist');
   }
 
   // Enters trash tab and purges trash, thus emptying the trash table.
@@ -95,14 +88,14 @@ export class ImagesPageHelper extends PageHelper {
     cy.contains('button', 'Purge Trash').click();
 
     // Check for visibility of modal container
-    cy.get('.modal-header').should('be.visible');
+    cy.get('cds-modal').should('be.visible');
 
     // If purging a specific pool, selects that pool if given
     if (pool !== undefined) {
       this.selectOption('poolName', pool);
       cy.get('#poolName').should('have.class', 'ng-valid'); // check if pool is selected
     }
-    cy.get('[data-cy=submitBtn]').click();
+    cy.get('[data-testid=submitBtn]').click();
     // Wait for image to delete and check it is not present
 
     this.getFirstTableCell(name).should('not.exist');

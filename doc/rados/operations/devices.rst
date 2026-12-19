@@ -3,6 +3,10 @@
 Device Management
 =================
 
+.. meta::
+   :description: List the storage devices that Ceph tracks, blink their LEDs, collect SMART health metrics, predict device failure, and control health alerts and automatic data migration.
+   :ceph-page-type: procedure
+
 Device management allows Ceph to address hardware failure. Ceph tracks hardware
 storage devices (HDDs, SSDs) to see which devices are managed by which daemons.
 Ceph also collects health metrics about these devices. By doing so, Ceph can
@@ -27,7 +31,7 @@ the following forms:
    ceph device ls-by-daemon <daemon>
    ceph device ls-by-host <host>
 
-To see information about the location of an specific device and about how the
+To see information about the location of a specific device and about how the
 device is being consumed, run a command of the following form:
 
 .. prompt:: bash $
@@ -39,9 +43,11 @@ Identifying physical devices
 
 To make the replacement of failed disks easier and less error-prone, you can
 (in some cases) "blink" the drive's LEDs on hardware enclosures by running a
-command of the following form::
+command of the following form:
 
-  device light on|off <devid> [ident|fault] [--force]
+.. prompt:: bash $
+
+   ceph device light on|off <devid> [ident|fault] [--force]
 
 .. note:: Using this command to blink the lights might not work. Whether it
    works will depend upon such factors as your kernel revision, your SES
@@ -55,18 +61,17 @@ information, run the following command:
    ceph device ls
 
 The ``[ident|fault]`` parameter determines which kind of light will blink.  By
-default, the `identification` light is used.
+default, the ``ident`` light is used.
 
-.. note:: This command works only if the Cephadm or the Rook `orchestrator
-   <https://docs.ceph.com/docs/master/mgr/orchestrator/#orchestrator-cli-module>`_
-   module is enabled.  To see which orchestrator module is enabled, run the
-   following command:
+.. note:: This command works only if the Cephadm or the Rook
+   :ref:`orchestrator <orchestrator-cli-module>` module is enabled.  To see
+   which orchestrator module is enabled, run the following command:
 
    .. prompt:: bash $
 
       ceph orch status
 
-The command that makes the drive's LEDs blink is `lsmcli`. To customize this
+The command that makes the drive's LEDs blink is ``lsmcli``. To customize this
 command, configure it via a Jinja2 template by running commands of the
 following forms::
 
@@ -75,14 +80,12 @@ following forms::
 
 The following arguments can be used to customize the Jinja2 template:
 
-* ``on``
-    A boolean value.
-* ``ident_fault``
-    A string that contains `ident` or `fault`.
-* ``dev``
-    A string that contains the device ID: for example, `SanDisk_X400_M.2_2280_512GB_162924424784`.
-* ``path``
-    A string that contains the device path: for example, `/dev/sda`.
+* ``on``: A Boolean value.
+* ``ident_fault``: A string that contains ``ident`` or ``fault``.
+* ``dev``: The kernel name of the device on its host, for example ``sda``.
+* ``path``: The device's link under ``/dev/disk/by-path``, if the Manager has
+  recorded one. Otherwise this is an empty string, and the default template,
+  ``{{ path or dev }}``, uses ``dev`` instead.
 
 .. _enabling-monitoring:
 
@@ -96,6 +99,22 @@ number of hours powered on, the number of power cycles, the number of
 unrecoverable read errors). Other device types such as SAS and NVMe present a
 similar set of metrics (via slightly different standards).  All of these
 metrics can be collected by Ceph via the ``smartctl`` tool.
+
+Ceph collects health metrics for a device only when both of the following are
+true:
+
+- Ceph can identify the device. Ceph builds a device ID from the vendor, model,
+  and serial number that ``udev`` reports for the device. A device for which
+  ``udev`` reports no serial number, such as some virtual disks and some drives
+  behind RAID controllers, gets no device ID. ``ceph device ls`` does not list
+  it, and Ceph collects no metrics for it. Daemons that cephadm deploys read
+  the host's ``udev`` data through ``/run/udev``, which cephadm mounts into
+  their containers.
+- ``smartctl`` from ``smartmontools`` 7.0 or later is installed where the OSDs
+  and Monitors run. Ceph container images include it. For installations from
+  packages, the ``ceph-base`` package only recommends ``smartmontools``
+  (except on SUSE, where it is required), so install ``smartmontools`` yourself
+  if your package manager skips recommended packages.
 
 You can enable or disable health monitoring by running one of the following
 commands:
@@ -149,19 +168,27 @@ Failure prediction
 Ceph can predict drive life expectancy and device failures by analyzing the
 health metrics that it collects. The prediction modes are as follows:
 
-* *none*: disable device failure prediction.
-* *local*: use a pre-trained prediction model from the ``ceph-mgr`` daemon.
+* *none*: disable device failure prediction. This is the default.
+* *local*: use a pre-trained prediction model from the ``diskprediction_local``
+  Manager module.
 
-To configure the prediction mode, run a command of the following form:
+The *local* mode works only when the ``diskprediction_local`` module is
+enabled. To use it, run the following commands:
 
 .. prompt:: bash $
 
-   ceph config set global device_failure_prediction_mode <mode>
+   ceph mgr module enable diskprediction_local
+   ceph config set global device_failure_prediction_mode local
 
-Under normal conditions, failure prediction runs periodically in the
-background.  For this reason, life expectancy values might be populated only
-after a significant amount of time has passed.  The life expectancy of all
-devices is displayed in the output of the following command:
+In the *local* mode, failure prediction runs periodically in the background.
+The predictor runs once a day, and it needs at least six sets of health
+metrics for a device (six days at the default scrape interval) before it can
+estimate that device's life expectancy. For this reason, life expectancy
+values might be populated only after a significant amount of time has passed.
+See :ref:`diskprediction`.
+
+The life expectancy of all devices is displayed in the output of the following
+command:
 
 .. prompt:: bash $
 
@@ -173,8 +200,10 @@ To see the metadata of a specific device, run a command of the following form:
 
    ceph device info <devid>
 
-To explicitly force prediction of a specific device's life expectancy, run a
-command of the following form:
+To print the local predictor's estimate for a single device (``>6w``,
+``>=2w and <=6w``, ``<2w``, or ``unknown``), run a command of the following
+form. It works only in the *local* mode, and it does not change the stored
+life expectancy that ``ceph device ls`` shows:
 
 .. prompt:: bash $
 
@@ -191,17 +220,20 @@ specific device's life expectancy, run a command of the following form:
 Life expectancies are expressed as a time interval. This means that the
 uncertainty of the life expectancy can be expressed in the form of a range of
 time, and perhaps a wide range of time. The interval's end can be left
-unspecified.
+unspecified, but then Ceph neither raises ``DEVICE_HEALTH`` for the device nor
+marks its OSDs ``out``.
 
 Health alerts
 -------------
 
-The ``mgr/devicehealth/warn_threshold`` configuration option controls the
-health check for an expected device failure. If the device is expected to fail
-within the specified time interval, an alert is raised.
+The ``mgr/devicehealth/warn_threshold`` option (default 12 weeks) controls the
+``DEVICE_HEALTH`` health check. The Manager raises it when the end of a
+device's life expectancy interval is closer than this threshold.
 
-To check the stored life expectancy of all devices and generate any appropriate
-health alert, run the following command:
+To check the stored life expectancy of all devices now, raise any
+appropriate health alerts, and (when ``mgr/devicehealth/self_heal`` is
+enabled) mark ``out`` the OSDs on devices that are expected to fail within
+``mgr/devicehealth/mark_out_threshold``, run the following command:
 
 .. prompt:: bash $
 
@@ -212,16 +244,18 @@ Automatic Migration
 
 The ``mgr/devicehealth/self_heal`` option (enabled by default) automatically
 migrates data away from devices that are expected to fail soon. If this option
-is enabled, the module marks such devices ``out`` so that automatic migration
-will occur.
+is enabled, the module marks the OSDs that use such devices ``out`` and sets
+their primary affinity to 0, so that automatic migration will occur.
 
-.. note:: The ``mon_osd_min_up_ratio`` configuration option can help prevent
-   this process from cascading to total failure. If the "self heal" module
-   marks ``out`` so many OSDs that the ratio value of ``mon_osd_min_up_ratio``
-   is exceeded, then the cluster raises the ``DEVICE_HEALTH_TOOMANY`` health
-   check. For instructions on what to do in this situation, see
+.. note:: The :confval:`mon_osd_min_in_ratio` option prevents this process
+   from cascading to total failure. The module does not mark an OSD ``out``
+   if that would bring the ratio of ``in`` OSDs below
+   :confval:`mon_osd_min_in_ratio`. Instead, the cluster raises the
+   ``DEVICE_HEALTH_TOOMANY`` health check. For instructions on what to do in
+   this situation, see
    :ref:`DEVICE_HEALTH_TOOMANY<rados_health_checks_device_health_toomany>`.
 
-The ``mgr/devicehealth/mark_out_threshold`` configuration option specifies the
-time interval for automatic migration. If a device is expected to fail within
-the specified time interval, it will be automatically marked ``out``.
+The ``mgr/devicehealth/mark_out_threshold`` option (default 4 weeks) controls
+automatic migration. When ``mgr/devicehealth/self_heal`` is enabled, the
+Manager marks ``out`` the OSDs on any device whose life expectancy interval
+ends closer than this threshold.

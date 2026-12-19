@@ -4,6 +4,10 @@
 Operating the Read (Primary) Balancer
 =======================================
 
+.. meta::
+   :description: Balance the primary PGs of replicated pools across OSDs with the read balancer, online through the balancer module or offline with osdmaptool, and remove pg-upmap-primary mappings.
+   :ceph-page-type: procedure
+
 You might be wondering: How can I improve performance in my Ceph cluster?
 One important data point you can check is the ``read_balance_score`` on each
 of your replicated pools.
@@ -28,7 +32,7 @@ To enable automatic read balancing, you must turn on the *balancer module*
    ceph balancer on
    ceph balancer mode <read|upmap-read>
 
-Both ``read`` and ``upmap-read`` mode make use of ``pg-upmap-primary``. In order
+Both the ``read`` and ``upmap-read`` modes make use of ``pg-upmap-primary``. In order
 to use ``pg-upmap-primary``, the cluster cannot have any pre-Reef clients.
 
 If you want to use a different balancer or if you want to make your
@@ -47,13 +51,18 @@ following command:
 
    ceph osd set-require-min-compat-client reef
 
-This command will fail if any pre-Reef clients or daemons are connected to
-the monitors. To see which client versions are in use, run the following
-command:
+Do not lower an already-higher value: that would prevent features that
+depend on a newer release from working.  This command will fail if any
+pre-Reef clients or daemons are connected to the Monitors. To see which
+client versions are in use, run the following command:
 
 .. prompt:: bash $
 
    ceph features
+
+See :ref:`require_min_compat_client` for what the
+``set-require-min-compat-client`` command does and how to choose an
+appropriate release argument.
 
 Balancer Module
 ---------------
@@ -97,9 +106,82 @@ Primaries are updated with an offline optimizer that is built into the
    If you are working in a vstart cluster, you may pass the ``--vstart`` parameter
    as shown above so the CLI commands are formatted with the `./bin/` prefix.
 
-   Note that any time the number of pgs changes (for instance, if the pg autoscaler [:ref:`pg-autoscaler`]
+   Note that any time the number of pgs changes (for instance, if the PG autoscaler [:ref:`pg-autoscaler`]
    kicks in), you should consider rechecking the scores and rerunning the balancer if needed.
 
 To see some details about what the tool is doing, you can pass
 ``--debug-osd 10`` to ``osdmaptool``. To see even more details, pass
 ``--debug-osd 20`` to ``osdmaptool``.
+
+Troubleshooting
+===============
+
+Removing pg-upmap-primary mappings
+------------------------------------
+
+For scenarios where you need to manually remove ``pg-upmap-primary`` mappings, Ceph provides the following
+developer-level commands. These commands should be used with caution, as they directly modify
+primary PG mappings and can impact read performance (this excludes any data movement).
+
+.. note::
+
+  These commands are useful for cleaning up unexpected
+  ``pg-upmap-primary`` state. For example, on some releases
+  ``pg-upmap-primary`` mappings were retained in the OSD map for pools
+  that had already been deleted, and such stale mappings could crash
+  Monitors with a ``pg_upmap_primaries.empty()`` assertion when an
+  older-format OSD map was encoded.
+
+To remove a specific ``pg-upmap-primary`` mapping, use:
+
+.. prompt:: bash $
+
+   ceph osd rm-pg-upmap-primary <pgid>
+
+If you need to clear **all** ``pg-upmap-primary`` mappings in your cluster, you may use the
+following command to either remove all mappings or optionally remove mappings for a single pool:
+
+.. prompt:: bash $
+
+   ceph osd rm-pg-upmap-primary-all {pool name}
+
+Unable to Use Kernel Client
+---------------------------
+
+If you are unable to use the kernel client to map RBD images or mount a filesystem while
+``pg-upmap-primary`` mappings are in your cluster, this is because ``pg-upmap-primary``
+is not yet supported by the kernel client (as of 2025-09-08).
+
+Follow these steps to confirm this scenario:
+
+1. Confirm that your cluster contains ``pg-upmap-primary`` mappings:
+
+.. prompt:: bash $
+
+   ceph osd dump | grep "pg_upmap_primary"
+
+2. Check for this error message in the kernel log:
+
+.. code-block:: console
+
+   $ dmesg | tail
+   
+   [73393.901029] libceph: mon2 (1)10.64.24.186:6789 feature set mismatch, my 2f018fb87aa4aafe < server's 2f018fb8faa4aafe, missing 80000000
+   [73393.901037] libceph: mon2 (1)10.64.24.186:6789 missing required protocol features
+
+Those details confirm that the cluster is using features that the kernel client doesn't support.
+Until the kernel client supports ``pg-upmap-primary``, you must remove the mappings to successfully
+perform mounts. You may do so with the following commands:
+
+1. If using the balancer module, change the mode back to one that does not use ``pg-upmap-primary``.
+   This prevents additional mappings from being made:
+
+.. prompt:: bash $
+
+   ceph balancer mode upmap
+
+2. Remove all ``pg-upmap-primary`` mappings:
+
+.. prompt:: bash $
+
+   ceph osd rm-pg-upmap-primary-all

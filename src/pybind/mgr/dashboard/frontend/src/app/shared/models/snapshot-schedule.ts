@@ -1,8 +1,10 @@
-import { NgbDateStruct, NgbTimeStruct } from '@ng-bootstrap/ng-bootstrap';
+import { NgbTimeStruct } from '@ng-bootstrap/ng-bootstrap';
+import { ICON_TYPE } from '~/app/shared/enum/icons.enum';
 
 export interface SnapshotSchedule {
   fs?: string;
   subvol?: string;
+  group?: string;
   path: string;
   rel_path?: string;
   schedule: string;
@@ -18,9 +20,22 @@ export interface SnapshotSchedule {
   status: 'Active' | 'Inactive';
 }
 
+export interface MirrorPathSchedule extends SnapshotSchedule {
+  retention?: Record<string, number>;
+  retentionCopy?: string[];
+  scheduleCopy?: string;
+  nextSync?: string;
+  scheduleText?: string;
+  retentionText?: string;
+  statusClass?: string;
+  statusLabel?: string;
+  statusIcon?: keyof typeof ICON_TYPE;
+  removeId?: string;
+}
+
 export interface SnapshotScheduleFormValue {
   directory: string;
-  startDate: NgbDateStruct;
+  startDate: string;
   startTime: NgbTimeStruct;
   repeatInterval: number;
   repeatFrequency: string;

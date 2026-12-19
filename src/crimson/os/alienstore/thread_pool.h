@@ -1,5 +1,6 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
-// vim: ts=8 sw=2 smarttab expandtab
+// vim: ts=8 sw=2 sts=2 expandtab expandtab
+
 #pragma once
 
 #include <atomic>
@@ -43,7 +44,7 @@ public:
     try {
       if constexpr (std::is_void_v<T>) {
         func();
-        state.set();
+        state.set(seastar::internal::monostate{});
       } else {
         state.set(func());
       }
@@ -57,7 +58,7 @@ public:
       if (state.failed()) {
         return futurator_t::make_exception_future(state.get_exception());
       } else {
-        return futurator_t::from_tuple(state.get_value());
+        return futurator_t::from_tuple(std::move(state).get_value());
       }
     });
   }

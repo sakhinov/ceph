@@ -1,14 +1,20 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
-#include "PGPeeringEvent.h"
-#include "common/ceph_releases.h"
-#include "common/dout.h"
 #include "PeeringState.h"
+#include "PGPeeringEvent.h"
+#include "osd_perf_counters.h"
+#include "common/ceph_releases.h"
+#include "common/debug.h"
+#include "common/JSONFormatter.h"
+#include "common/ostream_temp.h"
+#include "crush/crush.h" // for CRUSH_ITEM_NONE
+#include "crush/CrushWrapper.h"
 
 #include "messages/MOSDPGRemove.h"
 #include "messages/MBackfillReserve.h"
 #include "messages/MRecoveryReserve.h"
+#include "messages/MPoolMigrationReserve.h"
 #include "messages/MOSDScrubReserve.h"
 #include "messages/MOSDPGInfo2.h"
 #include "messages/MOSDPGTrim.h"
@@ -26,6 +32,7 @@ using std::hex;
 using std::make_pair;
 using std::map;
 using std::ostream;
+using std::ostringstream;
 using std::pair;
 using std::set;
 using std::string;
@@ -34,6 +41,20 @@ using std::vector;
 
 using ceph::Formatter;
 using ceph::make_message;
+
+static int get_max_prio_for_base(int base) {
+  static const std::map<int, int> max_prio_map = {
+    {OSD_POOL_MIGRATION_PRIORITY_BASE, OSD_BACKFILL_PRIORITY_BASE -1},
+    {OSD_BACKFILL_PRIORITY_BASE, OSD_BACKFILL_DEGRADED_PRIORITY_BASE - 1},
+    {OSD_BACKFILL_DEGRADED_PRIORITY_BASE, OSD_RECOVERY_PRIORITY_BASE - 1},
+    {OSD_RECOVERY_PRIORITY_BASE, OSD_BACKFILL_INACTIVE_PRIORITY_BASE - 1},
+    {OSD_RECOVERY_INACTIVE_PRIORITY_BASE, OSD_RECOVERY_PRIORITY_MAX},
+    {OSD_BACKFILL_INACTIVE_PRIORITY_BASE, OSD_RECOVERY_PRIORITY_MAX}
+  };
+  auto it = max_prio_map.find(base);
+  ceph_assert(it != max_prio_map.end());
+  return it->second;
+}
 
 BufferedRecoveryMessages::BufferedRecoveryMessages(PeeringCtx &ctx)
   // steal messages from ctx
@@ -84,14 +105,24 @@ void PGPool::update(OSDMapRef map)
   info = *pi;
   name = map->get_pool_name(id);
 
+  // Pool snaps live on the migration chain root
+  const pg_pool_t *snap_pi = pi;
+  int64_t root = map->get_pool_migration_root(id);
+  if (root >= 0 && root != id) {
+    if (const pg_pool_t *rpi = map->get_pg_pool(root)) {
+      snap_pi = rpi;
+    }
+  }
+
   bool updated = false;
   if ((map->get_epoch() != cached_epoch + 1) ||
-      (pi->get_snap_epoch() == map->get_epoch())) {
+      (snap_pi->get_snap_epoch() == map->get_epoch())) {
     updated = true;
   }
 
-  if (info.is_pool_snaps_mode() && updated) {
-    snapc = pi->get_snap_context();
+  pool_snaps_mode = snap_pi->is_pool_snaps_mode();
+  if (pool_snaps_mode && updated) {
+    snapc = snap_pi->get_snap_context();
   }
   cached_epoch = map->get_epoch();
 }
@@ -109,6 +140,7 @@ PeeringState::PeeringState(
   spg_t spgid,
   const PGPool &_pool,
   OSDMapRef curmap,
+  pg_feature_vec_t supported_pg_acting_features,
   DoutPrefixProvider *dpp,
   PeeringListener *pl)
   : state_history(*pl),
@@ -122,10 +154,15 @@ PeeringState::PeeringState(
     pg_whoami(pg_whoami),
     info(spgid),
     pg_log(cct),
+    local_pg_acting_features(supported_pg_acting_features),
+    pg_acting_features(local_pg_acting_features),
     last_require_osd_release(curmap->require_osd_release),
     missing_loc(spgid, this, dpp, cct),
     machine(this, cct, spgid, dpp, pl, &state_history)
 {
+  // advance_map() refreshes this on every map, but a PG created via
+  // handle_pg_create_info() may go active before any map is advanced.
+  readable_interval = pool.get_readable_interval(cct->_conf);
   machine.initiate();
 }
 
@@ -314,9 +351,128 @@ void PeeringState::query_unfound(Formatter *f, string state)
   return;
 }
 
-bool PeeringState::proc_replica_info(
-  pg_shard_t from, const pg_info_t &oinfo, epoch_t send_epoch)
+void PeeringState::apply_pwlc(const std::pair<eversion_t, eversion_t> pwlc,
+			      const pg_shard_t &shard,
+			      pg_info_t &info,
+			      pg_log_t *log1,
+			      PGLog *log2)
 {
+  // Check if last_complete and last_update can be advanced based on
+  // knowledge of partial_writes
+  const auto & [fromversion, toversion] = pwlc;
+  if (toversion > info.last_update) {
+    if (fromversion <= info.last_update) {
+      if (info.last_complete == info.last_update) {
+	psdout(10) << "osd." << shard << " has last_complete"
+		   << "=last_update " << info.last_update
+		   << " pwlc can advance both to " << toversion
+		   << dendl;
+	info.last_complete = toversion;
+      } else {
+	psdout(10) << "osd." << shard << " has last_complete "
+		   << info.last_complete << " and last_update "
+		   << info.last_update
+		   << " pwlc can advance last_update to " << toversion
+		   << dendl;
+      }
+      info.last_update = toversion;
+      if (log1 && toversion > log1->head) {
+	log1->head = toversion;
+      }
+      if (log2 && toversion > log2->get_head()) {
+	log2->set_head(toversion);
+      }
+    } else {
+      psdout(10) << "osd." << shard << " has last_complete "
+		 << info.last_complete << " and last_update "
+		 << info.last_update
+		 << " cannot apply pwlc from " << fromversion
+		 << " to " << toversion
+		 << dendl;
+    }
+  }
+}
+
+void PeeringState::update_peer_info(const pg_shard_t &from,
+				    const pg_info_t &oinfo)
+{
+  // Merge pwlc information from another shard into
+  // info.partial_writes_last_complete keeping the newest
+  // updates. Ignore pwlc from nonprimary shards.
+  if (!oinfo.partial_writes_last_complete.empty()&&
+      !pool.info.is_nonprimary_shard(from.shard)) {
+    bool updated = false;
+    // oinfo includes partial_writes_last_complete data.
+    // Merge this with our copy keeping the most up to date versions
+    for (const auto & [shard, versionrange] :
+	   oinfo.partial_writes_last_complete) {
+      auto & [ofromversion, otoversion] = versionrange;
+      if (info.partial_writes_last_complete.contains(shard)) {
+	auto & [fromversion, toversion] =
+	  info.partial_writes_last_complete[shard];
+	// Prefer pwlc with a newer epoch, then pwlc with a newer
+	// toversion, then pwlc with an older fromversion.
+	bool newer_epoch = (oinfo.partial_writes_last_complete_epoch >
+			    info.partial_writes_last_complete_epoch);
+	bool same_epoch = (oinfo.partial_writes_last_complete_epoch ==
+			    info.partial_writes_last_complete_epoch);
+	if (newer_epoch ||
+	    (same_epoch && (otoversion > toversion)) ||
+	    (same_epoch && (otoversion == toversion) && (ofromversion < fromversion))) {
+	  if (!updated) {
+	    updated = true;
+	    psdout(10) << "osd." << from
+		       << " has pwlc=" << oinfo.partial_writes_last_complete
+		       << dendl;
+	  }
+          psdout(10) << "osd." << from << " updating shard " << shard << dendl;
+	  info.partial_writes_last_complete[shard] = versionrange;
+	}
+      } else {
+	if (!updated) {
+	  updated = true;
+	  psdout(10) << "osd." << from
+		     << " has pwlc=" << oinfo.partial_writes_last_complete
+		     << dendl;
+	}
+        psdout(10) << "osd." << from << " setting shard " << shard << dendl;
+	info.partial_writes_last_complete[shard] = versionrange;
+      }
+    }
+    if (updated) {
+      // Update last updated epoch
+      info.partial_writes_last_complete_epoch = std::max(
+	    info.partial_writes_last_complete_epoch,
+	    oinfo.partial_writes_last_complete_epoch);
+
+      psdout(10) << "pwlc=e" << info.partial_writes_last_complete_epoch
+		 << ":" << info.partial_writes_last_complete << dendl;
+    }
+  }
+  // Primary shards might need to apply pwlc to non-primary peer_info's
+  if (is_primary()) {
+    for (auto & [shard, peer] : peer_info) {
+      if (info.partial_writes_last_complete.contains(shard.shard)) {
+	apply_pwlc(info.partial_writes_last_complete[shard.shard], shard, peer);
+      }
+    }
+  }
+  // Non-primary shards might need to apply pwlc to update info, but never
+  // past the primary's last_update
+  if (!is_primary()) {
+    consider_rollback_pwlc(oinfo.last_update);
+  }
+  if (info.partial_writes_last_complete.contains(pg_whoami.shard)) {
+    apply_pwlc(info.partial_writes_last_complete[pg_whoami.shard], pg_whoami,
+	       info, &pg_log);
+  }
+}
+
+bool PeeringState::proc_replica_notify(const pg_shard_t &from, const pg_notify_t &notify)
+{
+  const pg_info_t &oinfo = notify.info;
+  const epoch_t send_epoch = notify.epoch_sent;
+
   auto p = peer_info.find(from);
   if (p != peer_info.end() && p->second.last_update == oinfo.last_update) {
     psdout(10) << " got dup osd." << from << " info "
@@ -333,6 +489,7 @@ bool PeeringState::proc_replica_info(
   psdout(10) << " got osd." << from << " " << oinfo << dendl;
   ceph_assert(is_primary());
   peer_info[from] = oinfo;
+  update_peer_info(from, oinfo);
   might_have_unfound.insert(from);
 
   update_history(oinfo.history);
@@ -344,6 +501,10 @@ bool PeeringState::proc_replica_info(
     if (is_clean()) {
       purge_strays();
     }
+  }
+
+  if (is_acting(from)) {
+    pg_acting_features &= notify.pg_features;
   }
 
   // was this a new info?  if so, update peers!
@@ -446,7 +607,10 @@ void PeeringState::advance_map(
   AdvMap evt(
     osdmap, lastmap, newup, up_primary,
     newacting, acting_primary);
+  bool saved_dispatching = dispatching_peering_event;
+  dispatching_peering_event = true;
   handle_event(evt, &rctx);
+  dispatching_peering_event = saved_dispatching;
   if (pool.info.last_change == osdmap_ref->get_epoch()) {
     pl->on_pool_change();
   }
@@ -458,7 +622,10 @@ void PeeringState::activate_map(PeeringCtx &rctx)
 {
   psdout(10) << dendl;
   ActMap evt;
+  bool saved_dispatching = dispatching_peering_event;
+  dispatching_peering_event = true;
   handle_event(evt, &rctx);
+  dispatching_peering_event = saved_dispatching;
   if (osdmap_ref->get_epoch() - last_persisted_osdmap >
     cct->_conf->osd_pg_epoch_persisted_max_stale) {
     psdout(20) << ": Dirtying info: last_persisted is "
@@ -685,9 +852,13 @@ void PeeringState::start_peering_interval(
   state_clear(PG_STATE_RECOVERY_WAIT);
   state_clear(PG_STATE_RECOVERY_TOOFULL);
   state_clear(PG_STATE_RECOVERING);
+  state_clear(PG_STATE_MIGRATION_WAIT);
+  state_clear(PG_STATE_MIGRATION_TOOFULL);
+  state_clear(PG_STATE_MIGRATING);
 
   peer_purged.clear();
   acting_recovery_backfill.clear();
+  acting_recovery_backfill_shard_id_set.clear();
 
   // reset primary/replica state?
   if (was_old_primary || is_primary()) {
@@ -695,6 +866,7 @@ void PeeringState::start_peering_interval(
   } else if (was_old_nonprimary || is_nonprimary()) {
     pl->clear_want_pg_temp();
   }
+
   clear_primary_state();
 
   pl->on_change(t);
@@ -746,6 +918,7 @@ void PeeringState::on_new_interval()
   // initialize features
   acting_features = CEPH_FEATURES_SUPPORTED_DEFAULT;
   upacting_features = CEPH_FEATURES_SUPPORTED_DEFAULT;
+  pg_acting_features = local_pg_acting_features;
   for (auto p = acting.begin(); p != acting.end(); ++p) {
     if (*p == CRUSH_ITEM_NONE)
       continue;
@@ -837,9 +1010,26 @@ void PeeringState::init_primary_up_acting(
 	break;
       }
     }
+    // Calcuating the shard of the acting_primary is tricky because in
+    // error conditions the same osd can be in multiple positions in
+    // the acting_set. Use pgtemp ordering (which places shards which
+    // can become the primary first) to match the code in
+    // OSDMap::_get_temp_osds
+    const OSDMapRef osdmap = get_osdmap();
+    bool has_pgtemp = osdmap->has_pgtemp(spgid.pgid);
+    std::vector<int> pg_temp = acting;
+    if (has_pgtemp) {
+      pg_temp = osdmap->pgtemp_primaryfirst(pool.info, acting);
+    }
     for (uint8_t i = 0; i < acting.size(); ++i) {
-      if (acting[i] == new_acting_primary) {
-	primary = pg_shard_t(acting[i], shard_id_t(i));
+      if (pg_temp[i] == new_acting_primary) {
+	if (has_pgtemp) {
+	  primary = pg_shard_t(new_acting_primary,
+			       osdmap->pgtemp_undo_primaryfirst(
+				 pool.info, spgid.pgid, shard_id_t(i)));
+	} else {
+	  primary = pg_shard_t(new_acting_primary, shard_id_t(i));
+	}
 	break;
       }
     }
@@ -876,6 +1066,8 @@ void PeeringState::clear_recovery_state()
 {
   async_recovery_targets.clear();
   backfill_targets.clear();
+  backfill_target_shard_id_set.clear();
+  usable_backfill_targets.clear();
 }
 
 void PeeringState::clear_primary_state()
@@ -891,6 +1083,8 @@ void PeeringState::clear_primary_state()
   peer_missing.clear();
   peer_last_complete_ondisk.clear();
   peer_activated.clear();
+  // the next activation shares our full info (history included) anyway
+  rebuild_stats_unshared = false;
   min_last_complete_ondisk = eversion_t();
   pg_trim_to = eversion_t();
   might_have_unfound.clear();
@@ -900,7 +1094,7 @@ void PeeringState::clear_primary_state()
 
   clear_recovery_state();
 
-  last_update_ondisk = eversion_t();
+  pg_committed_to = eversion_t();
   missing_loc.clear();
   pl->clear_primary_state();
 }
@@ -1009,16 +1203,23 @@ unsigned PeeringState::get_recovery_priority()
     ret = OSD_RECOVERY_PRIORITY_FORCED;
   } else {
     // XXX: This priority boost isn't so much about inactive, but about data-at-risk
-    if (is_degraded() && info.stats.avail_no_missing.size() < pool.info.min_size) {
-      base = OSD_RECOVERY_INACTIVE_PRIORITY_BASE;
-      // inactive: no. of replicas < min_size, highest priority since it blocks IO
-      ret = base + (pool.info.min_size - info.stats.avail_no_missing.size());
+    if (is_degraded()) {
+      vector<int> avail_osds;
+      for (auto& s : info.stats.avail_no_missing) {
+        avail_osds.push_back(s.osd);
+      }
+      if (unsigned below = get_osdmap()->num_acting_below_min_size(
+            pool.info, avail_osds)) {
+        base = OSD_RECOVERY_INACTIVE_PRIORITY_BASE;
+        // inactive: no. of replicas < min_size, highest priority since it blocks IO
+        ret = base + below;
+      }
     }
 
     int64_t pool_recovery_priority = 0;
     pool.info.opts.get(pool_opts_t::RECOVERY_PRIORITY, &pool_recovery_priority);
 
-    ret = clamp_recovery_priority(ret, pool_recovery_priority, max_prio_map[base]);
+    ret = clamp_recovery_priority(ret, pool_recovery_priority, get_max_prio_for_base(base));
   }
   psdout(20) << "recovery priority is " << ret << dendl;
   return static_cast<unsigned>(ret);
@@ -1033,10 +1234,11 @@ unsigned PeeringState::get_backfill_priority()
   if (state & PG_STATE_FORCED_BACKFILL) {
     ret = OSD_BACKFILL_PRIORITY_FORCED;
   } else {
-    if (actingset.size() < pool.info.min_size) {
+    if (unsigned below = get_osdmap()->num_acting_below_min_size(
+          pool.info, acting)) {
       base = OSD_BACKFILL_INACTIVE_PRIORITY_BASE;
       // inactive: no. of replicas < min_size, highest priority since it blocks IO
-      ret = base + (pool.info.min_size - actingset.size());
+      ret = base + below;
 
     } else if (is_undersized()) {
       // undersized: OSD_BACKFILL_DEGRADED_PRIORITY_BASE + num missing replicas
@@ -1053,10 +1255,25 @@ unsigned PeeringState::get_backfill_priority()
     int64_t pool_recovery_priority = 0;
     pool.info.opts.get(pool_opts_t::RECOVERY_PRIORITY, &pool_recovery_priority);
 
-    ret = clamp_recovery_priority(ret, pool_recovery_priority, max_prio_map[base]);
+    ret = clamp_recovery_priority(ret, pool_recovery_priority, get_max_prio_for_base(base));
   }
 
   psdout(20) << "backfill priority is " << ret << dendl;
+  return static_cast<unsigned>(ret);
+}
+
+unsigned PeeringState::get_pool_migration_priority()
+{
+  // a higher value -> a higher priority
+  int ret = OSD_POOL_MIGRATION_PRIORITY_BASE;
+  int base = ret;
+
+  int64_t pool_recovery_priority = 0;
+  pool.info.opts.get(pool_opts_t::RECOVERY_PRIORITY, &pool_recovery_priority);
+
+  ret = clamp_recovery_priority(ret, pool_recovery_priority, get_max_prio_for_base(base));
+
+  psdout(20) << "pool migration priority is " << ret << dendl;
   return static_cast<unsigned>(ret);
 }
 
@@ -1129,6 +1346,16 @@ bool PeeringState::set_force_backfill(bool b)
 
 void PeeringState::schedule_renew_lease()
 {
+  if (readable_interval <= ceph::signedspan::zero()) {
+    // a zero interval would re-arm the renewal timer with no delay,
+    // flooding the replicas with MOSDPGLease messages
+    readable_interval = pool.get_readable_interval(cct->_conf);
+    if (readable_interval <= ceph::signedspan::zero()) {
+      readable_interval = std::chrono::seconds(1);
+    }
+    psdout(0) << "non-positive readable_interval; using "
+	      << readable_interval << dendl;
+  }
   pl->schedule_renew_lease(
     last_peering_reset,
     readable_interval / 2);
@@ -1152,7 +1379,7 @@ void PeeringState::send_lease()
 
 void PeeringState::proc_lease(const pg_lease_t& l)
 {
-  assert(HAVE_FEATURE(upacting_features, SERVER_OCTOPUS));
+  ceph_assert(HAVE_FEATURE(upacting_features, SERVER_OCTOPUS));
   if (!is_nonprimary()) {
     psdout(20) << "no-op, !nonprimary" << dendl;
     return;
@@ -1162,11 +1389,14 @@ void PeeringState::proc_lease(const pg_lease_t& l)
     readable_until_ub_from_primary = l.readable_until_ub;
   }
 
+  std::optional<ceph::signedspan> peer_clock_delta_lb, peer_clock_delta_ub;
+  hb_stamps[0]->get_peer_clock_delta(&peer_clock_delta_lb, &peer_clock_delta_ub);
+
   ceph::signedspan ru = ceph::signedspan::zero();
   if (l.readable_until != ceph::signedspan::zero() &&
-      hb_stamps[0]->peer_clock_delta_ub) {
-    ru = l.readable_until - *hb_stamps[0]->peer_clock_delta_ub;
-    psdout(20) << " peer_clock_delta_ub " << *hb_stamps[0]->peer_clock_delta_ub
+      peer_clock_delta_ub) {
+    ru = l.readable_until - *peer_clock_delta_ub;
+    psdout(20) << " peer_clock_delta_ub " << *peer_clock_delta_ub
 	       << " -> ru " << ru << dendl;
   }
   if (ru > readable_until) {
@@ -1177,9 +1407,9 @@ void PeeringState::proc_lease(const pg_lease_t& l)
   }
 
   ceph::signedspan ruub;
-  if (hb_stamps[0]->peer_clock_delta_lb) {
-    ruub = l.readable_until_ub - *hb_stamps[0]->peer_clock_delta_lb;
-    psdout(20) << " peer_clock_delta_lb " << *hb_stamps[0]->peer_clock_delta_lb
+  if (peer_clock_delta_lb) {
+    ruub = l.readable_until_ub - *peer_clock_delta_lb;
+    psdout(20) << " peer_clock_delta_lb " << *peer_clock_delta_lb
 	       << " -> ruub " << ruub << dendl;
   } else {
     ruub = pl->get_mnow() + l.interval;
@@ -1194,7 +1424,7 @@ void PeeringState::proc_lease(const pg_lease_t& l)
 
 void PeeringState::proc_lease_ack(int from, const pg_lease_ack_t& a)
 {
-  assert(HAVE_FEATURE(upacting_features, SERVER_OCTOPUS));
+  ceph_assert(HAVE_FEATURE(upacting_features, SERVER_OCTOPUS));
   auto now = pl->get_mnow();
   bool was_min = false;
   for (unsigned i = 0; i < acting.size(); ++i) {
@@ -1220,7 +1450,7 @@ void PeeringState::proc_lease_ack(int from, const pg_lease_ack_t& a)
 
 void PeeringState::proc_renew_lease()
 {
-  assert(HAVE_FEATURE(upacting_features, SERVER_OCTOPUS));
+  ceph_assert(HAVE_FEATURE(upacting_features, SERVER_OCTOPUS));
   renew_lease(pl->get_mnow());
   if (actingset.size() > 1) {
     send_lease();
@@ -1232,7 +1462,7 @@ void PeeringState::proc_renew_lease()
 
 void PeeringState::recalc_readable_until()
 {
-  assert(is_primary());
+  ceph_assert(is_primary());
   ceph::signedspan min = readable_until_ub_sent;
   for (unsigned i = 0; i < acting.size(); ++i) {
     if (acting[i] == pg_whoami.osd || acting[i] == CRUSH_ITEM_NONE) {
@@ -1252,7 +1482,7 @@ void PeeringState::recalc_readable_until()
 
 bool PeeringState::check_prior_readable_down_osds(const OSDMapRef& map)
 {
-  assert(HAVE_FEATURE(upacting_features, SERVER_OCTOPUS));
+  ceph_assert(HAVE_FEATURE(upacting_features, SERVER_OCTOPUS));
   bool changed = false;
   auto p = prior_readable_down_osds.begin();
   while (p != prior_readable_down_osds.end()) {
@@ -1368,8 +1598,18 @@ bool PeeringState::needs_recovery() const
       continue;
     }
     if (pm->second.num_missing()) {
-      psdout(10) << "osd." << peer << " has "
-		 << pm->second.num_missing() << " missing" << dendl;
+      std::ostringstream ss;
+      ss << "osd." << peer << " has "
+         << pm->second.num_missing() << " missing";
+
+      const auto &items = pm->second.get_items();
+      if (!items.empty()) {
+        const auto &first = *items.begin();
+        const hobject_t &oid = first.first;
+        ss << ", first missing oid=" << oid;
+      }
+
+      psdout(10) << ss.str() << dendl;
       return true;
     }
   }
@@ -1398,19 +1638,35 @@ bool PeeringState::needs_backfill() const
   return false;
 }
 
+bool PeeringState::needs_pool_migration() const
+{
+  ceph_assert(is_primary());
+
+  bool migrating = pool.info.is_pg_migrating(spgid.pgid);
+  if (migrating) {
+    psdout(10) << "needs pool migration" << dendl;
+  } else {
+    psdout(10) << "does not need pool migration" << dendl;
+  }
+  return migrating;
+}
+
 /**
-* Returns whether a particular object can be safely read on this replica
+* Returns whether a particular object can be safely read
 */
-bool PeeringState::can_serve_replica_read(const hobject_t &hoid)
+bool PeeringState::can_serve_read(const hobject_t &hoid)
 {
   ceph_assert(!is_primary());
-  eversion_t min_last_complete_ondisk = get_min_last_complete_ondisk();
+  std::string_view storage_object = "replica";
+  if (pool.info.is_erasure()) {
+    storage_object = "shard";
+  }
   if (!pg_log.get_log().has_write_since(
-      hoid, min_last_complete_ondisk)) {
-    psdout(20) << "can be safely read on this replica" << dendl;
+      hoid, pg_committed_to)) {
+    psdout(20) << "can be safely read on this " << storage_object << dendl;
     return true;
   } else {
-    psdout(20) << "can't read object on this replica" << dendl;
+    psdout(20) << "can't read object on this " << storage_object << dendl;
     return false;
   }
 }
@@ -1461,6 +1717,50 @@ void PeeringState::reject_reservation()
 }
 
 /**
+ * calculate_maxlesf_and_minlua
+ *
+ * Calculate max_last_epoch_started and
+ * min_last_update_acceptable
+ */
+void PeeringState::calculate_maxles_and_minlua( const map<pg_shard_t, pg_info_t> &infos,
+						epoch_t& max_last_epoch_started,
+						eversion_t& min_last_update_acceptable,
+						bool exclude_nonprimary_shards,
+						bool *history_les_bound) const
+{
+  /* See doc/dev/osd_internals/last_epoch_started.rst before attempting
+   * to make changes to this process.  Also, make sure to update it
+   * when you find bugs! */
+  max_last_epoch_started = 0;
+  for (auto i = infos.begin(); i != infos.end(); ++i) {
+    if (exclude_nonprimary_shards &&
+	pool.info.is_nonprimary_shard(shard_id_t(i->first.shard)))
+      continue;
+    if (!cct->_conf->osd_find_best_info_ignore_history_les &&
+	max_last_epoch_started < i->second.history.last_epoch_started) {
+      if (history_les_bound) {
+	*history_les_bound = true;
+      }
+      max_last_epoch_started = i->second.history.last_epoch_started;
+    }
+    if (!i->second.is_incomplete() &&
+	max_last_epoch_started < i->second.last_epoch_started) {
+      if (history_les_bound) {
+	*history_les_bound = false;
+      }
+      max_last_epoch_started = i->second.last_epoch_started;
+    }
+  }
+  min_last_update_acceptable = eversion_t::max();
+  for (auto i = infos.begin(); i != infos.end(); ++i) {
+    if (max_last_epoch_started <= i->second.last_epoch_started) {
+      if (min_last_update_acceptable > i->second.last_update)
+	min_last_update_acceptable = i->second.last_update;
+    }
+  }
+}
+
+/**
  * find_best_info
  *
  * Returns an iterator to the best info in infos sorted by:
@@ -1471,32 +1771,17 @@ void PeeringState::reject_reservation()
 map<pg_shard_t, pg_info_t>::const_iterator PeeringState::find_best_info(
   const map<pg_shard_t, pg_info_t> &infos,
   bool restrict_to_up_acting,
+  bool exclude_nonprimary_shards,
   bool *history_les_bound) const
 {
-  ceph_assert(history_les_bound);
-  /* See doc/dev/osd_internals/last_epoch_started.rst before attempting
-   * to make changes to this process.  Also, make sure to update it
-   * when you find bugs! */
-  epoch_t max_last_epoch_started_found = 0;
-  for (auto i = infos.begin(); i != infos.end(); ++i) {
-    if (!cct->_conf->osd_find_best_info_ignore_history_les &&
-	max_last_epoch_started_found < i->second.history.last_epoch_started) {
-      *history_les_bound = true;
-      max_last_epoch_started_found = i->second.history.last_epoch_started;
-    }
-    if (!i->second.is_incomplete() &&
-	max_last_epoch_started_found < i->second.last_epoch_started) {
-      *history_les_bound = false;
-      max_last_epoch_started_found = i->second.last_epoch_started;
-    }
-  }
-  eversion_t min_last_update_acceptable = eversion_t::max();
-  for (auto i = infos.begin(); i != infos.end(); ++i) {
-    if (max_last_epoch_started_found <= i->second.last_epoch_started) {
-      if (min_last_update_acceptable > i->second.last_update)
-	min_last_update_acceptable = i->second.last_update;
-    }
-  }
+  epoch_t max_last_epoch_started;
+  eversion_t min_last_update_acceptable;
+  calculate_maxles_and_minlua( infos,
+			       max_last_epoch_started,
+			       min_last_update_acceptable,
+			       exclude_nonprimary_shards,
+			       history_les_bound);
+
   if (min_last_update_acceptable == eversion_t::max())
     return infos.end();
 
@@ -1513,10 +1798,14 @@ map<pg_shard_t, pg_info_t>::const_iterator PeeringState::find_best_info(
     if (p->second.last_update < min_last_update_acceptable)
       continue;
     // Disqualify anyone with a too old last_epoch_started
-    if (p->second.last_epoch_started < max_last_epoch_started_found)
+    if (p->second.last_epoch_started < max_last_epoch_started)
       continue;
     // Disqualify anyone who is incomplete (not fully backfilled)
     if (p->second.is_incomplete())
+      continue;
+    // If requested disqualify nonprimary shards (may have a sparse log)
+    if (exclude_nonprimary_shards &&
+	pool.info.is_nonprimary_shard(shard_id_t(p->first.shard)))
       continue;
     if (best == infos.end()) {
       best = p;
@@ -1619,7 +1908,7 @@ void PeeringState::calc_ec_acting(
       for (auto j = all_info_by_shard[shard_id_t(i)].begin();
 	   j != all_info_by_shard[shard_id_t(i)].end();
 	   ++j) {
-	ceph_assert(j->shard == i);
+	ceph_assert(static_cast<int>(j->shard) == i);
 	if (!all_info.find(*j)->second.is_incomplete() &&
 	    all_info.find(*j)->second.last_update >=
 	    auth_log_shard->second.log_tail) {
@@ -1633,6 +1922,287 @@ void PeeringState::calc_ec_acting(
     }
   }
 
+  for (uint8_t i = 0; i < want.size(); ++i) {
+    if (want[i] != CRUSH_ITEM_NONE) {
+      acting_backfill->insert(pg_shard_t(want[i], shard_id_t(i)));
+    }
+  }
+  acting_backfill->insert(backfill->begin(), backfill->end());
+  _want->swap(want);
+}
+
+namespace {
+// How well a CRUSH zone can serve a zone block, counted over the block's
+// positions that the zone holds.  Like calc_ec_acting, prefer up[i] and
+// acting[i] to strays.  Compared member by member, in order.  Not local to
+// calc_ec_acting_stretch(): GCC 13 cannot compare a local class with a
+// defaulted operator<=> inside another class.
+struct zone_fit_t {
+  unsigned up_or_acting = 0; // positions held by up[i] or acting[i]
+  unsigned up = 0;           // positions held by up[i]
+  unsigned held_if_recoverable = 0; // held, if these shards can recover
+  unsigned held = 0;         // positions held
+  unsigned acting = 0;       // positions held by acting[i]
+
+  auto operator<=>(const zone_fit_t &) const = default;
+  zone_fit_t operator+(const zone_fit_t &o) const {
+    return {up_or_acting + o.up_or_acting, up + o.up,
+            held_if_recoverable + o.held_if_recoverable, held + o.held,
+            acting + o.acting};
+  }
+};
+
+// How well a choice of CRUSH zones serves all the zone blocks.  Compared
+// member by member, in order.
+struct block_zones_score_t {
+  bool recoverable = false; // the served shards can recover the PG
+  bool writeable = false;   // the current served shards make acting writeable
+  zone_fit_t fit;           // summed over the blocks
+
+  auto operator<=>(const block_zones_score_t &) const = default;
+};
+} // anonymous namespace
+
+void PeeringState::calc_ec_acting_stretch(
+  map<pg_shard_t, pg_info_t>::const_iterator auth_log_shard,
+  unsigned size,
+  const vector<int> &acting,
+  const vector<int> &up,
+  const map<pg_shard_t, pg_info_t> &all_info,
+  bool restrict_to_up_acting,
+  vector<int> *_want,
+  set<pg_shard_t> *backfill,
+  set<pg_shard_t> *acting_backfill,
+  const OSDMapRef osdmap,
+  const PGPool& pool,
+  const IsPGRecoverablePredicate &is_recoverable,
+  ostream &ss)
+{
+  // For EC pools with stretch mode, each zone must have a complete set of k+m shards.
+  // We don't support zones having a subset of k+m shards.
+  ceph_assert(pool.info.peering_crush_bucket_target > 0);
+  ceph_assert(pool.info.size % pool.info.peering_crush_bucket_target == 0);
+  // bucket_max is the maximum number of items that can be in a single bucket.
+  // With the assertion above, size is evenly divisible by num_zones, so this is always exact.
+  unsigned bucket_max = pool.info.size / pool.info.peering_crush_bucket_target;
+
+  vector<int> want(size, CRUSH_ITEM_NONE);
+
+  boost::container::flat_map<int, int> osd_to_zone; // osd id -> CRUSH zone id
+  auto get_crush_zone = [&](int osd) -> int {
+    auto [it, inserted] = osd_to_zone.try_emplace(osd, 0);
+    if (inserted) {
+      it->second = osdmap->crush->get_parent_of_type(
+        osd,
+        pool.info.peering_crush_bucket_barrier,
+        pool.info.crush_rule);
+    }
+    return it->second;
+  };
+
+  auto usable = [&](const pg_shard_t &shard) {
+    auto it = all_info.find(shard);
+    return it != all_info.end() &&
+           !it->second.is_incomplete() &&
+           it->second.last_update >= auth_log_shard->second.log_tail;
+  };
+
+  // OSDs with a usable copy of each absolute shard, most preferred first:
+  // up[i], acting[i], then strays.
+  vector<vector<int>> holders(size);
+  auto add_holder = [&](vector<int> &h, unsigned shard, int osd) {
+    if (osd != CRUSH_ITEM_NONE &&
+        usable(pg_shard_t(osd, shard_id_t(shard))) &&
+        std::find(h.begin(), h.end(), osd) == h.end()) {
+      h.push_back(osd);
+    }
+  };
+  for (unsigned i = 0; i < size; ++i) {
+    if (i < up.size()) {
+      add_holder(holders[i], i, up[i]);
+    }
+    if (i < acting.size()) {
+      add_holder(holders[i], i, acting[i]);
+    }
+  }
+  if (!restrict_to_up_acting) {
+    for (const auto &[shard, info] : all_info) {
+      if (shard.shard.id >= 0 && std::cmp_less(shard.shard.id, size)) {
+        add_holder(holders[shard.shard.id], shard.shard.id, shard.osd);
+      }
+    }
+  }
+
+  // With more than one zone, each zone block is served from a single CRUSH
+  // zone that no other block uses.
+  const bool one_zone_per_block = pool.info.get_num_zones() > 1;
+
+  struct zone_holding_t {
+    zone_fit_t fit;
+    set<pg_shard_t> shards;
+  };
+  using block_holdings_t = map<int, map<int, zone_holding_t>>; // block -> zone
+
+  // Returns the CRUSH zone serving each block that is served.  is_current
+  // tells which holders can count towards min_size.
+  auto choose_block_zones = [&](const vector<vector<int>> &shard_holders,
+                                const vector<int> &cur_acting,
+                                auto is_current) {
+    block_holdings_t holdings;
+    for (unsigned i = 0; i < size; ++i) {
+      auto &block = holdings[pool.info.get_shard_zone(shard_id_t(i))];
+      set<int> held_zones, up_acting_zones;
+      for (int osd : shard_holders[i]) {
+        const int zone = get_crush_zone(osd);
+        auto &h = block[zone];
+        h.shards.insert(pg_shard_t(osd, shard_id_t(i)));
+        if (held_zones.insert(zone).second) {
+          ++h.fit.held;
+        }
+        const bool is_up = i < up.size() && osd == up[i];
+        const bool is_acting = i < cur_acting.size() && osd == cur_acting[i];
+        if ((is_up || is_acting) && up_acting_zones.insert(zone).second) {
+          ++h.fit.up_or_acting;
+        }
+        if (is_up) {
+          ++h.fit.up;
+        }
+        if (is_acting) {
+          ++h.fit.acting;
+        }
+      }
+    }
+    for (auto &[block, zones] : holdings) {
+      for (auto &[zone, h] : zones) {
+        if (is_recoverable(h.shards)) {
+          h.fit.held_if_recoverable = h.fit.held;
+        }
+      }
+    }
+
+    // assign() tries, for each block from b on, every zone holding some of
+    // its shards that no earlier block uses, and also leaving the block
+    // unserved.  fit and served are the sums for the blocks before b.  Once
+    // every block is decided, it keeps the first best choice: one whose
+    // shards can recover the PG, then one whose current shards can make it
+    // writeable, then the one with the highest fit.
+    block_zones_score_t best;
+    map<int, int> block_zone, trial;
+    set<int> used_zones;
+    std::function<void(block_holdings_t::const_iterator, const zone_fit_t &,
+                       const set<pg_shard_t> &)> assign =
+      [&](block_holdings_t::const_iterator b, const zone_fit_t &fit,
+          const set<pg_shard_t> &served) {
+        if (b == holdings.cend()) {
+          vector<int> current(size, CRUSH_ITEM_NONE);
+          for (const auto &s : served) {
+            if (is_current(s)) {
+              current[s.shard.id] = s.osd;
+            }
+          }
+          const block_zones_score_t score{
+            is_recoverable(served),
+            osdmap->acting_set_writeable(pool.info, current), fit};
+          if (score > best) {
+            best = score;
+            block_zone = trial;
+          }
+          return;
+        }
+        assign(std::next(b), fit, served);
+        for (const auto &[zone, h] : b->second) {
+          if (used_zones.insert(zone).second) {
+            trial[b->first] = zone;
+            set<pg_shard_t> more = served;
+            more.insert(h.shards.begin(), h.shards.end());
+            assign(std::next(b), fit + h.fit, more);
+            trial.erase(b->first);
+            used_zones.erase(zone);
+          }
+        }
+      };
+    assign(holdings.cbegin(), zone_fit_t{}, set<pg_shard_t>{});
+    return block_zone;
+  };
+  map<int, int> block_zone;
+  if (one_zone_per_block) {
+    block_zone = choose_block_zones(
+      holders, acting, [&](const pg_shard_t &shard) {
+        return all_info.at(shard).last_update >=
+               auth_log_shard->second.last_update;
+      });
+    for (const auto &[block, zone] : block_zone) {
+      ss << "zone block " << block << " served from zone " << zone
+         << std::endl;
+    }
+  }
+
+  std::map<int, unsigned> zone_shard_count;
+  for (unsigned i = 0; i < size; ++i) {
+    ss << "For position " << i << ":";
+    const auto bz = block_zone.find(pool.info.get_shard_zone(shard_id_t(i)));
+    for (int osd : holders[i]) {
+      pg_shard_t shard(osd, shard_id_t(i));
+      const int zone = get_crush_zone(osd);
+      if (one_zone_per_block &&
+          (bz == block_zone.end() || zone != bz->second)) {
+        ss << " skipping " << shard << " (zone " << zone << ")";
+      } else if (zone_shard_count[zone] >= bucket_max) {
+        ss << " skipping " << shard << " (zone at bucket_max "
+           << bucket_max << ")";
+      } else {
+        ss << " selecting " << shard;
+        want[i] = osd;
+        ++zone_shard_count[zone];
+        break;
+      }
+    }
+    if (want[i] == CRUSH_ITEM_NONE) {
+      ss << " failed to fill position";
+    }
+    ss << std::endl;
+  }
+
+  // Backfill an up[i] not chosen for position i only if its block would be
+  // served from its zone once up holds its data, so that a completed
+  // backfill target joins want.  Strays outside want are left out so that
+  // calls restricted to up and acting (from Recovered) reach the same goal.
+  map<int, int> goal_zone;
+  if (one_zone_per_block && want != up) {
+    vector<vector<int>> goal(size);
+    for (unsigned i = 0; i < size; ++i) {
+      if (i < up.size() && up[i] != CRUSH_ITEM_NONE) {
+        goal[i].push_back(up[i]);
+      }
+      if (i < acting.size()) {
+        add_holder(goal[i], i, acting[i]);
+      }
+      add_holder(goal[i], i, want[i]);
+    }
+    goal_zone = choose_block_zones(
+      goal, want, [](const pg_shard_t &) { return true; });
+  }
+  for (unsigned i = 0; i < size && i < up.size(); ++i) {
+    if (up[i] == CRUSH_ITEM_NONE || want[i] == up[i]) {
+      continue;
+    }
+    pg_shard_t shard(up[i], shard_id_t(i));
+    if (one_zone_per_block) {
+      const int zone = get_crush_zone(up[i]);
+      const auto gz = goal_zone.find(pool.info.get_shard_zone(shard.shard));
+      if (gz == goal_zone.end() || gz->second != zone) {
+        ss << "not backfilling up[" << i << "]: " << shard << " (zone "
+           << zone << ")" << std::endl;
+        continue;
+      }
+    } else if (usable(shard)) {
+      continue;
+    }
+    ss << "backfilling up[" << i << "]: " << shard << std::endl;
+    backfill->insert(shard);
+  }
+
+  // acting_backfill includes all want and backfill items.
   for (uint8_t i = 0; i < want.size(); ++i) {
     if (want[i] != CRUSH_ITEM_NONE) {
       acting_backfill->insert(pg_shard_t(want[i], shard_id_t(i)));
@@ -1663,7 +2233,7 @@ PeeringState::select_replicated_primary(
       !primary->second.is_incomplete() &&
       primary->second.last_update >=
         auth_log_shard->second.log_tail) {
-    assert(HAVE_FEATURE(osdmap->get_up_osd_features(), SERVER_NAUTILUS));
+    ceph_assert(HAVE_FEATURE(osdmap->get_up_osd_features(), SERVER_NAUTILUS));
     auto approx_missing_objects =
       primary->second.stats.stats.sum.num_objects_missing;
     auto auth_version = auth_log_shard->second.last_update.version;
@@ -1862,7 +2432,7 @@ class bucket_candidates_t {
 public:
   void add_osd(osd_ord_t ord, osd_id_t osd) {
     // osds will be added in smallest to largest order
-    assert(osds.empty() || osds.back().first <= ord);
+    ceph_assert(osds.empty() || osds.back().first <= ord);
     osds.push_back(std::make_pair(ord, osd));
   }
   osd_id_t pop_osd() {
@@ -1988,7 +2558,10 @@ void PeeringState::calc_replicated_acting_stretch(
       osd,
       pool.info.peering_crush_bucket_barrier,
       pool.info.crush_rule);
-    return &ancestors[ancestor];
+    // as pg_pool_t::stretch_set_can_peer() counts buckets
+    return &ancestors[osdmap->stretch_zones()
+                      ? osdmap->crush->get_non_shadow_id(ancestor)
+                      : ancestor];
   };
 
   unsigned bucket_max = pool.info.size / pool.info.peering_crush_bucket_target;
@@ -2106,7 +2679,9 @@ void PeeringState::calc_replicated_acting_stretch(
    * and then by the ordering token of the next osd */
   bucket_heap_t aheap;
   std::for_each(ancestors.begin(), ancestors.end(), [&](auto &anc) {
-    aheap.push_if_nonempty(anc.second);
+    if (anc.second.get_num_selected() < bucket_max) {
+      aheap.push_if_nonempty(anc.second);
+    }
   });
 
   /* and pull from this heap until it's empty or we have enough.
@@ -2134,24 +2709,21 @@ void PeeringState::calc_replicated_acting_stretch(
 
 bool PeeringState::recoverable(const vector<int> &want) const
 {
-  unsigned num_want_acting = 0;
   set<pg_shard_t> have;
   for (int i = 0; i < (int)want.size(); ++i) {
     if (want[i] != CRUSH_ITEM_NONE) {
-      ++num_want_acting;
       have.insert(
         pg_shard_t(
           want[i],
           pool.info.is_erasure() ? shard_id_t(i) : shard_id_t::NO_SHARD));
     }
   }
-
-  if (num_want_acting < pool.info.min_size) {
-    if (!cct->_conf.get_val<bool>("osd_allow_recovery_below_min_size")) {
-      psdout(10) << "failed, recovery below min size not enabled" << dendl;
-      return false;
-    }
+  if (get_osdmap()->num_acting_below_min_size(pool.info, want) &&
+      !cct->_conf.get_val<bool>("osd_allow_recovery_below_min_size")) {
+    psdout(10) << "failed, recovery below min size not enabled" << dendl;
+    return false;
   }
+
   if (missing_loc.get_recoverable_predicate()(have)) {
     return true;
   } else {
@@ -2194,7 +2766,7 @@ void PeeringState::choose_async_recovery_ec(
     // past the authoritative last_update the same as those equal to it.
     version_t auth_version = auth_info.last_update.version;
     version_t candidate_version = shard_info.last_update.version;
-    assert(HAVE_FEATURE(osdmap->get_up_osd_features(), SERVER_NAUTILUS));
+    ceph_assert(HAVE_FEATURE(osdmap->get_up_osd_features(), SERVER_NAUTILUS));
     auto approx_missing_objects =
       shard_info.stats.stats.sum.num_objects_missing;
     if (auth_version > candidate_version) {
@@ -2217,11 +2789,11 @@ void PeeringState::choose_async_recovery_ec(
     vector<int> candidate_want(*want);
     candidate_want[cur_shard.shard.id] = CRUSH_ITEM_NONE;
     ceph_assert(want_acting_size > 0);
-    --want_acting_size;
-    if ((want_acting_size >= pool.info.min_size) &&
-	recoverable(candidate_want)) {
+    if (recoverable(candidate_want) &&
+        osdmap->acting_set_writeable(pool.info, candidate_want)) {
       want->swap(candidate_want);
       async_recovery->insert(cur_shard);
+      --want_acting_size;
     }
   }
   psdout(20) << "result want=" << *want
@@ -2252,7 +2824,7 @@ void PeeringState::choose_async_recovery_replicated(
     // logs plus historical missing objects as the cost of recovery
     version_t auth_version = auth_info.last_update.version;
     version_t candidate_version = shard_info.last_update.version;
-    assert(HAVE_FEATURE(osdmap->get_up_osd_features(), SERVER_NAUTILUS));
+    ceph_assert(HAVE_FEATURE(osdmap->get_up_osd_features(), SERVER_NAUTILUS));
     auto approx_missing_objects =
       shard_info.stats.stats.sum.num_objects_missing;
     if (auth_version > candidate_version) {
@@ -2271,17 +2843,12 @@ void PeeringState::choose_async_recovery_replicated(
   // take out as many osds as we can for async recovery, in order of cost
   for (auto rit = candidates_by_cost.rbegin();
        rit != candidates_by_cost.rend(); ++rit) {
-    if (want->size() <= pool.info.min_size) {
-      break;
-    }
     pg_shard_t cur_shard = rit->second;
     vector<int> candidate_want(*want);
     for (auto it = candidate_want.begin(); it != candidate_want.end(); ++it) {
       if (*it == cur_shard.osd) {
 	candidate_want.erase(it);
-	if (pool.info.stretch_set_can_peer(candidate_want, *osdmap, NULL)) {
-	  // if we're in stretch mode, we can only remove the osd if it doesn't
-	  // break peering limits.
+        if (osdmap->acting_set_writeable(pool.info, candidate_want)) {
 	  want->swap(candidate_want);
 	  async_recovery->insert(cur_shard);
 	}
@@ -2309,10 +2876,11 @@ void PeeringState::choose_async_recovery_replicated(
  *  3) remove the assertion in PG::PeeringState::Active::react(const AdvMap)
  * TODO!
  */
-bool PeeringState::choose_acting(pg_shard_t &auth_log_shard_id,
+bool PeeringState::choose_acting(pg_shard_t &get_log_shard_id,
 				 bool restrict_to_up_acting,
+				 bool request_pg_temp_change_only,
 				 bool *history_les_bound,
-				 bool request_pg_temp_change_only)
+				 bool *repeat_getlog)
 {
   map<pg_shard_t, pg_info_t> all_info(peer_info.begin(), peer_info.end());
   all_info[pg_whoami] = info;
@@ -2325,9 +2893,12 @@ bool PeeringState::choose_acting(pg_shard_t &auth_log_shard_id,
   }
 
   auto auth_log_shard = find_best_info(all_info, restrict_to_up_acting,
-				       history_les_bound);
+				       true, history_les_bound);
+  auto get_log_shard = find_best_info(all_info, restrict_to_up_acting,
+				    false, history_les_bound);
 
-  if (auth_log_shard == all_info.end()) {
+  if ((auth_log_shard == all_info.end()) ||
+      (get_log_shard == all_info.end())) {
     if (up != acting) {
       psdout(10) << "no suitable info found (incomplete backfills?),"
 		 << " reverting to up" << dendl;
@@ -2341,8 +2912,25 @@ bool PeeringState::choose_acting(pg_shard_t &auth_log_shard_id,
     return false;
   }
 
+  if ((repeat_getlog != nullptr) &&
+      (info.last_update < auth_log_shard->second.last_update) &&
+      pool.info.is_nonprimary_shard(get_log_shard->first.shard)) {
+    // Only EC pools with ec_optimizations enabled:
+    // Our log is behind that of the auth_log_shard and
+    // the get log shard is a non-primary shard and hence may have
+    // a sparse log, get a complete log from the auth_log_shard
+    // first then repeat this step in the state machine to work
+    // out what has to be rolled backwards
+    psdout(10) << "get_log_shard " << get_log_shard->first
+	       << " is ahead but is a non_primary shard" << dendl;
+    psdout(10) << "auth_log_shard " << auth_log_shard->first
+	       << " selected instead" << dendl;
+    get_log_shard = auth_log_shard;
+    *repeat_getlog = true;
+  }
+
   ceph_assert(!auth_log_shard->second.is_incomplete());
-  auth_log_shard_id = auth_log_shard->first;
+  get_log_shard_id = get_log_shard->first;
 
   set<pg_shard_t> want_backfill, want_acting_backfill;
   vector<int> want;
@@ -2358,6 +2946,7 @@ bool PeeringState::choose_acting(pg_shard_t &auth_log_shard_id,
       get_osdmap(),
       ss);
     if (pool.info.is_stretch_pool()) {
+      psdout(20) << "calling calc_replicated_acting_stretch for replicated pool in stretch mode" << dendl;
       calc_replicated_acting_stretch(
 	primary_shard,
 	oldest_log,
@@ -2374,6 +2963,7 @@ bool PeeringState::choose_acting(pg_shard_t &auth_log_shard_id,
 	pool,
 	ss);
     } else {
+      psdout(20) << "calling calc_replicated_acting for replicated pool (non-stretch mode)" << dendl;
       calc_replicated_acting(
 	primary_shard,
 	oldest_log,
@@ -2391,6 +2981,24 @@ bool PeeringState::choose_acting(pg_shard_t &auth_log_shard_id,
 	ss);
     }
   } else {
+    if (pool.info.is_stretch_pool() && pool.info.get_num_zones() > 1) {
+      psdout(20) << "calling calc_ec_acting_stretch for EC pool in stretch mode" << dendl;
+      calc_ec_acting_stretch(
+      auth_log_shard,
+      get_osdmap()->get_pg_size(info.pgid.pgid),
+      acting,
+      up,
+      all_info,
+      restrict_to_up_acting,
+      &want,
+      &want_backfill,
+      &want_acting_backfill,
+      get_osdmap(),
+      pool,
+      missing_loc.get_recoverable_predicate(),
+      ss);
+    } else {
+      psdout(20) << "calling calc_ec_acting for EC pool (non-stretch mode)" << dendl;
     calc_ec_acting(
       auth_log_shard,
       get_osdmap()->get_pg_size(info.pgid.pgid),
@@ -2402,6 +3010,7 @@ bool PeeringState::choose_acting(pg_shard_t &auth_log_shard_id,
       &want_backfill,
       &want_acting_backfill,
       ss);
+    }
   }
   psdout(10) << ss.str() << dendl;
 
@@ -2430,13 +3039,23 @@ bool PeeringState::choose_acting(pg_shard_t &auth_log_shard_id,
                << " from oversized want " << want << dendl;
     want.pop_back();
   }
-  if (want != acting) {
-    psdout(10) << "want " << want << " != acting " << acting
+  if ((want != acting) ||
+      pool.info.is_nonprimary_shard(pg_whoami.shard)) {
+    if (pool.info.is_nonprimary_shard(pg_whoami.shard)) {
+      psdout(10) << "shard " << pg_whoami.shard << " cannot be primary, want "
+	       << pg_vector_string(want)
+	       << " acting " << pg_vector_string(acting)
 	       << ", requesting pg_temp change" << dendl;
+    } else {
+      psdout(10) << "want " << pg_vector_string(want)
+	       << " != acting " << pg_vector_string(acting)
+	       << ", requesting pg_temp change" << dendl;
+    }
     want_acting = want;
 
     if (!cct->_conf->osd_debug_no_acting_change) {
-      if (want_acting == up) {
+      if ((want_acting == up) &&
+	  !pool.info.is_nonprimary_shard(pg_whoami.shard)) {
 	// There can't be any pending backfill if
 	// want is the same as crush map up OSDs.
 	ceph_assert(want_backfill.empty());
@@ -2452,6 +3071,12 @@ bool PeeringState::choose_acting(pg_shard_t &auth_log_shard_id,
     return true;
   want_acting.clear();
   acting_recovery_backfill = want_acting_backfill;
+  acting_recovery_backfill_shard_id_set.clear();
+  for (auto &ps : acting_recovery_backfill) {
+    if (ps.shard != shard_id_t::NO_SHARD) {
+      acting_recovery_backfill_shard_id_set.insert(ps.shard);
+    }
+  }
   psdout(10) << "acting_recovery_backfill is "
 	     << acting_recovery_backfill << dendl;
   ceph_assert(
@@ -2460,6 +3085,21 @@ bool PeeringState::choose_acting(pg_shard_t &auth_log_shard_id,
   if (backfill_targets.empty()) {
     // Caller is GetInfo
     backfill_targets = want_backfill;
+    backfill_target_shard_id_set.clear();
+    for (auto &&i : want_backfill) {
+      if (i.shard != shard_id_t::NO_SHARD) {
+        backfill_target_shard_id_set.insert(i.shard);
+      }
+    }
+    if (pool.info.is_erasure() && pool.info.get_num_zones() > 1) {
+      for (const auto &t : want_backfill) {
+        const auto ti = all_info.find(t);
+        if (ti != all_info.end() && !ti->second.is_incomplete() &&
+            ti->second.last_update >= auth_log_shard->second.log_tail) {
+          usable_backfill_targets.insert(t);
+        }
+      }
+    }
   }
   // Adding !needs_recovery() to let the async_recovery_targets reset after recovery is complete
   ceph_assert(
@@ -2536,6 +3176,19 @@ bool PeeringState::search_for_missing(
       oinfo.last_update != eversion_t()) {
     pg_info_t tinfo(oinfo);
     tinfo.pgid.shard = pg_whoami.shard;
+    // add partial write from our info
+    tinfo.partial_writes_last_complete = info.partial_writes_last_complete;
+    tinfo.partial_writes_last_complete_epoch = info.partial_writes_last_complete_epoch;
+    if (info.partial_writes_last_complete.contains(from.shard)) {
+      apply_pwlc(info.partial_writes_last_complete[from.shard], from, tinfo);
+    }
+    if (!tinfo.partial_writes_last_complete.empty()) {
+      psdout(20) << "sending info to " << from
+		 << " pwlc=e" << tinfo.partial_writes_last_complete_epoch
+		 << ":" << tinfo.partial_writes_last_complete
+		 << " info=" << tinfo
+		 << dendl;
+    }
     ctx.send_info(
       from.osd,
       spg_t(info.pgid.pgid, from.shard),
@@ -2655,12 +3308,23 @@ void PeeringState::activate(
   send_notify = false;
 
   if (is_primary()) {
+    // pwlc merged from peers may still cover entries that peering rolled
+    // back
+    consider_rollback_pwlc(pg_log.get_head());
+    // Update the epoch so that pwlc used by the primary during
+    // peering becomes the definitive copy of pwlc
+    info.partial_writes_last_complete_epoch = get_osdmap_epoch();
+
     // only update primary last_epoch_started if we will go active
     if (acting_set_writeable()) {
       ceph_assert(cct->_conf->osd_find_best_info_ignore_history_les ||
 	     info.last_epoch_started <= activation_epoch);
       info.last_epoch_started = activation_epoch;
       info.last_interval_started = info.history.same_interval_since;
+
+      // updating last_epoch_started ensures that last_update will not
+      // become divergent after activation completes.
+      pg_committed_to = info.last_update;
     }
   } else if (is_acting(pg_whoami)) {
     /* update last_epoch_started on acting replica to whatever the primary sent
@@ -2669,15 +3333,16 @@ void PeeringState::activate(
     if (info.last_epoch_started < activation_epoch) {
       info.last_epoch_started = activation_epoch;
       info.last_interval_started = info.history.same_interval_since;
+
+      // updating last_epoch_started ensures that last_update will not
+      // become divergent after activation completes.
+      pg_committed_to = info.last_update;
     }
   }
 
   auto &missing = pg_log.get_missing();
 
   min_last_complete_ondisk = eversion_t(0,0);  // we don't know (yet)!
-  if (is_primary()) {
-    last_update_ondisk = info.last_update;
-  }
   last_update_applied = info.last_update;
   last_rollback_info_trimmed_to_applied = pg_log.get_can_rollback_to();
 
@@ -2706,7 +3371,7 @@ void PeeringState::activate(
   } else {
     psdout(10) << "activate - not complete, " << missing << dendl;
     info.stats.stats.sum.num_objects_missing = missing.num_missing();
-    pg_log.activate_not_complete(info);
+    pg_log.activate_not_complete(info, pool.info.allows_ecoptimizations());
   }
 
   log_weirdness();
@@ -2728,7 +3393,7 @@ void PeeringState::activate(
     purged.intersection_of(to_trim, info.purged_snaps);
     to_trim.subtract(purged);
 
-    assert(HAVE_FEATURE(upacting_features, SERVER_OCTOPUS));
+    ceph_assert(HAVE_FEATURE(upacting_features, SERVER_OCTOPUS));
     renew_lease(pl->get_mnow());
     // do not schedule until we are actually activated
 
@@ -2759,7 +3424,7 @@ void PeeringState::activate(
 
       psdout(10) << "activate peer osd." << peer << " " << pi << dendl;
 
-      #if defined(WITH_SEASTAR)
+      #ifdef WITH_CRIMSON
       MURef<MOSDPGLog> m;
       #else
       MRef<MOSDPGLog> m;
@@ -2784,6 +3449,13 @@ void PeeringState::activate(
 	if (!pi.is_empty()) {
 	  psdout(10) << "activate peer osd." << peer
 		     << " is up to date, queueing in pending_activators" << dendl;
+          if (!info.partial_writes_last_complete.empty()) {
+	    psdout(20) << "sending info to " << peer
+		       << " pwlc=e" << info.partial_writes_last_complete_epoch
+		       << ":" << info.partial_writes_last_complete
+		       << " info=" << info
+		       << dendl;
+	  }
 	  ctx.send_info(
 	    peer.osd,
 	    spg_t(info.pgid.pgid, peer.shard),
@@ -2802,13 +3474,16 @@ void PeeringState::activate(
       } else if (
 	pg_log.get_tail() > pi.last_update ||
 	pi.last_backfill == hobject_t() ||
-	(backfill_targets.count(*i) && pi.last_backfill.is_max())) {
+        (backfill_targets.count(*i) && pi.last_backfill.is_max() &&
+         !usable_backfill_targets.count(*i))) {
 	/* ^ This last case covers a situation where a replica is not contiguous
 	 * with the auth_log, but is contiguous with this replica.  Reshuffling
 	 * the active set to handle this would be tricky, so instead we just go
 	 * ahead and backfill it anyway.  This is probably preferrable in any
 	 * case since the replica in question would have to be significantly
 	 * behind.
+         * A usable backfill target waits for its zone block to move to it, and
+         * is caught up from the log.
 	 */
 	// backfill
 	pl->get_clog_debug() << info.pgid << " starting backfill to osd." << peer
@@ -2816,6 +3491,8 @@ void PeeringState::activate(
 			       << "] " << pi.last_backfill
 			       << " to " << info.last_update;
 
+	pi.partial_writes_last_complete = info.partial_writes_last_complete;
+	pi.partial_writes_last_complete_epoch = info.partial_writes_last_complete_epoch;
 	pi.last_update = info.last_update;
 	pi.last_complete = info.last_update;
 	pi.set_last_backfill(hobject_t());
@@ -2866,7 +3543,7 @@ void PeeringState::activate(
 	    if (perform_deletes_during_peering() && p->is_delete()) {
 	      pm.rm(p->soid, p->version);
 	    } else {
-	      pm.add_next_event(*p);
+	      pm.add_next_event(*p, pool.info, peer.shard);
 	    }
 	  }
 	}
@@ -2892,6 +3569,13 @@ void PeeringState::activate(
 		   << " missing " << pm << dendl;
       }
     }
+
+    // Every peer above was just sent the current info.history wholesale
+    // (directly via ctx.send_info(), or embedded in the MOSDPGLog sent for
+    // the empty-log/backfill/catch-up cases), so any rebuild-stats
+    // transition latched before or during this peering round has already
+    // reached every peer; the AdvMap retry has nothing left to do for it.
+    rebuild_stats_unshared = false;
 
     // Set up missing_loc
     set<pg_shard_t> complete_shards;
@@ -2976,7 +3660,7 @@ void PeeringState::activate(
   }
   if (acting_set_writeable()) {
     PGLog::LogEntryHandlerRef rollbacker{pl->get_log_handler(t)};
-    pg_log.roll_forward(rollbacker.get());
+    pg_log.roll_forward(&info, rollbacker.get());
   }
 }
 
@@ -2986,6 +3670,7 @@ void PeeringState::share_pg_info()
 
   info.history.refresh_prior_readable_until_ub(pl->get_mnow(),
 					       prior_readable_until_ub);
+  rebuild_stats_unshared = false;
 
   // share new pg_info_t with replicas
   ceph_assert(!acting_recovery_backfill.empty());
@@ -3012,8 +3697,9 @@ void PeeringState::merge_log(
 {
   PGLog::LogEntryHandlerRef rollbacker{pl->get_log_handler(t)};
   pg_log.merge_log(
-    oinfo, std::move(olog), from, info, rollbacker.get(),
-    dirty_info, dirty_big_info);
+    oinfo, std::move(olog), from, info, pool.info, pg_whoami,
+    rollbacker.get(), dirty_info, dirty_big_info,
+    pool.info.allows_ecoptimizations());
 }
 
 void PeeringState::rewind_divergent_log(
@@ -3021,7 +3707,8 @@ void PeeringState::rewind_divergent_log(
 {
   PGLog::LogEntryHandlerRef rollbacker{pl->get_log_handler(t)};
   pg_log.rewind_divergent_log(
-    newhead, info, rollbacker.get(), dirty_info, dirty_big_info);
+    newhead, info, rollbacker.get(), dirty_info, dirty_big_info,
+    pool.info.allows_ecoptimizations(), pg_whoami, pool.info);
 }
 
 
@@ -3048,6 +3735,54 @@ void PeeringState::proc_primary_info(
   }
 }
 
+void PeeringState::consider_adjusting_pwlc(eversion_t last_complete)
+{
+  for (const auto & [shard, versionrange] :
+	 info.partial_writes_last_complete) {
+    auto [fromversion, toversion] = versionrange;
+    if (last_complete > toversion) {
+      // Full writes are being rolled forward, eventually
+      // partial_write will be called to advance pwlc, but we need
+      // to preempt that here before proc_master_log considers
+      // rolling forward partial writes
+      info.partial_writes_last_complete[shard] = std::pair(last_complete,
+							   last_complete);
+      psdout(10) << "shard " << shard << " pwlc rolled forward to "
+		 << info.partial_writes_last_complete[shard] << dendl;
+    } else if (last_complete < toversion) {
+      // A divergent update has advanced pwlc adhead of last_complete,
+      // roll backwards to the last completed full write and then
+      // let proc_master_log roll forward partial writes
+      info.partial_writes_last_complete[shard] = std::pair(last_complete,
+							   last_complete);
+      psdout(10) << "shard " << shard << " pwlc rolled backward to "
+		 << info.partial_writes_last_complete[shard] << dendl;
+    }
+  }
+}
+
+void PeeringState::consider_rollback_pwlc(eversion_t last_complete)
+{
+  for (const auto & [shard, versionrange] :
+	 info.partial_writes_last_complete) {
+    auto [fromversion, toversion] = versionrange;
+    if (last_complete.version < fromversion.version) {
+      // It is possible that we need to rollback pwlc, this can happen if
+      // peering is attempted with an OSD missing but does not manage to
+      // activate (typically because of a wait upthru) before the missing
+      // OSD returns
+      info.partial_writes_last_complete[shard] = std::pair(last_complete,
+							   last_complete);
+      psdout(10) << "shard " << shard << " pwlc rolled back to "
+		 << info.partial_writes_last_complete[shard] << dendl;
+    } else if (last_complete < toversion) {
+      info.partial_writes_last_complete[shard].second = last_complete;
+      psdout(10) << "shard " << shard << " pwlc rolled back to "
+		 << info.partial_writes_last_complete[shard] << dendl;
+    }
+  }
+}
+
 void PeeringState::proc_master_log(
   ObjectStore::Transaction& t, pg_info_t &oinfo,
   pg_log_t&& olog, pg_missing_t&& omissing, pg_shard_t from)
@@ -3056,15 +3791,202 @@ void PeeringState::proc_master_log(
 	     << olog << " " << omissing << dendl;
   ceph_assert(!is_peered() && is_primary());
 
+  if (info.partial_writes_last_complete.contains(from.shard)) {
+    apply_pwlc(info.partial_writes_last_complete[from.shard], from, oinfo,
+	       &olog);
+  }
+
+  const pg_log_entry_t* head_log_entry = nullptr;
+  bool invalidate_stats = false;
+
+  // For partial writes we may be able to keep some of the divergent entries
+  if (pool.info.allows_ecoptimizations() && (olog.head < pg_log.get_head())) {
+    // Iterate backwards to divergence
+    auto p = pg_log.get_log().log.end();
+    while (p != pg_log.get_log().log.begin()) {
+      --p;
+      if (p->version <= olog.head) {
+        if (p->version == olog.head) {
+          head_log_entry = &(*p);
+        }
+        break;
+      }
+    }
+    if (p == pg_log.get_log().log.end()) {
+      // Empty log - probably due to a PG split - nothing to do
+    } else {
+      // After a PG split there may be gaps in the log where entries were
+      // split to the other PG. This can result in olog.head being ahead
+      // of p->version. So long as there are no entries in olog between
+      // p->version and olog.head we can still try to wind forward
+      // partially written entries
+      if (olog.log.empty()) {
+	if (p->version <= olog.head) {
+	  consider_adjusting_pwlc(p->version);
+	  ++p;
+	} else {
+	  consider_adjusting_pwlc(pg_log.get_tail());
+	}
+      } else {
+	const eversion_t olast = olog.log.back().version;
+	if (olast == p->version ||
+	    (olast < p->version && p->version <= olog.head)) {
+	  // Normal case - both logs have entry p->version, or olog has
+	  // no entries between p->version and olog.head
+	  consider_adjusting_pwlc(p->version);
+	  ++p;
+	} else if (olast < p->version) {
+	  // Divergence is before the oldest entry both logs share
+	  consider_adjusting_pwlc(pg_log.get_tail());
+	} else {
+	  // Other log is ahead of the primary log - give up
+	  p = pg_log.get_log().log.end();
+	}
+      }
+    }
+    // See if we can wind forward partially written entries
+    map<pg_shard_t, pg_info_t> all_info(peer_info.begin(), peer_info.end());
+    all_info[pg_whoami] = info;
+    epoch_t max_last_epoch_started;
+    eversion_t min_last_update_acceptable;
+    calculate_maxles_and_minlua(all_info,
+				max_last_epoch_started,
+				min_last_update_acceptable);
+    PGLog::LogEntryHandlerRef rollbacker{pl->get_log_handler(t)};
+    shard_id_set shards_currently_present;
+    for (auto&& [pg_shard, pi] : all_info) {
+      if ((pi.last_update >= min_last_update_acceptable) &&
+	  (pi.last_epoch_started >= max_last_epoch_started)) {
+	shards_currently_present.insert(pg_shard.shard);
+      }
+    }
+    while (p != pg_log.get_log().log.end()) {
+      if (p->is_written_shard(pool.info.get_relative_shard(from.shard))) {
+        psdout(10) << "entry " << p->version << " has written shards "
+		   << p->written_shards << " so is divergent" << dendl;
+	// This entry was meant to be written on from, this is the first
+	// divergent entry
+	break;
+      }
+      // Test if enough shards have the update
+      shard_id_set shards_with_update;
+      shard_id_set shards_without_update;
+      for (auto&& [pg_shard, pi] : all_info) {
+	psdout(20) << "version " << p->version
+		   << " testing osd " << pg_shard
+		   << " written=" << p->written_shards << dendl;
+        if (p->is_written_shard(pool.info.get_relative_shard(pg_shard.shard))) {
+	  if (pi.last_update < p->version) {
+	    if (!shards_with_update.contains(pg_shard.shard)) {
+	      shards_without_update.insert(pg_shard.shard);
+	    }
+	  } else {
+	    shards_with_update.insert(pg_shard.shard);
+	    shards_without_update.erase(pg_shard.shard);
+	  }
+	}
+      }
+      psdout(20) << "shards_with_update=" << shards_with_update
+		 << " shards_without_update=" << shards_without_update
+		 << " shards_currently_present=" << shards_currently_present
+		 << dendl;
+      if (!shard_id_set::intersection(shards_without_update,
+				      shards_currently_present).empty()) {
+	// One or more of the currently present shards is missing this write - this
+	// is the first divergent entry
+	break;
+      }
+      // This entry can be kept, only shards that didn't participate in
+      // the partial write or are not currently present missed the update.
+      // If shards are not currently present there are still enough remaining
+      // shards to reconstruct the data.
+      psdout(20) << "keeping entry " << p->version << dendl;
+      invalidate_stats = true;
+      eversion_t previous_version;
+      if (p == pg_log.get_log().log.begin()) {
+	previous_version = pg_log.get_tail();
+      } else {
+	previous_version = std::prev(p)->version;
+      }
+      rollbacker.get()->partial_write(&info, previous_version, *p);
+      olog.head = p->version;
+      head_log_entry = &(*p);
+
+      // Process the next entry
+      ++p;
+    }
+  }
+
+  // Find the version we want to roll forwards to
+  // Iterate over all shards and see if any have a last_update equal to where we want to roll to
+  // Copy the stats for this shard into oinfo
+  // Set invalidate_stats to false again if we do copy these stats
+  // We will only copy stats if they are copied from a primary, or if they are
+  // copied from a non-primary where the last write was a non-partial write
+  // as the stats of non-primaries are stale after partial writes on objects with clones
+  if (invalidate_stats && pool.info.allows_ecoptimizations()) {
+    for (const auto& [shard, my_info] : peer_info) {
+      if (invalidate_stats && my_info.stats.version == olog.head &&
+          (!pool.info.is_nonprimary_shard(shard.shard) ||
+           (head_log_entry &&
+            head_log_entry->is_written_shard(pool.info.get_relative_shard(shard.shard))))) {
+        oinfo.stats = my_info.stats;
+        invalidate_stats = false;
+        psdout(10) << "keeping stats for " << shard
+                   << " (wanted last update: " << olog.head
+                   << ", stats version: " << my_info.stats.version
+                   << ", shard last update: " << my_info.last_update << ")."
+                   << " Stats: ";
+
+        JSONFormatter f;
+        oinfo.stats.dump(&f);
+        f.flush(*_dout);
+
+        *_dout << dendl;
+      } else {
+        psdout(20) << "not using stats for " << shard
+                   << " (wanted last update: " << olog.head
+                   << ", stats version: " << my_info.stats.version
+                   << ", shard last update: " << my_info.last_update << ")."
+                   << " Stats: ";
+
+        JSONFormatter f;
+        my_info.stats.dump(&f);
+        f.flush(*_dout);
+
+        *_dout << dendl;
+      }
+    }
+  }
+
   // merge log into our own log to build master log.  no need to
   // make any adjustments to their missing map; we are taking their
   // log to be authoritative (i.e., their entries are by definitely
   // non-divergent).
   merge_log(t, oinfo, std::move(olog), from);
+  if (info.last_backfill.is_max() &&
+      (pool.info.allows_ecoptimizations() &&
+       pool.info.is_nonprimary_shard(from.shard) &&
+      (!head_log_entry ||
+       !head_log_entry->is_written_shard(pool.info.get_relative_shard(from.shard))))){
+    invalidate_stats = true;
+  }
+
+  info.stats.stats_invalid |= invalidate_stats;
+  increment_stats_invalidations_counter(rs_process_log_stats_invalidated,
+                                        invalidate_stats);
+  if (invalidate_stats)
+  {
+    psdout(10) << "invalidating stats for " << pg_whoami << dendl;
+  }
   peer_info[from] = oinfo;
   psdout(10) << " peer osd." << from << " now " << oinfo
 	     << " " << omissing << dendl;
   might_have_unfound.insert(from);
+
+  // our log is now authoritative - update pwlc information based
+  // on the log head
+  consider_rollback_pwlc(pg_log.get_head());
 
   // See doc/dev/osd_internals/last_epoch_started
   if (oinfo.last_epoch_started > info.last_epoch_started) {
@@ -3084,16 +4006,21 @@ void PeeringState::proc_master_log(
 
 void PeeringState::proc_replica_log(
   pg_info_t &oinfo,
-  const pg_log_t &olog,
+  pg_log_t &olog,
   pg_missing_t&& omissing,
   pg_shard_t from)
 {
   psdout(10) << "proc_replica_log for osd." << from << ": "
 	     << oinfo << " " << olog << " " << omissing << dendl;
 
-  pg_log.proc_replica_log(oinfo, olog, omissing, from);
+  if (info.partial_writes_last_complete.contains(from.shard)) {
+    apply_pwlc(info.partial_writes_last_complete[from.shard], from, oinfo,
+	       &olog);
+  }
+  pg_log.proc_replica_log(oinfo, olog, omissing, from, pg_whoami, pool.info.allows_ecoptimizations(), pool.info);
 
   peer_info[from] = oinfo;
+  update_peer_info(from, oinfo);
   psdout(10) << " peer osd." << from << " now "
 	     << oinfo << " " << omissing << dendl;
   might_have_unfound.insert(from);
@@ -3199,7 +4126,8 @@ void PeeringState::fulfill_query(const MQuery& query, PeeringCtxWrapper &rctx)
 	query.query_epoch,
 	get_osdmap_epoch(),
 	notify_info.second,
-	past_intervals));
+	past_intervals,
+	local_pg_acting_features));
   } else {
     update_history(query.query.history);
     fulfill_log(query.from, query.query, query.query_epoch);
@@ -3241,14 +4169,28 @@ void PeeringState::try_mark_clean()
 
   state_clear(PG_STATE_FORCED_RECOVERY | PG_STATE_FORCED_BACKFILL);
 
-  share_pg_info();
+  // publish_stats_to_osd() must run before share_pg_info(): it's what
+  // actually closes/records a just-finished vulnerability-window or
+  // active-rebuild episode. share_pg_info() sends info.history to every
+  // peer wholesale. Otherwise, replicas would receive the pre-close view
+  // and if this OSD then stops being primary before anything else re-shares
+  // info (a scrub, an interval change), a promoted peer inherits that stale,
+  // still-open state and records a second, inflated duration for the same
+  // already-closed episode, spanning all the way back to the original onset.
   pl->publish_stats_to_osd();
+  share_pg_info();
   clear_recovery_state();
 }
 
 void PeeringState::split_into(
   pg_t child_pgid, PeeringState *child, unsigned split_bits)
 {
+  bool ec_optimizations_enabled = pool.info.allows_ecoptimizations();
+
+  // splits should be blocked to both the source and target pool
+  // while it is migrating
+  ceph_assert(!pool.info.is_migrating());
+
   child->update_osdmap_ref(get_osdmap());
   child->pool = pool;
 
@@ -3261,12 +4203,18 @@ void PeeringState::split_into(
 
   child->info.last_user_version = info.last_user_version;
 
+  // fix up pwlc - it may refer to log entries that are no longer in the log
+  child->info.partial_writes_last_complete = info.partial_writes_last_complete;
+  child->info.partial_writes_last_complete_epoch = info.partial_writes_last_complete_epoch;
+  pg_log.split_pwlc(info);
+  child->pg_log.split_pwlc(child->info);
+
   info.log_tail = pg_log.get_tail();
   child->info.log_tail = child->pg_log.get_tail();
 
   // reset last_complete, we might have modified pg_log & missing above
-  pg_log.reset_complete_to(&info);
-  child->pg_log.reset_complete_to(&child->info);
+  pg_log.reset_complete_to(&info, ec_optimizations_enabled);
+  child->pg_log.reset_complete_to(&child->info, ec_optimizations_enabled);
 
   // Info
   child->info.history = info.history;
@@ -3296,6 +4244,11 @@ void PeeringState::split_into(
   child->info.stats.snaptrim_duration = 0.0;
   child->info.last_epoch_started = info.last_epoch_started;
   child->info.last_interval_started = info.last_interval_started;
+
+  increment_stats_invalidations_counter(rs_pg_split_parent_stats_invalidated,
+                                        info.stats.stats_invalid);
+  increment_stats_invalidations_counter(rs_pg_split_child_stats_invalidated,
+                                        child->info.stats.stats_invalid);
 
   // There can't be recovery/backfill going on now
   int primary, up_primary;
@@ -3338,6 +4291,10 @@ void PeeringState::merge_from(
   unsigned split_bits,
   const pg_merge_meta_t& last_pg_merge_meta)
 {
+  // merges should be blocked to both the source and target pool
+  // while it is migrating
+  ceph_assert(!pool.info.is_migrating());
+
   bool incomplete = false;
   if (info.last_complete != info.last_update ||
       info.is_incomplete() ||
@@ -3361,11 +4318,12 @@ void PeeringState::merge_from(
   }
 
   PGLog::LogEntryHandlerRef handler{pl->get_log_handler(rctx.transaction)};
-  pg_log.roll_forward(handler.get());
+  pg_log.roll_forward(&info, handler.get());
 
   info.last_complete = info.last_update;  // to fake out trim()
   pg_log.reset_recovery_pointers();
-  pg_log.trim(info.last_update, info);
+  const bool migration_src = pool.info.is_migration_src();
+  pg_log.trim(info.last_update, info, true, false, migration_src);
 
   vector<PGLog*> log_from;
   for (auto& i : sources) {
@@ -3400,10 +4358,10 @@ void PeeringState::merge_from(
     // prepare log
     PGLog::LogEntryHandlerRef handler{
       source->pl->get_log_handler(rctx.transaction)};
-    source->pg_log.roll_forward(handler.get());
+    source->pg_log.roll_forward(&info, handler.get());
     source->info.last_complete = source->info.last_update;  // to fake out trim()
     source->pg_log.reset_recovery_pointers();
-    source->pg_log.trim(source->info.last_update, source->info);
+    source->pg_log.trim(source->info.last_update, source->info, true, false, migration_src);
     log_from.push_back(&source->pg_log);
 
     // combine stats
@@ -3418,6 +4376,18 @@ void PeeringState::merge_from(
     if (past_intervals.empty() && !source->past_intervals.empty()) {
       psdout(10) << "taking source's past_intervals" << dendl;
       past_intervals = source->past_intervals;
+    }
+
+    // merge pwlc - reset
+    if (!info.partial_writes_last_complete.empty()) {
+      for (auto &&[shard, versionrange] :
+	   info.partial_writes_last_complete) {
+	auto &&[old_v,  new_v] = versionrange;
+	old_v = new_v = info.last_update;
+      }
+      info.partial_writes_last_complete_epoch = get_osdmap_epoch();
+      psdout(10) << "merged pwlc=e" << info.partial_writes_last_complete_epoch
+		 << ":" << info.partial_writes_last_complete << dendl;
     }
   }
 
@@ -3647,8 +4617,10 @@ void PeeringState::update_calc_stats()
       int64_t peer_num_objects =
         std::max((int64_t)0, peer.second.stats.stats.sum.num_objects);
       // Backfill targets always track num_objects accurately
-      // all other peers track missing accurately.
-      if (is_backfill_target(peer.first)) {
+      // all other peers track missing accurately, as do usable backfill
+      // targets, which are caught up from the log.
+      if (is_backfill_target(peer.first) &&
+          !usable_backfill_targets.count(peer.first)) {
         missing = std::max((int64_t)0, num_objects - peer_num_objects);
       } else {
 	auto pm_it = peer_missing.find(peer.first);
@@ -3869,6 +4841,7 @@ std::optional<pg_stat_t> PeeringState::prepare_stats_for_publish(
   }
 
   utime_t now = ceph_clock_now();
+
   if (info.stats.state != state) {
     info.stats.last_change = now;
     // Optimistic estimation, if we just find out an inactive PG,
@@ -3913,8 +4886,7 @@ std::optional<pg_stat_t> PeeringState::prepare_stats_for_publish(
   // when there is no change in osdmap,
   // update info.stats.reported_epoch by the number of time seconds.
   utime_t cutoff_time = now;
-  cutoff_time -=
-      cct->_conf.get_val<int64_t>("osd_pg_stat_report_interval_max_seconds");
+  cutoff_time -= *osd_pg_stat_report_interval_max_seconds;
   const bool is_time_expired = cutoff_time > info.stats.last_fresh;
 
   // 500 epoch osdmaps are also the minimum number of osdmaps that mon must retain.
@@ -3922,8 +4894,7 @@ std::optional<pg_stat_t> PeeringState::prepare_stats_for_publish(
   // it can be considered that the one reported by pgid is too old and needs to be updated.
   // to facilitate mon trim osdmaps
   epoch_t cutoff_epoch = info.stats.reported_epoch;
-  cutoff_epoch +=
-      cct->_conf.get_val<int64_t>("osd_pg_stat_report_interval_max_epochs");
+  cutoff_epoch += *osd_pg_stat_report_interval_max_epochs;
   const bool is_epoch_behind = cutoff_epoch < get_osdmap_epoch();
 
   if (pg_stats_publish && pre_publish == *pg_stats_publish &&
@@ -3944,15 +4915,158 @@ std::optional<pg_stat_t> PeeringState::prepare_stats_for_publish(
       info.stats.last_active = now;
     if (info.stats.state & (PG_STATE_ACTIVE|PG_STATE_PEERED))
       info.stats.last_peered = now;
-    info.stats.last_unstale = now;
+    if ((info.stats.state & PG_STATE_STALE) == 0)
+      info.stats.last_unstale = now;
     if ((info.stats.state & PG_STATE_DEGRADED) == 0)
       info.stats.last_undegraded = now;
     if ((info.stats.state & PG_STATE_UNDERSIZED) == 0)
       info.stats.last_fullsized = now;
 
+    /**
+     * PG vulnerability-window tracking.
+     *
+     *  A "vulnerability window" is the wall-clock span from the moment a PG
+     * first loses redundancy or placement health -- it enters
+     * DEGRADED/UNDERSIZED, or shows missing (degraded) / misplaced objects
+     * -- until it next returns to active+clean. Three pg_history_t fields
+     * (persisted with the PG info, and genuinely merged across peers on
+     * every peering info exchange -- see pg_history_t::merge()) track it:
+     *  - last_degraded: latched, on the first publish of a new window, to
+     *    the onset (last_change, i.e. when the state transition happened),
+     *    and never moved again -- neither while the episode is open nor
+     *    after it is recorded.
+     *  - vuln_window_reported: the "recorded up to" marker. When a window
+     *    is recorded, this advances to the time of the clean publish that
+     *    closed it, so a later publish (this OSD's own, a peer's after a
+     *    handover, or this OSD's own after a restart) can tell "this onset
+     *    was already recorded" apart from "there's a real, unreported
+     *    episode" without ever moving last_degraded itself.
+     *  - last_clean: set to vuln_window_reported's value when a window is
+     *    recorded, and not read by this logic. It is kept only so a peer
+     *    on older code, whose merge() anchors on it, sees the same
+     *    open/closed state.
+     * A window is open and unrecorded exactly when last_degraded >
+     * vuln_window_reported; it closes on the first publish of a clean PG
+     * after the onset.
+     *
+     * A clean publish deliberately leaves pg_history_t unchanged outside
+     * that close: stats are published on every client write, and a
+     * pg_history_t change forces prepare_info_keymap() to write the full
+     * _info instead of _fastinfo. Only pg_stat_t.last_clean, which
+     * _fastinfo covers, is stamped above on each clean publish. That
+     * pg_stat_t field is wholesale-copied from peers during peering, so
+     * the close below does not read it.
+     *
+     * pg_stat_t.last_degraded is re-derived from pg_history_t on every
+     * publish, below, purely for external reporting (ceph pg query/pg
+     * dump) -- pg_history_t is the source of truth for it.
+     *
+     * Scope: this counter measures *exposure* time, not data-movement time.
+     * An empty or dataless window still counts (durability risk exists from
+     * the state transition itself, independent of whether any object was
+     * ever at risk), and a misplacement-only window (e.g. benign CRUSH
+     * rebalancing) still counts, indistinguishable here from a genuine failure
+     * -- separating those needs OSDMap correlation, tracked separately.
+     * pg_rebuild_duration is a companion counter for the active
+     * recovery/backfill portion of the window only.
+     */
+    if (is_primary()) {
+      const int64_t num_degraded  = info.stats.stats.sum.num_objects_degraded;
+      const int64_t num_misplaced = info.stats.stats.sum.num_objects_misplaced;
+      // Deliberately read the live state bits (is_degraded()/is_undersized()),
+      // rather than info.stats.state which is a snapshot synced earlier in this
+      // same function, *before* update_calc_stats(). The state_set()/
+      // state_clear(PG_STATE_DEGRADED) above, called after update_calc_stats()
+      // had a chance to update the live "state". Therefore, on a call where the
+      // PG just became clean, info.stats.state can still carry a stale DEGRADED
+      // and miss closing the window.
+      const bool vulnerable =
+        is_degraded() || is_undersized() ||
+        num_degraded > 0 || num_misplaced > 0;
+
+      if (vulnerable) {
+        // Latch the window onset once, on the first publish of a new
+        // window. last_degraded <= vuln_window_reported means there is no
+        // currently-open, not-yet-recorded window (either never opened, or
+        // the previous one was already recorded). Prefer last_change (when
+        // the state transition happened) over "now" so the window includes
+        // the pre-publish detection lag.
+        if (info.history.last_degraded <= info.history.vuln_window_reported) {
+          info.history.last_degraded =
+            (info.stats.last_change > info.stats.last_clean)
+              ? info.stats.last_change : now;
+          psdout(15) << "rebuild-stats: vulnerability window opened for "
+                     << info.pgid << " at " << info.history.last_degraded
+                     << dendl;
+           // Mark info dirty here and let PG::publish_stats_to_osd() force an
+           // immediate, standalone write if nothing else is already about to.
+          dirty_info = true;
+          // Also flag that replicas don't know about this onset yet.
+          // Active::react(AdvMap) retries share_pg_info() on our behalf until
+          // one actually goes out, the same way it does for a recorded close.
+          rebuild_stats_unshared = true;
+        }
+      } else if (info.history.last_degraded > info.history.vuln_window_reported &&
+                 (info.stats.state & PG_STATE_CLEAN) &&
+                 now > info.history.last_degraded) {
+        // A previously-latched, not-yet-recorded window has closed: this
+        // is a publish of a clean PG after the latched onset. (Leaving the
+        // vulnerable state without reaching clean -- e.g. a transient
+        // mid-peering reading where the degraded count momentarily drops
+        // to zero -- does not take this branch, so the window stays open
+        // until the PG is genuinely clean.) Record it once, then advance
+        // vuln_window_reported so it is never recorded again (by a later
+        // publish, a peer that inherits this history, or this OSD after a
+        // restart) -- last_degraded itself stays pinned at the true onset.
+        const utime_t dur = now - info.history.last_degraded;
+        if (dur.to_msec() > 0) {
+          PerfCounters &perf = pl->get_peering_perf();
+          // tinc_with_max() accumulates the sum/avgcount AND tracks the
+          // longest single window (exposed as pg_vulnerability_duration's
+          // max_inc) with an atomic compare-exchange -- recoverystate_perf
+          // is one OSD-wide object shared by every PG shard. There is no
+          // built-in running min, so a companion gauge is updated the same
+          // way via set_min_nonzero(). Both are nanosecond-precision, so a
+          // sub-second window is not lost.
+          perf.tinc_with_max(rs_pg_vulnerability_duration, dur);
+          perf.set_min_nonzero(rs_pg_vulnerability_duration_min, dur.to_nsec());
+          psdout(15) << "rebuild-stats: recorded vulnerability window for "
+                     << info.pgid << " onset=" << info.history.last_degraded
+                     << " duration=" << dur << dendl;
+        } else {
+          psdout(15) << "rebuild-stats: discarded vulnerability window for "
+                     << info.pgid << " duration=" << dur
+                     << " (below timer resolution)" << dendl;
+        }
+        info.history.vuln_window_reported = now;
+        info.history.last_clean = now;
+         // Mark dirty so a standalone write can be forced if needed, rather
+         // than relying on an unrelated future transaction to pick this up.
+         // Also flag that replicas don't know about this close yet: not every
+         // caller of publish_stats_to_osd() is try_mark_clean() (which always
+         // shares right after), so Active::react(AdvMap) retries
+         // share_pg_info() on our behalf until one actually goes out.
+        dirty_info = true;
+        rebuild_stats_unshared = true;
+      }
+      // pg_history_t is the source of truth for last_degraded; mirror it into
+      // pg_stat_t for external reporting (ceph pg query/pg dump), and resend
+      // immediately since it or last_clean may have just changed above.
+      info.stats.last_degraded = info.history.last_degraded;
+      pre_publish.last_degraded = info.stats.last_degraded;
+      pre_publish.last_clean = info.stats.last_clean;
+    }
+
     psdout(15) << "publish_stats_to_osd " << pre_publish.reported_epoch
 	       << ":" << pre_publish.reported_seq << dendl;
     return std::make_optional(std::move(pre_publish));
+  }
+}
+
+void PeeringState::increment_stats_invalidations_counter(int stats_invalidation_counter,
+                                                         bool invalidation_state) {
+  if (invalidation_state) {
+    pl->get_peering_perf().inc(stats_invalidation_counter);
   }
 }
 
@@ -4049,8 +5163,14 @@ void PeeringState::dump_peering_state(Formatter *f)
 void PeeringState::update_stats(
   std::function<bool(pg_history_t &, pg_stat_t &)> f,
   ObjectStore::Transaction *t) {
+  bool previous_stats_invalidation = info.stats.stats_invalid;
   if (f(info.history, info.stats)) {
     pl->publish_stats_to_osd();
+  }
+
+  if (previous_stats_invalidation != info.stats.stats_invalid) {
+    increment_stats_invalidations_counter(rs_update_stats_invalidated,
+                                          info.stats.stats_invalid);
   }
 
   if (t) {
@@ -4068,7 +5188,7 @@ void PeeringState::update_stats_wo_resched(
 bool PeeringState::append_log_entries_update_missing(
   const mempool::osd_pglog::list<pg_log_entry_t> &entries,
   ObjectStore::Transaction &t, std::optional<eversion_t> trim_to,
-  std::optional<eversion_t> roll_forward_to)
+  std::optional<eversion_t> pg_committed_to)
 {
   ceph_assert(!entries.empty());
   ceph_assert(entries.begin()->version > info.last_update);
@@ -4078,14 +5198,18 @@ bool PeeringState::append_log_entries_update_missing(
     pg_log.append_new_log_entries(
       info.last_backfill,
       entries,
-      rollbacker.get());
+      &info,
+      rollbacker.get(),
+      pool.info,
+      pg_whoami.shard,
+      pool.info.allows_ecoptimizations());
 
-  if (roll_forward_to && entries.rbegin()->soid > info.last_backfill) {
-    pg_log.roll_forward(rollbacker.get());
+  if (pg_committed_to && entries.rbegin()->soid > info.last_backfill) {
+    pg_log.roll_forward(&info, rollbacker.get());
   }
-  if (roll_forward_to && *roll_forward_to > pg_log.get_can_rollback_to()) {
-    pg_log.roll_forward_to(*roll_forward_to, rollbacker.get());
-    last_rollback_info_trimmed_to_applied = *roll_forward_to;
+  if (pg_committed_to && *pg_committed_to > pg_log.get_can_rollback_to()) {
+    pg_log.roll_forward_to(*pg_committed_to, &info, rollbacker.get());
+    last_rollback_info_trimmed_to_applied = *pg_committed_to;
   }
 
   info.last_update = pg_log.get_head();
@@ -4095,11 +5219,20 @@ bool PeeringState::append_log_entries_update_missing(
     info.last_complete = info.last_update;
   }
   info.stats.stats_invalid = info.stats.stats_invalid || invalidate_stats;
-
+  increment_stats_invalidations_counter(rs_append_log_stats_invalidated,
+                                        invalidate_stats);
   psdout(20) << "trim_to bool = " << bool(trim_to)
 	     << " trim_to = " << (trim_to ? *trim_to : eversion_t()) << dendl;
-  if (trim_to)
-    pg_log.trim(*trim_to, info);
+  if (trim_to) {
+    eversion_t trim = *trim_to;
+    if (pool.info.allows_ecoptimizations() &&
+	(trim > pg_log.get_can_rollback_to())) {
+      // An exceptionally long sequence of partial writes followed by a full
+      // write can result in trim_to being ahead of crt
+      trim = pg_log.get_can_rollback_to();
+    }
+    pg_log.trim(trim, info, true, false, pool.info.is_migration_src());
+  }
   dirty_info = true;
   write_if_dirty(t);
   return invalidate_stats;
@@ -4109,12 +5242,13 @@ void PeeringState::merge_new_log_entries(
   const mempool::osd_pglog::list<pg_log_entry_t> &entries,
   ObjectStore::Transaction &t,
   std::optional<eversion_t> trim_to,
-  std::optional<eversion_t> roll_forward_to)
+  std::optional<eversion_t> pg_committed_to)
 {
   psdout(10) << entries << dendl;
   ceph_assert(is_primary());
 
-  bool rebuild_missing = append_log_entries_update_missing(entries, t, trim_to, roll_forward_to);
+  bool rebuild_missing = append_log_entries_update_missing(
+    entries, t, trim_to, pg_committed_to);
   for (auto i = acting_recovery_backfill.begin();
        i != acting_recovery_backfill.end();
        ++i) {
@@ -4135,9 +5269,13 @@ void PeeringState::merge_new_log_entries(
       NULL,
       pmissing,
       NULL,
+      pool.info,
+      peer.shard,
       dpp);
     pinfo.last_update = info.last_update;
     pinfo.stats.stats_invalid = pinfo.stats.stats_invalid || invalidate_stats;
+    increment_stats_invalidations_counter(rs_merge_log_stats_invalidated,
+                                          invalidate_stats);
     rebuild_missing = rebuild_missing || invalidate_stats;
   }
 
@@ -4157,7 +5295,7 @@ void PeeringState::merge_new_log_entries(
   }
 }
 
-void PeeringState::add_log_entry(const pg_log_entry_t& e, bool applied)
+void PeeringState::add_log_entry(const pg_log_entry_t& e, ObjectStore::Transaction &t, bool applied)
 {
   // raise last_complete only if we were previously up to date
   if (info.last_complete == info.last_update)
@@ -4173,8 +5311,9 @@ void PeeringState::add_log_entry(const pg_log_entry_t& e, bool applied)
     info.last_user_version = e.user_version;
 
   // log mutation
-  pg_log.add(e, applied);
-  psdout(10) << "add_log_entry " << e << dendl;
+  enum PGLog::NonPrimary nonprimary{pool.info.is_nonprimary_shard(info.pgid.shard)};
+  PGLog::LogEntryHandlerRef handler{pl->get_log_handler(t)};
+  pg_log.add(e, nonprimary, applied, &info, handler.get());
 }
 
 
@@ -4182,11 +5321,25 @@ void PeeringState::append_log(
   vector<pg_log_entry_t>&& logv,
   eversion_t trim_to,
   eversion_t roll_forward_to,
-  eversion_t mlcod,
+  eversion_t pct,
   ObjectStore::Transaction &t,
   bool transaction_applied,
   bool async)
 {
+  /* With EC optimisations on, it is possible that we are told to commit a
+   * version we don't have. This happens when the multiple transactions were
+   * in flight and the last was a partial write.
+   * While this is technically valid, there are a number of asserts which can
+   * be avoided by refusing to roll forward beyond the head of the log.
+   */
+  if (pool.info.allows_ecoptimizations()) {
+    if (roll_forward_to > pg_log.get_head()) {
+      roll_forward_to = pg_log.get_head();
+    }
+    if (pct > pg_log.get_head()) {
+      pct = pg_log.get_head();
+    }
+  }
   /* The primary has sent an info updating the history, but it may not
    * have arrived yet.  We want to make sure that we cannot remember this
    * write without remembering that it happened in an interval which went
@@ -4200,6 +5353,8 @@ void PeeringState::append_log(
   }
   psdout(10) << "append_log " << pg_log.get_log() << " " << logv << dendl;
 
+  bool invalidate_pwlc = false;
+
   PGLog::LogEntryHandlerRef handler{pl->get_log_handler(t)};
   if (!transaction_applied) {
      /* We must be a backfill or async recovery peer, so it's ok if we apply
@@ -4211,25 +5366,44 @@ void PeeringState::append_log(
       * from the backend and we do not end up in a situation, where the
       * object is deleted before we can _merge_object_divergent_entries().
       */
-    pg_log.skip_rollforward();
+    pg_log.skip_rollforward(&info, handler.get());
+    invalidate_pwlc = true;
   }
 
   for (auto p = logv.begin(); p != logv.end(); ++p) {
-    add_log_entry(*p, transaction_applied);
+    add_log_entry(*p, t, transaction_applied);
 
     /* We don't want to leave the rollforward artifacts around
      * here past last_backfill.  It's ok for the same reason as
      * above */
-    if (transaction_applied &&
-	p->soid > info.last_backfill) {
-      pg_log.roll_forward(handler.get());
+    if (transaction_applied && !is_acting(pg_whoami)) {
+      psdout(20) << __func__
+             << ": rolling forward because of backfill/async_recovery, soid="
+             << p->soid << " entry=" << *p << dendl;
+      pg_log.roll_forward(&info, handler.get());
+      invalidate_pwlc = true;
     }
   }
   if (transaction_applied && roll_forward_to > pg_log.get_can_rollback_to()) {
     pg_log.roll_forward_to(
       roll_forward_to,
+      &info,
       handler.get());
     last_rollback_info_trimmed_to_applied = roll_forward_to;
+  }
+
+  if (invalidate_pwlc) {
+    /* Invalidate pwlc for this shard until the next interval when
+     * it will be updated with the pwlc from another shard
+     */
+    for (auto & [shard, versionrange] :
+           info.partial_writes_last_complete) {
+      auto & [fromversion, toversion] = versionrange;
+      fromversion.epoch = 0;
+      fromversion.version = eversion_t::max().version;
+      toversion = fromversion;
+    }
+    info.partial_writes_last_complete_epoch = 0;
   }
 
   psdout(10) << "approx pg log length =  "
@@ -4241,14 +5415,20 @@ void PeeringState::append_log(
   if (!transaction_applied || async)
     psdout(10) << pg_whoami
 	       << " is async_recovery or backfill target" << dendl;
-  pg_log.trim(trim_to, info, transaction_applied, async);
+  if (pool.info.allows_ecoptimizations() &&
+      (trim_to > pg_log.get_can_rollback_to())) {
+    // An exceptionally long sequence of partial writes followed by a full
+    // write can result in trim_to being ahead of crt
+    trim_to = pg_log.get_can_rollback_to();
+  }
+  pg_log.trim(trim_to, info, transaction_applied, async, pool.info.is_migration_src());
 
   // update the local pg, pg log
   dirty_info = true;
   write_if_dirty(t);
 
   if (!is_primary())
-    min_last_complete_ondisk = mlcod;
+    pg_committed_to = pct;
 }
 
 void PeeringState::recover_got(
@@ -4263,7 +5443,7 @@ void PeeringState::recover_got(
      * to roll it back anyway (and we'll be rolled forward shortly
      * anyway) */
     PGLog::LogEntryHandlerRef handler{pl->get_log_handler(t)};
-    pg_log.roll_forward_to(v, handler.get());
+    pg_log.roll_forward_to(v, &info, handler.get());
   }
 
   psdout(10) << "got missing " << oid << " v " << v << dendl;
@@ -4279,7 +5459,7 @@ void PeeringState::recover_got(
     psdout(10) << "last_complete now " << info.last_complete
 	       << " log.complete_to at end" << dendl;
     //below is not true in the repair case.
-    //assert(missing.num_missing() == 0);  // otherwise, complete_to was wrong.
+    //ceph_assert(missing.num_missing() == 0);  // otherwise, complete_to was wrong.
     ceph_assert(info.last_complete == info.last_update);
   }
 
@@ -4351,7 +5531,7 @@ void PeeringState::force_object_missing(
       peer_missing[peer].add(soid, version, eversion_t(), false);
     } else {
       pg_log.missing_add(soid, version, eversion_t());
-      pg_log.reset_complete_to(&info);
+      pg_log.reset_complete_to(&info, pool.info.allows_ecoptimizations());
       pg_log.set_last_requested(0);
     }
   }
@@ -4388,7 +5568,7 @@ void PeeringState::pre_submit_op(
       continue;
     requires_missing_loc = true;
     for (auto &&entry: logv) {
-      peer_missing[i].add_next_event(entry);
+      peer_missing[i].add_next_event(entry, pool.info, i.shard);
     }
   }
 
@@ -4435,7 +5615,7 @@ void PeeringState::recovery_committed_to(eversion_t version)
 
 void PeeringState::complete_write(eversion_t v, eversion_t lc)
 {
-  last_update_ondisk = v;
+  pg_committed_to = v;
   last_complete_ondisk = lc;
   calc_min_last_complete_ondisk();
 }
@@ -4469,8 +5649,8 @@ void PeeringState::calc_trim_to()
     }
     psdout(10) << "calc_trim_to " << pg_trim_to << " -> " << new_trim_to << dendl;
     pg_trim_to = new_trim_to;
-    assert(pg_trim_to <= pg_log.get_head());
-    assert(pg_trim_to <= min_last_complete_ondisk);
+    ceph_assert(pg_trim_to <= pg_log.get_head());
+    ceph_assert(pg_trim_to <= min_last_complete_ondisk);
   }
 }
 
@@ -4482,7 +5662,7 @@ void PeeringState::calc_trim_to_aggressive()
   eversion_t limit = std::min({
     pg_log.get_head(),
     pg_log.get_can_rollback_to(),
-    last_update_ondisk});
+    pg_committed_to});
   psdout(10) << "limit = " << limit << dendl;
 
   if (limit != eversion_t() &&
@@ -4497,29 +5677,54 @@ void PeeringState::calc_trim_to_aggressive()
 	cct->_conf->osd_pg_log_trim_max >= cct->_conf->osd_pg_log_trim_min) {
       return;
     }
-    auto it = pg_log.get_log().log.begin(); // oldest log entry
-    auto rit = pg_log.get_log().log.rbegin();
-    eversion_t by_n_to_keep; // start from tail
-    eversion_t by_n_to_trim = eversion_t::max(); // start from head
-    for (size_t i = 0; it != pg_log.get_log().log.end(); ++it, ++rit) {
-      i++;
-      if (i > target && by_n_to_keep == eversion_t()) {
-        by_n_to_keep = rit->version;
+    // Keep the newest `target` entries and trim at most num_to_trim from the
+    // tail. Versions grow towards the head, so the trim point is the entry
+    // min(num_to_trim, size - target) from the tail: walk only that far,
+    // not `target` entries from the head as well. num_to_trim is 0 when
+    // osd_pg_log_trim_max is 0; the trim point is then the oldest entry.
+    const auto& log = pg_log.get_log().log;
+    const size_t len = log.size();
+#ifndef NDEBUG
+    // Debug builds also run the previous algorithm, which walked the log from
+    // both ends, and check that the trim point is the same.
+    auto walk_both_ends = [&]() -> std::optional<eversion_t> {
+      auto it = log.begin(); // oldest log entry
+      auto rit = log.rbegin();
+      eversion_t by_n_to_keep; // start from tail
+      eversion_t by_n_to_trim = eversion_t::max(); // start from head
+      for (size_t i = 0; it != log.end(); ++it, ++rit) {
+        i++;
+        if (i > target && by_n_to_keep == eversion_t()) {
+          by_n_to_keep = rit->version;
+        }
+        if (i >= num_to_trim && by_n_to_trim == eversion_t::max()) {
+          by_n_to_trim = it->version;
+        }
+        if (by_n_to_keep != eversion_t() &&
+            by_n_to_trim != eversion_t::max()) {
+          break;
+        }
       }
-      if (i >= num_to_trim && by_n_to_trim == eversion_t::max()) {
-        by_n_to_trim = it->version;
+      if (by_n_to_keep == eversion_t()) {
+        return std::nullopt;
       }
-      if (by_n_to_keep != eversion_t() &&
-          by_n_to_trim != eversion_t::max()) {
-        break;
-      }
-    }
-
-    if (by_n_to_keep == eversion_t()) {
+      return std::min({by_n_to_keep, by_n_to_trim, limit});
+    };
+#endif
+    if (len <= target) {
+#ifndef NDEBUG
+      ceph_assert(!walk_both_ends());
+#endif
       return;
     }
+    auto it = log.begin(); // oldest log entry
+    std::advance(it, std::min<uint64_t>(std::max<uint64_t>(num_to_trim, 1),
+                                        len - target) - 1);
 
-    pg_trim_to = std::min({by_n_to_keep, by_n_to_trim, limit});
+    pg_trim_to = std::min(it->version, limit);
+#ifndef NDEBUG
+    ceph_assert(walk_both_ends() == pg_trim_to);
+#endif
     psdout(10) << "pg_trim_to now " << pg_trim_to << dendl;
     ceph_assert(pg_trim_to <= pg_log.get_head());
   }
@@ -4529,6 +5734,15 @@ void PeeringState::apply_op_stats(
   const hobject_t &soid,
   const object_stat_sum_t &delta_stats)
 {
+  psdout(20) << fmt::format(
+	"apply_op_stats {} d.objs={} d.clns={} d.bytes={}"
+	" -> objs={} clns={} bytes={}",
+	soid, delta_stats.num_objects, delta_stats.num_object_clones,
+	delta_stats.num_bytes,
+	info.stats.stats.sum.num_objects + delta_stats.num_objects,
+	info.stats.stats.sum.num_object_clones + delta_stats.num_object_clones,
+	info.stats.stats.sum.num_bytes + delta_stats.num_bytes)
+	     << dendl;
   info.stats.stats.add(delta_stats);
   info.stats.stats.floor(0);
 
@@ -4627,7 +5841,11 @@ PeeringState::Crashed::Crashed(my_context ctx)
     NamedState(context< PeeringMachine >().state_history, "Crashed")
 {
   context< PeeringMachine >().log_enter(state_name);
-  ceph_abort_msg("we got a bad state machine event");
+  auto& machine = context< PeeringMachine >();
+  ceph_abort_msg(
+    std::string("bad state machine event in state '") +
+    (machine.last_exited_state ? machine.last_exited_state : "unknown") +
+    "': " + machine.last_event_desc);
 }
 
 
@@ -4642,8 +5860,7 @@ PeeringState::Initial::Initial(my_context ctx)
 boost::statechart::result PeeringState::Initial::react(const MNotifyRec& notify)
 {
   DECLARE_LOCALS;
-  ps->proc_replica_info(
-    notify.from, notify.notify.info, notify.notify.epoch_sent);
+  ps->proc_replica_notify(notify.from, notify.notify);
   ps->set_last_peering_reset();
   return transit< Primary >();
 }
@@ -4796,7 +6013,8 @@ boost::statechart::result PeeringState::Reset::react(const ActMap&)
 	ps->get_osdmap_epoch(),
 	ps->get_osdmap_epoch(),
 	ps->info,
-	ps->past_intervals));
+	ps->past_intervals,
+	ps->local_pg_acting_features));
   }
 
   ps->update_heartbeat_peers();
@@ -4872,7 +6090,11 @@ PeeringState::Primary::Primary(my_context ctx)
     ps->info.stats.last_active = t;
     ps->info.stats.last_change = t;
     ps->info.stats.last_peered = t;
+    ps->info.history.last_clean = t;
+    ps->info.history.last_degraded = t;
+    ps->info.history.vuln_window_reported = t;
     ps->info.stats.last_clean = t;
+    ps->info.stats.last_degraded = t;
     ps->info.stats.last_unstale = t;
     ps->info.stats.last_undegraded = t;
     ps->info.stats.last_fullsized = t;
@@ -4886,8 +6108,7 @@ boost::statechart::result PeeringState::Primary::react(const MNotifyRec& notevt)
 {
   DECLARE_LOCALS;
   psdout(7) << "handle_pg_notify from osd." << notevt.from << dendl;
-  ps->proc_replica_info(
-    notevt.from, notevt.notify.info, notevt.notify.epoch_sent);
+  ps->proc_replica_notify(notevt.from, notevt.notify);
   return discard_event();
 }
 
@@ -5053,6 +6274,85 @@ void PeeringState::Peering::exit()
   pl->get_peering_perf().tinc(rs_peering_latency, dur);
 }
 
+#undef dout_prefix
+#define dout_prefix (dpp->gen_prefix(*_dout)) \
+        << "PeeringState::" << __func__ << " "
+
+void PeeringState::arm_rebuild_span()
+{
+  if (info.history.last_rebuild_active_start <=
+      info.history.rebuild_span_reported) {
+    info.history.last_rebuild_active_start = ceph_clock_now();
+    ldout(cct, 15) << "rebuild-stats: active-rebuild span armed for "
+                   << info.pgid << " at "
+                   << info.history.last_rebuild_active_start << dendl;
+    // Mark info dirty and let PG::publish_stats_to_osd() force an immediate,
+    // standalone write if nothing else is already about to.
+    dirty_info = true;
+    // Also flag that replicas don't know about this onset yet.
+    // Active::react(AdvMap) retries share_pg_info() on our behalf until one
+    // actually goes out, the same way it does for a recorded close.
+    rebuild_stats_unshared = true;
+  }
+}
+
+void PeeringState::pause_rebuild_span()
+{
+  // Only rebuild_span_reported advances here -- last_rebuild_active_start
+  // stays pinned (it gets overwritten by the next arm anyway) so merge()
+  // can tell "currently armed" (onset > reported) apart from "not
+  // currently armed" using the same single comparison it already uses
+  // for the vulnerability-window onset.
+  if (info.history.last_rebuild_active_start >
+      info.history.rebuild_span_reported) {
+    utime_t now = ceph_clock_now();
+    info.history.rebuild_active_accum +=
+      now - info.history.last_rebuild_active_start;
+    info.history.rebuild_span_reported = now;
+    ldout(cct, 15) << "rebuild-stats: paused rebuild span for " << info.pgid
+                   << " accumulated=" << info.history.rebuild_active_accum
+                   << dendl;
+    // Mark info dirty and let PG::publish_stats_to_osd() force an immediate,
+    // standalone write if nothing else is already about to.
+    dirty_info = true;
+    // Also flag that replicas don't know about this pause yet -- same
+    // reasoning as arm_rebuild_span()'s own flag set, for a handover landing
+    // between a pause and the next share.
+    rebuild_stats_unshared = true;
+  }
+}
+
+void PeeringState::close_rebuild_span()
+{
+  // Fold any still-armed remainder in first. Guarded on
+  // rebuild_active_accum itself, not on whether something was *just*
+  // armed -- a span paused by an earlier call already advanced
+  // rebuild_span_reported (so pause_rebuild_span() above is a no-op by
+  // the time close fires), but its accumulated time is still waiting
+  // here to be recorded.
+  pause_rebuild_span();
+  if (info.history.rebuild_active_accum != utime_t()) {
+    const utime_t dur = info.history.rebuild_active_accum;
+    if (dur.to_msec() > 0) {
+      PerfCounters &perf = pl->get_peering_perf();
+      perf.tinc_with_max(rs_pg_rebuild_duration, dur);
+      perf.set_min_nonzero(rs_pg_rebuild_duration_min, dur.to_nsec());
+      ldout(cct, 15) << "rebuild-stats: recorded rebuild span for "
+                     << info.pgid << " duration=" << dur << dendl;
+    } else {
+      ldout(cct, 15) << "rebuild-stats: discarded rebuild span for "
+                     << info.pgid << " duration=" << dur
+                     << " (below timer resolution)" << dendl;
+    }
+    info.history.rebuild_active_accum = utime_t();
+    dirty_info = true;
+    rebuild_stats_unshared = true;
+  }
+}
+
+#undef dout_prefix
+#define dout_prefix (context< PeeringMachine >().dpp->gen_prefix(*_dout) \
+                    << "state<" << get_state_name() << ">: ")
 
 /*------Backfilling-------*/
 PeeringState::Backfilling::Backfilling(my_context ctx)
@@ -5064,11 +6364,18 @@ PeeringState::Backfilling::Backfilling(my_context ctx)
 
   DECLARE_LOCALS;
   ps->backfill_reserved = true;
-  pl->on_backfill_reserved();
   ps->state_clear(PG_STATE_BACKFILL_TOOFULL);
   ps->state_clear(PG_STATE_BACKFILL_WAIT);
   ps->state_set(PG_STATE_BACKFILLING);
+  pl->on_backfill_reserved();
+  ps->arm_rebuild_span();
   pl->publish_stats_to_osd();
+  // Share the arm right away instead of waiting on the AdvMap retry -- we're
+  // a substate of Active, so acting_recovery_backfill is already populated
+  // and share_pg_info() is safe to call directly here.
+  if (ps->rebuild_stats_unshared) {
+    ps->share_pg_info();
+  }
 }
 
 void PeeringState::Backfilling::backfill_release_reservations()
@@ -5089,37 +6396,55 @@ void PeeringState::Backfilling::backfill_release_reservations()
   }
 }
 
-void PeeringState::Backfilling::cancel_backfill()
+void PeeringState::Backfilling::suspend_backfill()
 {
   DECLARE_LOCALS;
   backfill_release_reservations();
-  pl->on_backfill_canceled();
+  pl->on_backfill_suspended();
 }
 
 boost::statechart::result
 PeeringState::Backfilling::react(const Backfilled &c)
 {
+  DECLARE_LOCALS;
   backfill_release_reservations();
+  if (ps->needs_recovery()) {
+    return transit<WaitLocalRecoveryReserved>();
+  }
   return transit<Recovered>();
+}
+
+boost::statechart::result
+PeeringState::Backfilling::react(const DoPoolMigration &c)
+{
+  backfill_release_reservations();
+  return transit<WaitLocalPoolMigrationReserved>();
 }
 
 boost::statechart::result
 PeeringState::Backfilling::react(const DeferBackfill &c)
 {
   DECLARE_LOCALS;
+  if (ps->needs_backfill()) {
+    psdout(10) << "defer backfill, retry delay " << c.delay << dendl;
+    ps->state_set(PG_STATE_BACKFILL_WAIT);
+    ps->state_clear(PG_STATE_BACKFILLING);
+    suspend_backfill();
 
-  psdout(10) << "defer backfill, retry delay " << c.delay << dendl;
-  ps->state_set(PG_STATE_BACKFILL_WAIT);
-  ps->state_clear(PG_STATE_BACKFILLING);
-  cancel_backfill();
-
-  pl->schedule_event_after(
-    std::make_shared<PGPeeringEvent>(
-      ps->get_osdmap_epoch(),
-      ps->get_osdmap_epoch(),
-      RequestBackfill()),
-    c.delay);
-  return transit<NotBackfilling>();
+    pl->schedule_event_after(
+      std::make_shared<PGPeeringEvent>(
+	ps->get_osdmap_epoch(),
+	ps->get_osdmap_epoch(),
+	RequestBackfill()),
+      c.delay);
+    return transit<NotBackfilling>();
+  } else {
+    // raced with MOSDPGBackfill::OP_BACKFILL_FINISH, ignore
+    psdout(10) << "discarding stale DeferBackfill event , pg does not need "
+		  "backfill anymore"
+	       << dendl;
+    return discard_event();
+  }
 }
 
 boost::statechart::result
@@ -5129,7 +6454,7 @@ PeeringState::Backfilling::react(const UnfoundBackfill &c)
   psdout(10) << "backfill has unfound, can't continue" << dendl;
   ps->state_set(PG_STATE_BACKFILL_UNFOUND);
   ps->state_clear(PG_STATE_BACKFILLING);
-  cancel_backfill();
+  suspend_backfill();
   return transit<NotBackfilling>();
 }
 
@@ -5140,7 +6465,7 @@ PeeringState::Backfilling::react(const RemoteReservationRevokedTooFull &)
 
   ps->state_set(PG_STATE_BACKFILL_TOOFULL);
   ps->state_clear(PG_STATE_BACKFILLING);
-  cancel_backfill();
+  suspend_backfill();
 
   pl->schedule_event_after(
     std::make_shared<PGPeeringEvent>(
@@ -5156,9 +6481,9 @@ boost::statechart::result
 PeeringState::Backfilling::react(const RemoteReservationRevoked &)
 {
   DECLARE_LOCALS;
-  ps->state_set(PG_STATE_BACKFILL_WAIT);
-  cancel_backfill();
   if (ps->needs_backfill()) {
+    ps->state_set(PG_STATE_BACKFILL_WAIT);
+    suspend_backfill();
     return transit<WaitLocalBackfillReserved>();
   } else {
     // raced with MOSDPGBackfill::OP_BACKFILL_FINISH, ignore
@@ -5309,6 +6634,26 @@ void PeeringState::WaitLocalBackfillReserved::exit()
   pl->get_peering_perf().tinc(rs_waitlocalbackfillreserved_latency, dur);
 }
 
+/*----NotMigrating------*/
+PeeringState::NotMigrating::NotMigrating(my_context ctx)
+  : my_base(ctx),
+    NamedState(context< PeeringMachine >().state_history, "Started/Primary/Active/NotMigrating")
+{
+  context< PeeringMachine >().log_enter(state_name);
+  DECLARE_LOCALS;
+  pl->publish_stats_to_osd();
+}
+
+void PeeringState::NotMigrating::exit()
+{
+  context< PeeringMachine >().log_exit(state_name, enter_time);
+
+  DECLARE_LOCALS;
+  ps->state_clear(PG_STATE_MIGRATION_UNFOUND);
+  utime_t dur = ceph_clock_now() - enter_time;
+  pl->get_peering_perf().tinc(rs_notmigrating_latency, dur);
+}
+
 /*----NotBackfilling------*/
 PeeringState::NotBackfilling::NotBackfilling(my_context ctx)
   : my_base(ctx),
@@ -5317,7 +6662,15 @@ PeeringState::NotBackfilling::NotBackfilling(my_context ctx)
   context< PeeringMachine >().log_enter(state_name);
   DECLARE_LOCALS;
   ps->state_clear(PG_STATE_REPAIR);
+  // Pause the active-rebuild latch: backfill is paused, not finished.
+  ps->pause_rebuild_span();
   pl->publish_stats_to_osd();
+  // Share the pause right away instead of waiting on the AdvMap retry -- we're
+  // a substate of Active, so acting_recovery_backfill is already populated
+  // and share_pg_info() is safe to call directly here.
+  if (ps->rebuild_stats_unshared) {
+    ps->share_pg_info();
+  }
 }
 
 boost::statechart::result PeeringState::NotBackfilling::react(const QueryUnfound& q)
@@ -5358,7 +6711,15 @@ PeeringState::NotRecovering::NotRecovering(my_context ctx)
   context< PeeringMachine >().log_enter(state_name);
   DECLARE_LOCALS;
   ps->state_clear(PG_STATE_REPAIR);
+  // Pause the active-rebuild latch: recovery is paused, not finished.
+  ps->pause_rebuild_span();
   pl->publish_stats_to_osd();
+  // Share the pause right away instead of waiting on the AdvMap retry -- we're
+  // a substate of Active, so acting_recovery_backfill is already populated
+  // and share_pg_info() is safe to call directly here.
+  if (ps->rebuild_stats_unshared) {
+    ps->share_pg_info();
+  }
 }
 
 boost::statechart::result PeeringState::NotRecovering::react(const QueryUnfound& q)
@@ -5377,6 +6738,449 @@ void PeeringState::NotRecovering::exit()
   ps->state_clear(PG_STATE_RECOVERY_UNFOUND);
   utime_t dur = ceph_clock_now() - enter_time;
   pl->get_peering_perf().tinc(rs_notrecovering_latency, dur);
+}
+
+/*----MigratingSource----*/
+PeeringState::MigratingSource::MigratingSource(my_context ctx)
+  : my_base(ctx),
+    NamedState(context< PeeringMachine >().state_history, "Started/Primary/Active/MigratingSource")
+{
+  context< PeeringMachine >().log_enter(state_name);
+
+  DECLARE_LOCALS;
+  ps->state_clear(PG_STATE_MIGRATION_UNFOUND);
+  ps->state_clear(PG_STATE_MIGRATION_ERROR);
+  pl->on_pool_migration_source_reserved();
+  pl->publish_stats_to_osd();
+}
+
+void PeeringState::MigratingSource::migration_release_reservations()
+{
+  DECLARE_LOCALS;
+  pl->cancel_local_background_io_reservation();
+  pl->pool_migration_release_target_reservation();
+}
+
+void PeeringState::MigratingSource::suspend_migration()
+{
+  DECLARE_LOCALS;
+  migration_release_reservations();
+  pl->on_pool_migration_source_suspended();
+}
+
+boost::statechart::result
+PeeringState::MigratingSource::react(const PoolMigrationDone &c)
+{
+  DECLARE_LOCALS;
+  ps->state_clear(PG_STATE_MIGRATING);
+  migration_release_reservations();
+  // Notify monitor that PG has completed migration
+  pl->send_pg_migrated_pool();
+  return transit<Recovered>();
+}
+
+boost::statechart::result
+PeeringState::MigratingSource::react(const DeferPoolMigration &c)
+{
+  DECLARE_LOCALS;
+  psdout(10) << "defer pool migration, retry delay " << c.delay << dendl;
+  ps->state_set(PG_STATE_MIGRATION_WAIT);
+  suspend_migration();
+  if (!pl->pool_migration_resume_after_drain(c.delay)) {
+    pl->schedule_event_after(
+      std::make_shared<PGPeeringEvent>(
+        ps->get_osdmap_epoch(),
+        ps->get_osdmap_epoch(),
+        DoPoolMigration()),
+      c.delay);
+  }
+  return transit<NotMigrating>();
+}
+
+boost::statechart::result
+PeeringState::Active::react(const PoolMigrationStoppedUnfound &)
+{
+  DECLARE_LOCALS;
+  psdout(10) << "migration unfound signalled while not migrating, recording" << dendl;
+  ps->state_set(PG_STATE_MIGRATION_UNFOUND);
+  return discard_event();
+}
+
+boost::statechart::result
+PeeringState::Active::react(const PoolMigrationStoppedError &evt)
+{
+  DECLARE_LOCALS;
+  psdout(10) << "migration error " << evt.error_code
+             << " signalled while not migrating, recording" << dendl;
+  ps->state_set(PG_STATE_MIGRATION_ERROR);
+  return discard_event();
+}
+
+boost::statechart::result
+PeeringState::MigratingSource::react(const PoolMigrationStoppedUnfound &)
+{
+  DECLARE_LOCALS;
+  psdout(10) << "migration has unfound, can't continue" << dendl;
+  ps->state_set(PG_STATE_MIGRATION_UNFOUND);
+  ps->state_clear(PG_STATE_MIGRATING);
+  suspend_migration();
+  return transit<NotMigrating>();
+}
+
+boost::statechart::result
+PeeringState::MigratingSource::react(const PoolMigrationStoppedTooFull &)
+{
+  DECLARE_LOCALS;
+  ps->state_set(PG_STATE_MIGRATION_TOOFULL);
+  suspend_migration();
+  float delay = ps->cct->_conf.get_val<double>("osd_pool_migration_retry_interval");
+  if (!pl->pool_migration_resume_after_drain(delay)) {
+    pl->schedule_event_after(
+      std::make_shared<PGPeeringEvent>(
+        ps->get_osdmap_epoch(),
+        ps->get_osdmap_epoch(),
+        DoPoolMigration()),
+      delay);
+  }
+  return transit<NotMigrating>();
+}
+
+boost::statechart::result
+PeeringState::MigratingSource::react(const PoolMigrationStoppedRevoked &)
+{
+  DECLARE_LOCALS;
+  ps->state_set(PG_STATE_MIGRATION_WAIT);
+  suspend_migration();
+  if (pl->pool_migration_resume_after_drain(0)) {
+    return transit<NotMigrating>();
+  }
+  return transit<WaitLocalPoolMigrationReserved>();
+}
+
+boost::statechart::result
+PeeringState::MigratingSource::react(const PoolMigrationStoppedError &evt)
+{
+  DECLARE_LOCALS;
+  psdout(1) << "migration stopped with error " << evt.error_code << dendl;
+  ps->state_set(PG_STATE_MIGRATION_ERROR);
+  ps->state_clear(PG_STATE_MIGRATING);
+  suspend_migration();
+  return transit<NotMigrating>();
+}
+
+void PeeringState::MigratingSource::exit()
+{
+  context< PeeringMachine >().log_exit(state_name, enter_time);
+  DECLARE_LOCALS;
+  ps->state_clear(PG_STATE_MIGRATING);
+  utime_t dur = ceph_clock_now() - enter_time;
+  pl->get_peering_perf().tinc(rs_migratingsource_latency, dur);
+}
+
+/*----MigratingTarget----*/
+PeeringState::MigratingTarget::MigratingTarget(my_context ctx)
+  : my_base(ctx),
+    NamedState(context< PeeringMachine >().state_history, "Started/Primary/Active/MigratingTarget")
+{
+  context< PeeringMachine >().log_enter(state_name);
+
+  DECLARE_LOCALS;
+  ps->state_clear(PG_STATE_MIGRATION_TOOFULL);
+  ps->state_clear(PG_STATE_MIGRATION_WAIT);
+  ps->state_clear(PG_STATE_MIGRATION_UNFOUND);
+  ps->state_clear(PG_STATE_MIGRATION_ERROR);
+  ps->state_set(PG_STATE_MIGRATING);
+  pl->on_pool_migration_target_reserved(
+    context< PeeringMachine >().get_recovery_ctx().handle);
+  pl->publish_stats_to_osd();
+}
+
+void PeeringState::MigratingTarget::migration_release_reservations()
+{
+  DECLARE_LOCALS;
+  for (auto i : context< Active >().remote_shards_to_reserve_migration) {
+    if (i == ps->pg_whoami) {
+      pl->unreserve_recovery_space();
+      pl->cancel_remote_recovery_reservation();
+    } else {
+      pl->send_cluster_message(
+	i.osd,
+	TOPNSPC::make_message<MPoolMigrationReserve>(
+	  MPoolMigrationReserve::RELEASE,
+	  spg_t(ps->info.pgid.pgid, i.shard),
+	  ps->get_osdmap_epoch()),
+	ps->get_osdmap_epoch());
+    }
+  }
+}
+
+boost::statechart::result
+PeeringState::MigratingTarget::react(const StopTargetPoolMigration &c)
+{
+  DECLARE_LOCALS;
+  context< Active >().pool_migration_target_reservation_requested = false;
+  migration_release_reservations();
+  return transit<Clean>();
+}
+
+boost::statechart::result
+PeeringState::MigratingTarget::react(const DoRecovery &c)
+{
+  DECLARE_LOCALS;
+  pl->on_pool_migration_target_suspended(false);
+  migration_release_reservations();
+  return transit<WaitLocalRecoveryReserved>();
+}
+
+boost::statechart::result
+PeeringState::MigratingTarget::react(const RemotePoolMigrationRejectedTooFull &)
+{
+  DECLARE_LOCALS;
+  pl->on_pool_migration_target_suspended(true);
+  migration_release_reservations();
+  return transit<Clean>();
+}
+
+boost::statechart::result
+PeeringState::MigratingTarget::react(const RemotePoolMigrationRevokedTooFull &)
+{
+  DECLARE_LOCALS;
+  pl->on_pool_migration_target_suspended(true);
+  migration_release_reservations();
+  return transit<Clean>();
+}
+
+boost::statechart::result
+PeeringState::MigratingTarget::react(const RemotePoolMigrationRevoked &)
+{
+  DECLARE_LOCALS;
+  ps->state_set(PG_STATE_MIGRATION_WAIT);
+  pl->on_pool_migration_target_suspended(false);
+  migration_release_reservations();
+  return transit<Clean>();
+}
+
+void PeeringState::MigratingTarget::exit()
+{
+  context< PeeringMachine >().log_exit(state_name, enter_time);
+  DECLARE_LOCALS;
+  ps->state_clear(PG_STATE_MIGRATING);
+  utime_t dur = ceph_clock_now() - enter_time;
+  pl->get_peering_perf().tinc(rs_migratingtarget_latency, dur);
+}
+
+/*--WaitRemotePoolMigrationReserved--*/
+PeeringState::WaitRemotePoolMigrationReserved::WaitRemotePoolMigrationReserved(my_context ctx)
+  : my_base(ctx),
+    NamedState(context< PeeringMachine >().state_history, "Started/Primary/Active/WaitRemotePoolMigrationReserved"),
+    migration_osd_it(context< Active >().remote_shards_to_reserve_migration.begin())
+{
+  context< PeeringMachine >().log_enter(state_name);
+  DECLARE_LOCALS;
+
+  // If first attempt at acquiring reservation set WAIT,
+  // if retrying then retain either TOOFULL or WAIT from
+  // previous attempt
+  if (!ps->state_test(PG_STATE_MIGRATION_TOOFULL)) {
+    ps->state_set(PG_STATE_MIGRATION_WAIT);
+  }
+  ps->state_clear(PG_STATE_MIGRATION_UNFOUND);
+  ps->state_clear(PG_STATE_MIGRATION_ERROR);
+  pl->publish_stats_to_osd();
+  post_event(RemotePoolMigrationReserved());
+}
+
+boost::statechart::result
+PeeringState::WaitRemotePoolMigrationReserved::react(const RemotePoolMigrationReserved &evt)
+{
+  DECLARE_LOCALS;
+  int64_t num_objects = context< Active >().pool_migration_target_reservation_num_objects;
+  int64_t num_bytes = context< Active >().pool_migration_target_reservation_num_bytes;
+  psdout(10) << __func__ << " num_bytes " << num_bytes
+	     << " num_objects " << num_objects << dendl;
+  if (migration_osd_it !=
+      context< Active >().remote_shards_to_reserve_migration.end()) {
+    if (*migration_osd_it == ps->pg_whoami) {
+      if (!pl->try_reserve_recovery_space(
+	     num_bytes, 0, num_objects, true)) {
+	post_event(RemotePoolMigrationRejectedTooFull());
+      } else {
+	pl->request_remote_recovery_reservation(
+	  ps->get_pool_migration_priority(),
+	  std::make_unique<PGPeeringEvent>(
+	    pl->get_osdmap_epoch(),
+	    pl->get_osdmap_epoch(),
+	    RemotePoolMigrationReserved()),
+          std::make_unique<PGPeeringEvent>(
+	    pl->get_osdmap_epoch(),
+	    pl->get_osdmap_epoch(),
+	    RemotePoolMigrationRevoked()));
+      }
+    } else {
+      pl->send_cluster_message(
+	migration_osd_it->osd,
+	TOPNSPC::make_message<MPoolMigrationReserve>(
+	  MPoolMigrationReserve::REQUEST,
+	  spg_t(context< PeeringMachine >().spgid.pgid,migration_osd_it->shard),
+	  ps->get_osdmap_epoch(),
+	  ps->get_pool_migration_priority(),
+	  num_bytes,
+	  num_objects),
+	ps->get_osdmap_epoch());
+    }
+    ++migration_osd_it;
+  } else {
+    post_event(AllPoolMigrationsReserved());
+  }
+  return discard_event();
+}
+
+void PeeringState::WaitRemotePoolMigrationReserved::exit()
+{
+  context< PeeringMachine >().log_exit(state_name, enter_time);
+  DECLARE_LOCALS;
+
+  utime_t dur = ceph_clock_now() - enter_time;
+  pl->get_peering_perf().tinc(rs_waitremotepoolmigrationreserved_latency, dur);
+}
+
+void PeeringState::WaitRemotePoolMigrationReserved::migration_release_reservations()
+{
+  DECLARE_LOCALS;
+
+  // Send CANCEL to all previously acquired reservations
+  set<pg_shard_t>::const_iterator it, begin, end;
+  begin = context< Active >().remote_shards_to_reserve_migration.begin();
+  end = context< Active >().remote_shards_to_reserve_migration.end();
+  ceph_assert(begin != end);
+  for (it = begin; it != migration_osd_it; ++it) {
+    if (*it == ps->pg_whoami) {
+      pl->unreserve_recovery_space();
+      pl->cancel_remote_recovery_reservation();
+    } else {
+      pl->send_cluster_message(
+        it->osd,
+	TOPNSPC::make_message<MPoolMigrationReserve>(
+	  MPoolMigrationReserve::RELEASE,
+	  spg_t(context< PeeringMachine >().spgid.pgid, it->shard),
+	  ps->get_osdmap_epoch()),
+	ps->get_osdmap_epoch());
+    }
+  }
+
+  pl->publish_stats_to_osd();
+}
+
+void PeeringState::WaitRemotePoolMigrationReserved::retry()
+{
+  DECLARE_LOCALS;
+  migration_release_reservations();
+  pl->schedule_event_after(
+    std::make_shared<PGPeeringEvent>(
+      ps->get_osdmap_epoch(),
+      ps->get_osdmap_epoch(),
+      StartTargetPoolMigration(
+        context< Active >().pool_migration_target_reservation_num_bytes,
+	context< Active >().pool_migration_target_reservation_num_objects)),
+    ps->cct->_conf.get_val<double>("osd_pool_migration_retry_interval"));
+}
+
+boost::statechart::result
+PeeringState::WaitRemotePoolMigrationReserved::react(const RemotePoolMigrationRejectedTooFull &evt)
+{
+  DECLARE_LOCALS;
+  bool again = true;
+  ps->state_clear(PG_STATE_MIGRATION_WAIT);
+  if (!ps->state_test(PG_STATE_MIGRATION_TOOFULL)) {
+    ps->state_set(PG_STATE_MIGRATION_TOOFULL);
+    again = false;
+  }
+  if (again) {
+    // Source PG knows target is too full - retry locally
+    retry();
+  } else {
+    // Tell source PG, it will retry
+    migration_release_reservations();
+    pl->on_pool_migration_target_suspended(true);
+  }
+  return transit<Clean>();
+}
+
+boost::statechart::result
+PeeringState::WaitRemotePoolMigrationReserved::react(const RemotePoolMigrationRevoked &evt)
+{
+  // Keep PG_STATE_MIGRATION_WAIT set
+  // Source PG knows target is waiting - retry locally
+  retry();
+  return transit<Clean>();
+}
+
+boost::statechart::result
+PeeringState::WaitRemotePoolMigrationReserved::react(const RemotePoolMigrationRevokedTooFull &evt)
+{
+  DECLARE_LOCALS;
+  bool again = true;
+  ps->state_clear(PG_STATE_MIGRATION_WAIT);
+  if (!ps->state_test(PG_STATE_MIGRATION_TOOFULL)) {
+    ps->state_set(PG_STATE_MIGRATION_TOOFULL);
+    again = false;
+  }
+  if (again) {
+    // Source PG knows target is too full - retry locally
+    retry();
+  } else {
+    // Tell source PG, it will retry
+    migration_release_reservations();
+    pl->on_pool_migration_target_suspended(true);
+  }
+  return transit<Clean>();
+}
+
+boost::statechart::result
+PeeringState::WaitRemotePoolMigrationReserved::react(const StopTargetPoolMigration &evt)
+{
+  DECLARE_LOCALS;
+  context< Active >().pool_migration_target_reservation_requested = false;
+  ps->state_clear(PG_STATE_MIGRATION_WAIT);
+  migration_release_reservations();
+  return transit<Clean>();
+}
+
+/*--WaitLocalPoolMigrationReserved--*/
+PeeringState::WaitLocalPoolMigrationReserved::WaitLocalPoolMigrationReserved(my_context ctx)
+  : my_base(ctx),
+    NamedState(context< PeeringMachine >().state_history, "Started/Primary/Active/WaitLocalPoolMigrationReserved")
+{
+  context< PeeringMachine >().log_enter(state_name);
+  DECLARE_LOCALS;
+
+  // If first attempt at acquiring reservation set WAIT,
+  // if retrying then retain either TOOFULL or WAIT from
+  // previous attempt
+  if (!ps->state_test(PG_STATE_MIGRATION_TOOFULL)) {
+    ps->state_set(PG_STATE_MIGRATION_WAIT);
+  }
+  ps->state_clear(PG_STATE_MIGRATION_UNFOUND);
+  ps->state_clear(PG_STATE_MIGRATION_ERROR);
+  pl->request_local_background_io_reservation(
+    ps->get_pool_migration_priority(),
+    std::make_unique<PGPeeringEvent>(
+      ps->get_osdmap_epoch(),
+      ps->get_osdmap_epoch(),
+      LocalPoolMigrationReserved()),
+    std::make_unique<PGPeeringEvent>(
+      ps->get_osdmap_epoch(),
+      ps->get_osdmap_epoch(),
+      DeferPoolMigration(0.0)));
+  pl->publish_stats_to_osd();
+}
+
+void PeeringState::WaitLocalPoolMigrationReserved::exit()
+{
+  context< PeeringMachine >().log_exit(state_name, enter_time);
+  DECLARE_LOCALS;
+  utime_t dur = ceph_clock_now() - enter_time;
+  pl->get_peering_perf().tinc(rs_waitlocalpoolmigrationreserved_latency, dur);
 }
 
 /*---RepNotRecovering----*/
@@ -5402,55 +7206,6 @@ void PeeringState::RepNotRecovering::exit()
   DECLARE_LOCALS;
   utime_t dur = ceph_clock_now() - enter_time;
   pl->get_peering_perf().tinc(rs_repnotrecovering_latency, dur);
-}
-
-/*---RepWaitRecoveryReserved--*/
-PeeringState::RepWaitRecoveryReserved::RepWaitRecoveryReserved(my_context ctx)
-  : my_base(ctx),
-    NamedState(context< PeeringMachine >().state_history, "Started/ReplicaActive/RepWaitRecoveryReserved")
-{
-  context< PeeringMachine >().log_enter(state_name);
-}
-
-boost::statechart::result
-PeeringState::RepWaitRecoveryReserved::react(const RemoteRecoveryReserved &evt)
-{
-  DECLARE_LOCALS;
-  pl->send_cluster_message(
-    ps->primary.osd,
-    TOPNSPC::make_message<MRecoveryReserve>(
-      MRecoveryReserve::GRANT,
-      spg_t(ps->info.pgid.pgid, ps->primary.shard),
-      ps->get_osdmap_epoch()),
-    ps->get_osdmap_epoch());
-  return transit<RepRecovering>();
-}
-
-boost::statechart::result
-PeeringState::RepWaitRecoveryReserved::react(
-  const RemoteReservationCanceled &evt)
-{
-  DECLARE_LOCALS;
-  pl->unreserve_recovery_space();
-
-  pl->cancel_remote_recovery_reservation();
-  return transit<RepNotRecovering>();
-}
-
-void PeeringState::RepWaitRecoveryReserved::exit()
-{
-  context< PeeringMachine >().log_exit(state_name, enter_time);
-  DECLARE_LOCALS;
-  utime_t dur = ceph_clock_now() - enter_time;
-  pl->get_peering_perf().tinc(rs_repwaitrecoveryreserved_latency, dur);
-}
-
-/*-RepWaitBackfillReserved*/
-PeeringState::RepWaitBackfillReserved::RepWaitBackfillReserved(my_context ctx)
-  : my_base(ctx),
-    NamedState(context< PeeringMachine >().state_history, "Started/ReplicaActive/RepWaitBackfillReserved")
-{
-  context< PeeringMachine >().log_enter(state_name);
 }
 
 boost::statechart::result
@@ -5510,12 +7265,92 @@ PeeringState::RepNotRecovering::react(const RequestRecoveryPrio &evt)
   return transit<RepWaitRecoveryReserved>();
 }
 
+boost::statechart::result
+PeeringState::RepNotRecovering::react(const RemotePoolMigrationRequest &evt)
+{
+  DECLARE_LOCALS;
+  if (!pl->try_reserve_recovery_space(
+	evt.source_num_bytes, 0, evt.source_num_objects, true)) {
+    post_event(RemotePoolMigrationRejectedTooFull());
+  } else {
+    pl->request_remote_recovery_reservation(
+      evt.priority,
+      std::make_unique<PGPeeringEvent>(
+	pl->get_osdmap_epoch(),
+	pl->get_osdmap_epoch(),
+        RemotePoolMigrationReserved()),
+      std::make_unique<PGPeeringEvent>(
+	pl->get_osdmap_epoch(),
+	pl->get_osdmap_epoch(),
+	RemotePoolMigrationRevoked()));
+  }
+  return transit<RepWaitPoolMigrationReserved>();
+}
+
+/*---RepWaitRecoveryReserved--*/
+PeeringState::RepWaitRecoveryReserved::RepWaitRecoveryReserved(my_context ctx)
+  : my_base(ctx),
+    NamedState(context< PeeringMachine >().state_history, "Started/ReplicaActive/RepWaitRecoveryReserved")
+{
+  context< PeeringMachine >().log_enter(state_name);
+}
+
+boost::statechart::result
+PeeringState::RepWaitRecoveryReserved::react(const RemoteRecoveryReserved &evt)
+{
+  DECLARE_LOCALS;
+  pl->send_cluster_message(
+    ps->primary.osd,
+    TOPNSPC::make_message<MRecoveryReserve>(
+      MRecoveryReserve::GRANT,
+      spg_t(ps->info.pgid.pgid, ps->primary.shard),
+      ps->get_osdmap_epoch()),
+    ps->get_osdmap_epoch());
+  return transit<RepRecovering>();
+}
+
+boost::statechart::result
+PeeringState::RepWaitRecoveryReserved::react(
+  const RemoteReservationCanceled &evt)
+{
+  DECLARE_LOCALS;
+  pl->unreserve_recovery_space();
+
+  pl->cancel_remote_recovery_reservation();
+  return transit<RepNotRecovering>();
+}
+
+void PeeringState::RepWaitRecoveryReserved::exit()
+{
+  context< PeeringMachine >().log_exit(state_name, enter_time);
+  DECLARE_LOCALS;
+  utime_t dur = ceph_clock_now() - enter_time;
+  pl->get_peering_perf().tinc(rs_repwaitrecoveryreserved_latency, dur);
+}
+
+/*-RepWaitBackfillReserved*/
+PeeringState::RepWaitBackfillReserved::RepWaitBackfillReserved(my_context ctx)
+  : my_base(ctx),
+    NamedState(context< PeeringMachine >().state_history, "Started/ReplicaActive/RepWaitBackfillReserved")
+{
+  context< PeeringMachine >().log_enter(state_name);
+}
+
 void PeeringState::RepWaitBackfillReserved::exit()
 {
   context< PeeringMachine >().log_exit(state_name, enter_time);
   DECLARE_LOCALS;
   utime_t dur = ceph_clock_now() - enter_time;
   pl->get_peering_perf().tinc(rs_repwaitbackfillreserved_latency, dur);
+}
+
+boost::statechart::result
+PeeringState::RepWaitBackfillReserved::react(const BackfillTooFull &)
+{
+  DECLARE_LOCALS;
+  ps->reject_reservation();
+  post_event(RemoteReservationRejectedTooFull());
+  return discard_event();
 }
 
 boost::statechart::result
@@ -5562,6 +7397,66 @@ PeeringState::RepWaitBackfillReserved::react(
   DECLARE_LOCALS;
   pl->unreserve_recovery_space();
 
+  pl->cancel_remote_recovery_reservation();
+  return transit<RepNotRecovering>();
+}
+
+/*-RepWaitPoolMigrationReserved*/
+PeeringState::RepWaitPoolMigrationReserved::RepWaitPoolMigrationReserved(my_context ctx)
+  : my_base(ctx),
+    NamedState(context< PeeringMachine >().state_history, "Started/ReplicaActive/RepWaitPoolMigrationReserved")
+{
+  context< PeeringMachine >().log_enter(state_name);
+}
+
+void PeeringState::RepWaitPoolMigrationReserved::exit()
+{
+  context< PeeringMachine >().log_exit(state_name, enter_time);
+  DECLARE_LOCALS;
+  utime_t dur = ceph_clock_now() - enter_time;
+  pl->get_peering_perf().tinc(rs_repwaitmigrationreserved_latency, dur);
+}
+
+boost::statechart::result
+PeeringState::RepWaitPoolMigrationReserved::react(const RemotePoolMigrationReserved &evt)
+{
+  DECLARE_LOCALS;
+
+  pl->send_cluster_message(
+      ps->primary.osd,
+      TOPNSPC::make_message<MPoolMigrationReserve>(
+	MPoolMigrationReserve::GRANT,
+	spg_t(ps->info.pgid.pgid, ps->primary.shard),
+	ps->get_osdmap_epoch()),
+	ps->get_osdmap_epoch());
+  return transit<RepRecovering>();
+}
+
+boost::statechart::result
+PeeringState::RepWaitPoolMigrationReserved::react(
+  const RemotePoolMigrationRejectedTooFull &evt)
+{
+  DECLARE_LOCALS;
+
+  pl->unreserve_recovery_space();
+  pl->cancel_remote_recovery_reservation();
+  pl->send_cluster_message(
+    ps->primary.osd,
+    TOPNSPC::make_message<MPoolMigrationReserve>(
+      MPoolMigrationReserve::REJECT_TOOFULL,
+      spg_t(ps->info.pgid.pgid, ps->primary.shard),
+      ps->get_osdmap_epoch()),
+      ps->get_osdmap_epoch());
+  return transit<RepNotRecovering>();
+}
+
+boost::statechart::result
+PeeringState::RepWaitPoolMigrationReserved::react(
+  const RemotePoolMigrationReservationCanceled &evt)
+{
+  DECLARE_LOCALS;
+
+  pl->unreserve_recovery_space();
   pl->cancel_remote_recovery_reservation();
   return transit<RepNotRecovering>();
 }
@@ -5623,6 +7518,36 @@ PeeringState::RepRecovering::react(const RemoteBackfillPreempted &)
       ps->get_osdmap_epoch()),
     ps->get_osdmap_epoch());
   return discard_event();
+}
+
+boost::statechart::result
+PeeringState::RepRecovering::react(const RemotePoolMigrationRevokedTooFull &)
+{
+  DECLARE_LOCALS;
+
+  pl->send_cluster_message(
+    ps->primary.osd,
+    TOPNSPC::make_message<MPoolMigrationReserve>(
+      MPoolMigrationReserve::REVOKE_TOOFULL,
+      spg_t(ps->info.pgid.pgid, ps->primary.shard),
+      ps->get_osdmap_epoch()),
+      ps->get_osdmap_epoch());
+  return transit<RepNotRecovering>();
+}
+
+boost::statechart::result
+PeeringState::RepRecovering::react(const RemotePoolMigrationRevoked &)
+{
+  DECLARE_LOCALS;
+
+  pl->send_cluster_message(
+    ps->primary.osd,
+    TOPNSPC::make_message<MPoolMigrationReserve>(
+      MPoolMigrationReserve::REVOKE,
+      spg_t(ps->info.pgid.pgid, ps->primary.shard),
+      ps->get_osdmap_epoch()),
+      ps->get_osdmap_epoch());
+  return transit<RepNotRecovering>();
 }
 
 void PeeringState::RepRecovering::exit()
@@ -5695,6 +7620,18 @@ PeeringState::WaitLocalRecoveryReserved::react(const RecoveryTooFull &evt)
   return transit<NotRecovering>();
 }
 
+boost::statechart::result
+PeeringState::WaitLocalRecoveryReserved::react(const AdvMap& ev)
+{
+  DECLARE_LOCALS;
+  if (!ps->cct->_conf->osd_debug_skip_full_check_in_recovery &&
+      ps->get_osdmap()->check_full(ps->acting_recovery_backfill)) {
+    post_event(RecoveryTooFull());
+    return discard_event();
+  }
+  return forward_event();
+}
+
 void PeeringState::WaitLocalRecoveryReserved::exit()
 {
   context< PeeringMachine >().log_exit(state_name, enter_time);
@@ -5735,6 +7672,18 @@ PeeringState::WaitRemoteRecoveryReserved::react(const RemoteRecoveryReserved &ev
   return discard_event();
 }
 
+boost::statechart::result
+PeeringState::WaitRemoteRecoveryReserved::react(const AdvMap& ev)
+{
+  DECLARE_LOCALS;
+  if (!ps->cct->_conf->osd_debug_skip_full_check_in_recovery &&
+      ps->get_osdmap()->check_full(ps->acting_recovery_backfill)) {
+    post_event(RecoveryTooFull());
+    return discard_event();
+  }
+  return forward_event();
+}
+
 void PeeringState::WaitRemoteRecoveryReserved::exit()
 {
   context< PeeringMachine >().log_exit(state_name, enter_time);
@@ -5755,7 +7704,14 @@ PeeringState::Recovering::Recovering(my_context ctx)
   ps->state_set(PG_STATE_RECOVERING);
   pl->on_recovery_reserved();
   ceph_assert(!ps->state_test(PG_STATE_ACTIVATING));
+  ps->arm_rebuild_span();
   pl->publish_stats_to_osd();
+  // Share the arm right away instead of waiting on the AdvMap retry -- we're
+  // a substate of Active, so acting_recovery_backfill is already populated
+  // and share_pg_info() is safe to call directly here.
+  if (ps->rebuild_stats_unshared) {
+    ps->share_pg_info();
+  }
 }
 
 void PeeringState::Recovering::release_reservations(bool cancel)
@@ -5783,6 +7739,7 @@ boost::statechart::result
 PeeringState::Recovering::react(const AllReplicasRecovered &evt)
 {
   DECLARE_LOCALS;
+  psdout(10) << "handling AllReplicasRecovered" << dendl;
   ps->state_clear(PG_STATE_FORCED_RECOVERY);
   release_reservations();
   pl->cancel_local_background_io_reservation();
@@ -5803,12 +7760,32 @@ PeeringState::Recovering::react(const RequestBackfill &evt)
   // so pg won't have to stay undersized for long
   // as backfill might take a long time to complete..
   if (!ps->async_recovery_targets.empty()) {
-    pg_shard_t auth_log_shard;
-    bool history_les_bound = false;
+    pg_shard_t get_log_shard;
     // FIXME: Uh-oh we have to check this return value; choose_acting can fail!
-    ps->choose_acting(auth_log_shard, true, &history_les_bound);
+    ps->choose_acting(get_log_shard, true);
   }
   return transit<WaitLocalBackfillReserved>();
+}
+
+boost::statechart::result
+PeeringState::Recovering::react(const DoPoolMigration &evt)
+{
+  DECLARE_LOCALS;
+
+  release_reservations();
+
+  ps->state_clear(PG_STATE_FORCED_RECOVERY);
+  pl->cancel_local_background_io_reservation();
+  pl->publish_stats_to_osd();
+  // transit any async_recovery_targets back into acting
+  // so pg won't have to stay undersized for long
+  // as pool migration might take a long time to complete..
+  if (!ps->async_recovery_targets.empty()) {
+    pg_shard_t get_log_shard;
+    // FIXME: Uh-oh we have to check this return value; choose_acting can fail!
+    ps->choose_acting(get_log_shard, true);
+  }
+  return transit<WaitLocalPoolMigrationReserved>();
 }
 
 boost::statechart::result
@@ -5825,12 +7802,15 @@ PeeringState::Recovering::react(const DeferRecovery &evt)
   ps->state_set(PG_STATE_RECOVERY_WAIT);
   pl->cancel_local_background_io_reservation();
   release_reservations(true);
+  pl->on_recovery_cancelled();
   pl->schedule_event_after(
     std::make_shared<PGPeeringEvent>(
       ps->get_osdmap_epoch(),
       ps->get_osdmap_epoch(),
       DoRecovery()),
     evt.delay);
+  psdout(10) << "DeferRecovery: transitioning to NotRecovering, "
+	     << "any pending AllReplicasRecovered will be lost" << dendl;
   return transit<NotRecovering>();
 }
 
@@ -5842,6 +7822,7 @@ PeeringState::Recovering::react(const UnfoundRecovery &evt)
   ps->state_set(PG_STATE_RECOVERY_UNFOUND);
   pl->cancel_local_background_io_reservation();
   release_reservations(true);
+  pl->on_recovery_cancelled();
   return transit<NotRecovering>();
 }
 
@@ -5859,11 +7840,29 @@ PeeringState::Recovered::Recovered(my_context ctx)
   : my_base(ctx),
     NamedState(context< PeeringMachine >().state_history, "Started/Primary/Active/Recovered")
 {
-  pg_shard_t auth_log_shard;
+  pg_shard_t get_log_shard;
 
   context< PeeringMachine >().log_enter(state_name);
 
   DECLARE_LOCALS;
+
+  psdout(10) << "Recovered::Recovered: entering Recovered state" << dendl;
+
+  // Close the active-rebuild latch. This is the *success* close
+  // point for both tracks -- AllReplicasRecovered (from Recovering) and
+  // Backfilled (from Backfilling) both transition straight here.
+  // A no-op if nothing ever needed recovering (e.g. Activating -> Recovered).
+  ps->close_rebuild_span();
+  // Share the close right away instead of waiting on the AdvMap retry --
+  // we're a substate of Active, so acting_recovery_backfill is already
+  // populated and share_pg_info() is safe to call directly here. GoClean()
+  // may fire below and have try_mark_clean() share again right after this;
+  // that's one harmless extra message, not a correctness issue, and it's
+  // only when GoClean() does *not* fire immediately (not every replica is
+  // activated yet) that this share is the only thing closing the gap.
+  if (ps->rebuild_stats_unshared) {
+    ps->share_pg_info();
+  }
 
   ceph_assert(!ps->needs_recovery());
 
@@ -5877,18 +7876,26 @@ PeeringState::Recovered::Recovered(my_context ctx)
   }
 
   // adjust acting set?  (e.g. because backfill completed...)
-  bool history_les_bound = false;
-  if (ps->acting != ps->up && !ps->choose_acting(auth_log_shard,
-						 true, &history_les_bound)) {
+  if (ps->acting != ps->up &&
+      !ps->choose_acting(get_log_shard, true)) {
     ceph_assert(ps->want_acting.size());
   } else if (!ps->async_recovery_targets.empty()) {
     // FIXME: Uh-oh we have to check this return value; choose_acting can fail!
-    ps->choose_acting(auth_log_shard, true, &history_les_bound);
+    ps->choose_acting(get_log_shard, true);
   }
 
   if (context< Active >().all_replicas_activated  &&
-      ps->async_recovery_targets.empty())
-    post_event(GoClean());
+      ps->async_recovery_targets.empty()) {
+    if (context< Active >().pool_migration_target_reservation_requested) {
+      post_event(StartTargetPoolMigration(
+        context< Active >().pool_migration_target_reservation_num_bytes,
+        context< Active >().pool_migration_target_reservation_num_objects));
+    } else {
+      post_event(GoClean());
+    }
+  }
+
+  psdout(10) << "Recovered::Recovered: exiting Recovered constructor" << dendl;
 }
 
 void PeeringState::Recovered::exit()
@@ -5917,6 +7924,26 @@ PeeringState::Clean::Clean(my_context ctx)
 
   context< PeeringMachine >().get_cur_transaction().register_on_commit(
     pl->on_clean());
+}
+
+boost::statechart::result
+PeeringState::Clean::react(const StartTargetPoolMigration &evt)
+{
+  context< Active >().pool_migration_target_reservation_requested = true;
+  context< Active >().pool_migration_target_reservation_num_bytes = evt.source_num_bytes;
+  context< Active >().pool_migration_target_reservation_num_objects = evt.source_num_objects;
+  return transit<WaitRemotePoolMigrationReserved>();
+}
+
+boost::statechart::result
+PeeringState::Clean::react(const RemotePoolMigrationReserved &evt)
+{
+  DECLARE_LOCALS;
+  // This is a late reservation message that arrived after we already
+  // revoked the reservation and returned to Clean state. This can happen
+  // when OSDs are going down and up rapidly. Just ignore it.
+  psdout(20) << "Clean: ignoring stale RemotePoolMigrationReserved event" << dendl;
+  return discard_event();
 }
 
 void PeeringState::Clean::exit()
@@ -5955,7 +7982,14 @@ PeeringState::Active::Active(my_context ctx)
       unique_osd_shard_set(
 	context< PeeringMachine >().state->pg_whoami,
 	context< PeeringMachine >().state->backfill_targets)),
-    all_replicas_activated(false)
+    remote_shards_to_reserve_migration(
+      unique_osd_shard_set(
+        pg_shard_t(), // Don't skip the primary
+	context< PeeringMachine >().state->actingset)),
+    all_replicas_activated(false),
+    pool_migration_target_reservation_requested(false),
+    pool_migration_target_reservation_num_bytes(0),
+    pool_migration_target_reservation_num_objects(0)
 {
   context< PeeringMachine >().log_enter(state_name);
 
@@ -5976,7 +8010,7 @@ PeeringState::Active::Active(my_context ctx)
        p != ps->acting_recovery_backfill.end();
        ++p) {
     if (p->shard != ps->pg_whoami.shard) {
-      ps->blocked_by.insert(p->shard);
+      ps->blocked_by.insert(static_cast<int>(p->shard));
     }
   }
   pl->publish_stats_to_osd();
@@ -6000,10 +8034,14 @@ boost::statechart::result PeeringState::Active::react(const AdvMap& advmap)
   psdout(10) << "Active advmap" << dendl;
 
   pl->on_active_advmap(advmap.osdmap);
-  if (ps->dirty_big_info) {
+  if (ps->dirty_big_info || ps->rebuild_stats_unshared) {
     // share updated purged_snaps to mgr/mon so that we (a) stop reporting
     // purged snaps and (b) perhaps share more snaps that we have purged
-    // but didn't fit in pg_stat_t.
+    // but didn't fit in pg_stat_t. Also share any rebuild-stats transition
+    // not yet shared (see rebuild_stats_unshared): the vulnerability-window
+    // branches in prepare_stats_for_publish() rely on this, while the
+    // rebuild span's arm/pause/close already share at their own state
+    // transitions and only need it as a fallback.
     ps->share_pg_info();
   }
 
@@ -6028,10 +8066,9 @@ boost::statechart::result PeeringState::Active::react(const AdvMap& advmap)
     // call choose_acting again to clear them out.
     // note that we leave restrict_to_up_acting to false in order to
     // not overkill any chosen stray that is still alive.
-    pg_shard_t auth_log_shard;
-    bool history_les_bound = false;
+    pg_shard_t get_log_shard;
     ps->remove_down_peer_info(advmap.osdmap);
-    ps->choose_acting(auth_log_shard, false, &history_les_bound, true);
+    ps->choose_acting(get_log_shard, false, true);
   }
 
   /* Check for changes in pool size (if the acting set changed as a result,
@@ -6100,20 +8137,18 @@ boost::statechart::result PeeringState::Active::react(const MNotifyRec& notevt)
 		       << dendl;
   } else {
     psdout(10) << "Active: got notify from " << notevt.from
-		       << ", calling proc_replica_info and discover_all_missing"
+		       << ", calling proc_replica_notify and discover_all_missing"
 		       << dendl;
-    ps->proc_replica_info(
-      notevt.from, notevt.notify.info, notevt.notify.epoch_sent);
+    ps->proc_replica_notify(notevt.from, notevt.notify);
     if (ps->have_unfound() || (ps->is_degraded() && ps->might_have_unfound.count(notevt.from))) {
       ps->discover_all_missing(
 	context<PeeringMachine>().get_recovery_ctx().msgs);
     }
     // check if it is a previous down acting member that's coming back.
     // if so, request pg_temp change to trigger a new interval transition
-    pg_shard_t auth_log_shard;
-    bool history_les_bound = false;
+    pg_shard_t get_log_shard;
     // FIXME: Uh-oh we have to check this return value; choose_acting can fail!
-    ps->choose_acting(auth_log_shard, false, &history_les_bound, true);
+    ps->choose_acting(get_log_shard, false, true);
     if (!ps->want_acting.empty() && ps->want_acting != ps->acting) {
       psdout(10) << "Active: got notify from previous acting member "
                  << notevt.from << ", requesting pg_temp change"
@@ -6153,7 +8188,7 @@ boost::statechart::result PeeringState::Active::react(const MInfoRec& infoevt)
       ps->peer_activated.insert(infoevt.from).second) {
     psdout(10) << " peer osd." << infoevt.from
 	       << " activated and committed" << dendl;
-    ps->blocked_by.erase(infoevt.from.shard);
+    ps->blocked_by.erase(static_cast<int>(infoevt.from.shard));
     pl->publish_stats_to_osd();
     if (ps->peer_activated.size() == ps->acting_recovery_backfill.size()) {
       all_activated_and_committed();
@@ -6258,6 +8293,7 @@ boost::statechart::result PeeringState::Active::react(const AllReplicasActivated
 
   DECLARE_LOCALS;
   pg_t pgid = context< PeeringMachine >().spgid.pgid;
+  auto &rctx = context<PeeringMachine>().get_recovery_ctx();
 
   all_replicas_activated = true;
 
@@ -6274,7 +8310,7 @@ boost::statechart::result PeeringState::Active::react(const AllReplicasActivated
       if (merge_target) {
 	pg_t src = pgid;
 	src.set_ps(ps->pool.info.get_pg_num_pending());
-	assert(src.get_parent() == pgid);
+	ceph_assert(src.get_parent() == pgid);
 	pl->set_not_ready_to_merge_target(pgid, src);
       } else {
 	pl->set_not_ready_to_merge_source(pgid);
@@ -6312,7 +8348,7 @@ boost::statechart::result PeeringState::Active::react(const AllReplicasActivated
   ps->share_pg_info();
   pl->publish_stats_to_osd();
 
-  pl->on_activate_complete();
+  pl->on_activate_complete(rctx.handle);
 
   return discard_event();
 }
@@ -6369,7 +8405,7 @@ void PeeringState::Active::all_activated_and_committed()
   ceph_assert(!ps->acting_recovery_backfill.empty());
   ceph_assert(ps->blocked_by.empty());
 
-  assert(HAVE_FEATURE(ps->upacting_features, SERVER_OCTOPUS));
+  ceph_assert(HAVE_FEATURE(ps->upacting_features, SERVER_OCTOPUS));
   // this is overkill when the activation is quick, but when it is slow it
   // is important, because the lease was renewed by the activate itself but we
   // don't know how long ago that was, and simply scheduling now may leave
@@ -6407,6 +8443,8 @@ void PeeringState::Active::exit()
   ps->state_clear(PG_STATE_BACKFILL_WAIT);
   ps->state_clear(PG_STATE_RECOVERY_WAIT);
   ps->state_clear(PG_STATE_RECOVERY_TOOFULL);
+  ps->state_clear(PG_STATE_MIGRATION_WAIT);
+  ps->state_clear(PG_STATE_MIGRATION_TOOFULL);
   utime_t dur = ceph_clock_now() - enter_time;
   pl->get_peering_perf().tinc(rs_active_latency, dur);
   pl->on_active_exit();
@@ -6447,6 +8485,12 @@ boost::statechart::result PeeringState::ReplicaActive::react(
   pg_info_t i = ps->info;
   i.history.last_epoch_started = evt.activation_epoch;
   i.history.last_interval_started = i.history.same_interval_since;
+  if (!i.partial_writes_last_complete.empty()) {
+    psdout(20) << "sending info to " << ps->get_primary() << " pwlc=e"
+	       << i.partial_writes_last_complete_epoch
+	       << ":" << i.partial_writes_last_complete
+	       << " info=" << i << dendl;
+  }
   rctx.send_info(
     ps->get_primary().osd,
     spg_t(ps->info.pgid.pgid, ps->get_primary().shard),
@@ -6461,7 +8505,16 @@ boost::statechart::result PeeringState::ReplicaActive::react(
   } else {
     ps->state_set(PG_STATE_PEERED);
   }
-  pl->on_activate_committed();
+  /* Update the state in the stats. This will normally get overwritten when the next write
+   * transaction is applied, but if the PG is idle then these stats may get copied to the
+   * next primary (see PG::merge_log). The state update ensures that prepare_stats_for_publish
+   * will update last_active when the primary changes and this stops health check generating
+   * false positive stuck in peering alerts.
+   */
+  if (ps->info.stats.state != ps->state) {
+    ps->info.stats.state = ps->state;
+  }
+  pl->on_activate_committed(rctx.handle);
 
   return discard_event();
 }
@@ -6494,8 +8547,15 @@ boost::statechart::result PeeringState::ReplicaActive::react(const MLogRec& loge
 {
   DECLARE_LOCALS;
   psdout(10) << "received log from " << logevt.from << dendl;
+  MOSDPGLog *msg = logevt.msg.get();
   ObjectStore::Transaction &t = context<PeeringMachine>().get_cur_transaction();
+  if (msg->info.partial_writes_last_complete.contains(ps->pg_whoami.shard)) {
+    auto [from, to] = msg->info.partial_writes_last_complete[ps->pg_whoami.shard];
+    ps->apply_pwlc({from, std::min(to, msg->info.last_update)},
+                   ps->pg_whoami, ps->info, &ps->pg_log);
+  }
   ps->merge_log(t, logevt.msg->info, std::move(logevt.msg->log), logevt.from);
+  ps->update_peer_info(logevt.from, logevt.msg->info);
   ceph_assert(ps->pg_log.get_head() == ps->info.last_update);
   if (logevt.msg->lease) {
     ps->proc_lease(*logevt.msg->lease);
@@ -6508,7 +8568,14 @@ boost::statechart::result PeeringState::ReplicaActive::react(const MTrim& trim)
 {
   DECLARE_LOCALS;
   // primary is instructing us to trim
-  ps->pg_log.trim(trim.trim_to, ps->info);
+  eversion_t trim_to = trim.trim_to;
+  if (ps->pool.info.allows_ecoptimizations() &&
+      (trim_to > ps->pg_log.get_can_rollback_to())) {
+    // An exceptionally long sequence of partial writes followed by a full
+    // write can result in trim_to being ahead of crt
+    trim_to = ps->pg_log.get_can_rollback_to();
+  }
+  ps->pg_log.trim(trim.trim_to, ps->info, true, false, ps->pool.info.is_migration_src());
   ps->dirty_info = true;
   return discard_event();
 }
@@ -6526,7 +8593,8 @@ boost::statechart::result PeeringState::ReplicaActive::react(const ActMap&)
 	ps->get_osdmap_epoch(),
 	ps->get_osdmap_epoch(),
 	ps->info,
-	ps->past_intervals));
+	ps->past_intervals,
+	ps->local_pg_acting_features));
   }
   return discard_event();
 }
@@ -6603,11 +8671,17 @@ boost::statechart::result PeeringState::Stray::react(const MLogRec& logevt)
     ps->dirty_big_info = true;  // maybe.
 
     PGLog::LogEntryHandlerRef rollbacker{pl->get_log_handler(t)};
-    ps->pg_log.reset_backfill_claim_log(msg->log, rollbacker.get());
+    ps->pg_log.reset_backfill_claim_log(msg->log, &ps->info, rollbacker.get());
 
     ps->pg_log.reset_backfill();
   } else {
+    if (msg->info.partial_writes_last_complete.contains(ps->pg_whoami.shard)) {
+      auto [from, to] = msg->info.partial_writes_last_complete[ps->pg_whoami.shard];
+      ps->apply_pwlc({from, std::min(to, msg->info.last_update)},
+                     ps->pg_whoami, ps->info, &ps->pg_log);
+    }
     ps->merge_log(t, msg->info, std::move(msg->log), logevt.from);
+    ps->update_peer_info(logevt.from, msg->info);
   }
   if (logevt.msg->lease) {
     ps->proc_lease(*logevt.msg->lease);
@@ -6636,9 +8710,38 @@ boost::statechart::result PeeringState::Stray::react(const MInfoRec& infoevt)
     ps->proc_lease(*infoevt.lease);
   }
 
-  ceph_assert(infoevt.info.last_update == ps->info.last_update);
-  ceph_assert(ps->pg_log.get_head() == ps->info.last_update);
+  if (infoevt.info.last_update > ps->info.last_update) {
+    // Log is missing entries, this is only allowed if the
+    // missing entries are all partial writes that did not
+    // update this shard
 
+    // Must be a non-primary shard (which implies it is an EC pool
+    // with ec_optimizations_main set)
+    ceph_assert(ps->pool.info.is_nonprimary_shard(ps->pg_whoami.shard));
+    // There must be a partial write last_complete entry for this shard
+    ceph_assert(infoevt.info.partial_writes_last_complete.contains(
+						   ps->pg_whoami.shard));
+    auto pwlc = infoevt.info.partial_writes_last_complete.at(
+						   ps->pg_whoami.shard);
+    psdout(20) << "info from osd." << infoevt.from
+	       << " last_update=" << infoevt.info.last_update
+	       << " last_complete=" << infoevt.info.last_complete
+	       << " pwlc=e" << infoevt.info.partial_writes_last_complete_epoch
+	       << ":" << pwlc
+	       << " our last_update=" << ps->info.last_update << dendl;
+    // Our last update must be in the range described by partial write
+    // last_complete
+    ceph_assert(ps->info.last_update >= pwlc.first);
+    // Last complete must match the partial write last_update
+    ceph_assert(pwlc.second == infoevt.info.last_update);
+  } else {
+    // Log must match after any divergent entries were rewound
+    ceph_assert(infoevt.info.last_update == ps->info.last_update);
+  }
+  // Log must be consistent with info
+  ceph_assert(ps->pg_log.get_head() == ps->info.last_update);
+  // Update pwlc
+  ps->update_peer_info(infoevt.from, infoevt.info);
   post_event(Activate(infoevt.info.last_epoch_started));
   return transit<ReplicaActive>();
 }
@@ -6663,7 +8766,8 @@ boost::statechart::result PeeringState::Stray::react(const ActMap&)
 	ps->get_osdmap_epoch(),
 	ps->get_osdmap_epoch(),
 	ps->info,
-	ps->past_intervals));
+	ps->past_intervals,
+	ps->local_pg_acting_features));
   }
   return discard_event();
 }
@@ -6751,8 +8855,9 @@ PeeringState::Deleting::Deleting(my_context ctx)
 
   // clear log
   PGLog::LogEntryHandlerRef rollbacker{pl->get_log_handler(t)};
-  ps->pg_log.roll_forward(rollbacker.get());
-
+  ps->pg_log.roll_forward(&ps->info, rollbacker.get());
+  // invalidate pwlc
+  ps->info.partial_writes_last_complete.clear();
   // adjust info to backfill
   ps->info.set_last_backfill(hobject_t());
   ps->pg_log.reset_backfill();
@@ -6824,7 +8929,10 @@ void PeeringState::GetInfo::get_infos()
       continue;
     }
     if (ps->peer_info.count(peer)) {
-      psdout(10) << " have osd." << peer << " info " << ps->peer_info[peer] << dendl;
+      uint64_t f = ps->get_osdmap()->get_xinfo(peer.osd).features;
+      psdout(10) << " have osd." << peer << " info " << ps->peer_info[peer]
+                 << " peer features: " << hex << f << dec << dendl;
+      ps->apply_peer_features(f);
       continue;
     }
     if (peer_info_requested.count(peer)) {
@@ -6862,8 +8970,7 @@ boost::statechart::result PeeringState::GetInfo::react(const MNotifyRec& infoevt
   }
 
   epoch_t old_start = ps->info.history.last_epoch_started;
-  if (ps->proc_replica_info(
-	infoevt.from, infoevt.notify.info, infoevt.notify.epoch_sent)) {
+  if (ps->proc_replica_notify(infoevt.from, infoevt.notify)) {
     // we got something new ...
     PastIntervals::PriorSet &prior_set = context< Peering >().prior_set;
     if (old_start < ps->info.history.last_epoch_started) {
@@ -6894,6 +9001,7 @@ boost::statechart::result PeeringState::GetInfo::react(const MNotifyRec& infoevt
       psdout(20) << "Common peer features: " << hex << ps->get_min_peer_features() << dec << dendl;
       psdout(20) << "Common acting features: " << hex << ps->get_min_acting_features() << dec << dendl;
       psdout(20) << "Common upacting features: " << hex << ps->get_min_upacting_features() << dec << dendl;
+      psdout(20) << "Common pg_acting_features: " << hex << ps->get_pg_acting_features() << dec << dendl;
       post_event(GotInfo());
     }
   }
@@ -6958,8 +9066,9 @@ PeeringState::GetLog::GetLog(my_context ctx)
   ps->log_weirdness();
 
   // adjust acting?
-  if (!ps->choose_acting(auth_log_shard, false,
-			 &context< Peering >().history_les_bound)) {
+  if (!ps->choose_acting(auth_log_shard, false, false,
+			 &context< Peering >().history_les_bound,
+                         &repeat_getlog)) {
     if (!ps->want_acting.empty()) {
       post_event(NeedActingChange());
     } else {
@@ -6979,6 +9088,7 @@ PeeringState::GetLog::GetLog(my_context ctx)
   // am i broken?
   if (ps->info.last_update < best.log_tail) {
     psdout(10) << " not contiguous with osd." << auth_log_shard << ", down" << dendl;
+    repeat_getlog = false;
     post_event(IsIncomplete());
     return;
   }
@@ -7052,6 +9162,18 @@ boost::statechart::result PeeringState::GetLog::react(const GotLog&)
     ps->proc_master_log(context<PeeringMachine>().get_cur_transaction(),
 			msg->info, std::move(msg->log), std::move(msg->missing),
 			auth_log_shard);
+    if (repeat_getlog) {
+      // Only EC pools with ec_optimizations enabled:
+      // Our log was behind that of the auth_log_shard which was a non-primary
+      // with a sparse log. We have just got a log from a primary shard to
+      // catch up and now need to recheck if we need to rollback the log to
+      // the auth_log_shard. Discard the received missing log as this does
+      // may not be consistent with the authorative log
+      ps->peer_missing.erase(auth_log_shard);
+      psdout(10) << "repeating auth_log_shard selection" << dendl;
+      post_event(RepeatGetLog());
+      return discard_event();
+    }
   }
   ps->start_flush(context< PeeringMachine >().get_cur_transaction());
   return transit< GetMissing >();
@@ -7245,7 +9367,10 @@ boost::statechart::result PeeringState::Incomplete::react(const AdvMap &advmap) 
   // Reset if min_size turn smaller than previous value, pg might now be able to go active
   if (!advmap.osdmap->have_pg_pool(poolnum) ||
       advmap.lastmap->get_pools().find(poolnum)->second.min_size >
-      advmap.osdmap->get_pools().find(poolnum)->second.min_size) {
+      advmap.osdmap->get_pools().find(poolnum)->second.min_size ||
+      (advmap.osdmap->get_pools().find(poolnum)->second.is_stretch_pool() &&
+       advmap.lastmap->get_pools().find(poolnum)->second.peering_crush_bucket_count >
+       advmap.osdmap->get_pools().find(poolnum)->second.peering_crush_bucket_count)) {
     post_event(advmap);
     return transit< Reset >();
   }
@@ -7256,8 +9381,7 @@ boost::statechart::result PeeringState::Incomplete::react(const AdvMap &advmap) 
 boost::statechart::result PeeringState::Incomplete::react(const MNotifyRec& notevt) {
   DECLARE_LOCALS;
   psdout(7) << "handle_pg_notify from osd." << notevt.from << dendl;
-  if (ps->proc_replica_info(
-    notevt.from, notevt.notify.info, notevt.notify.epoch_sent)) {
+  if (ps->proc_replica_notify(notevt.from, notevt.notify)) {
     // We got something new, try again!
     return transit< GetLog >();
   } else {
@@ -7311,7 +9435,7 @@ PeeringState::GetMissing::GetMissing(my_context ctx)
        i != ps->acting_recovery_backfill.end();
        ++i) {
     if (*i == ps->get_primary()) continue;
-    const pg_info_t& pi = ps->peer_info[*i];
+    pg_info_t& pi = ps->peer_info[*i];
     // reset this so to make sure the pg_missing_t is initialized and
     // has the correct semantics even if we don't need to get a
     // missing set from a shard. This way later additions due to
@@ -7475,6 +9599,7 @@ boost::statechart::result PeeringState::WaitUpThru::react(const MLogRec& logevt)
   psdout(10) << "Noting missing from osd." << logevt.from << dendl;
   ps->peer_missing[logevt.from].claim(std::move(logevt.msg->missing));
   ps->peer_info[logevt.from] = logevt.msg->info;
+  ps->update_peer_info(logevt.from, logevt.msg->info);
   return discard_event();
 }
 
@@ -7547,8 +9672,8 @@ ostream &operator<<(ostream &out, const PeeringState &ps) {
   }
 
   if (ps.is_peered()) {
-    if (ps.last_update_ondisk != ps.info.last_update)
-      out << " luod=" << ps.last_update_ondisk;
+    if (ps.pg_committed_to != ps.info.last_update)
+      out << " pct=" << ps.pg_committed_to;
     if (ps.last_update_applied != ps.info.last_update)
       out << " lua=" << ps.last_update_applied;
   }
@@ -7571,7 +9696,8 @@ ostream &operator<<(ostream &out, const PeeringState &ps) {
   if (ps.last_complete_ondisk != ps.info.last_complete)
     out << " lcod " << ps.last_complete_ondisk;
 
-  out << " mlcod " << ps.min_last_complete_ondisk;
+  if (ps.is_primary())
+    out << " mlcod " << ps.min_last_complete_ondisk;
 
   out << " " << pg_state_string(ps.get_state());
   if (ps.should_send_notify())
@@ -7594,7 +9720,7 @@ std::vector<pg_shard_t> PeeringState::get_replica_recovery_order() const
       continue;
     }
     auto pm = get_peer_missing().find(p);
-    assert(pm != get_peer_missing().end());
+    ceph_assert(pm != get_peer_missing().end());
     auto nm = pm->second.num_missing();
     if (nm != 0) {
       if (is_async_recovery_target(p)) {

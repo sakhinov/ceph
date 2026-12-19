@@ -16,6 +16,13 @@
     user policy list attached        list attached managed policies
     caps add                         add user capabilities
     caps rm                          remove user capabilities
+    dedup stats                      Display dedup statistics from the last run
+    dedup estimate                   Runs dedup in estimate mode (no changes will be made)
+    dedup exec                       Execute dedup (duplicated tail objects will be deleted); must include --yes-i-really-mean-it to activate
+    dedup abort                      Abort dedup
+    dedup pause                      Pause dedup
+    dedup resume                     Resume paused dedup
+    dedup throttle                   Throttle dedup execution
     subuser create                   create a new subuser
     subuser modify                   modify subuser
     subuser rm                       remove subuser
@@ -28,35 +35,43 @@
     account rm                       remove an account
     account list                     list all account ids
     bucket list                      list buckets (specify --allow-unordered for faster, unsorted listing)
-    bucket limit check               show bucket sharding stats
+    bucket limit check               show bucket sharding stats (optional --uid or --bucket)
     bucket link                      link bucket to specified user
     bucket unlink                    unlink bucket from specified user
     bucket stats                     returns bucket statistics
+    bucket suspend                   suspend a bucket
+    bucket unsuspend                 unsuspend a bucket
     bucket rm                        remove bucket
     bucket check                     check bucket index by verifying size and object count stats
     bucket check olh                 check for olh index entries and objects that are pending removal
     bucket check unlinked            check for object versions that are not visible in a bucket listing 
+    bucket check orphan              check versioned buckets for list entries without corresponding instance entries
     bucket chown                     link bucket to specified user and update its object ACLs
     bucket reshard                   reshard bucket
+    bucket set-min-shards            set the minimum number of shards that dynamic resharding will consider for a bucket
     bucket rewrite                   rewrite all objects in the specified bucket
     bucket sync checkpoint           poll a bucket's sync status until it catches up to its remote
     bucket sync disable              disable bucket sync
     bucket sync enable               enable bucket sync
     bucket radoslist                 list rados objects backing bucket's objects
+    bucket logging flush             flush pending log records object of source bucket to the log bucket
+    bucket logging info              get info on bucket logging configuration on source bucket or list of sources in log bucket
+    bucket logging list              list the log objects pending commit for the source bucket
     bi get                           retrieve bucket index object entries
     bi put                           store bucket index object entries
     bi list                          list raw bucket index entries
     bi purge                         purge bucket index entries
-    object rm                        remove object
+    object rm                        remove object; include --yes-i-really-mean-it to force removal from bucket index
     object put                       put object
     object stat                      stat an object for its metadata
+    object manifest                  display the manifest of an object, producing a list of RADOS objects containing the data
     object unlink                    unlink object from bucket index
     object rewrite                   rewrite the specified object
     object reindex                   reindex the object(s) indicated by --bucket and either --object or --objects-file
     objects expire                   run expired objects cleanup
     objects expire-stale list        list stale expired objects (caused by reshard)
     objects expire-stale rm          remove stale expired objects
-    period rm                        remove a period
+    period delete                    remove a period
     period get                       get period info
     period get-current               get current period info
     period pull                      pull a period
@@ -88,6 +103,7 @@
     realm rename                     rename a realm
     realm set                        set realm info (requires infile)
     realm default                    set realm as default
+    realm default rm                 clear the current default realm
     realm pull                       pull a realm and its current period
     zonegroup add                    add a zone to a zonegroup
     zonegroup create                 create a new zone group info
@@ -96,7 +112,7 @@
     zonegroup get                    show zone group info
     zonegroup modify                 modify an existing zonegroup
     zonegroup set                    set zone group info (requires infile)
-    zonegroup rm                     remove a zone from a zonegroup
+    zonegroup remove                 remove a zone from a zonegroup
     zonegroup rename                 rename a zone group
     zonegroup list                   list all zone groups set on this cluster
     zonegroup placement list         list zonegroup's placement targets
@@ -106,7 +122,7 @@
     zonegroup placement rm           remove a placement target from a zonegroup
     zonegroup placement default      set a zonegroup's default placement target
     zone create                      create a new zone
-    zone rm                          remove a zone
+    zone delete                      remove a zone
     zone get                         show zone cluster params
     zone modify                      modify an existing zone
     zone set                         set zone cluster params (requires infile)
@@ -151,13 +167,15 @@
     mdlog trim                       trim metadata log (use marker)
     mdlog status                     read metadata log status
     bilog list                       list bucket index log
-    bilog trim                       trim bucket index log (use start-marker, end-marker)
+    bilog trim                       trim bucket index log (use end-marker); without end-marker, requires --yes-i-really-mean-it
     bilog status                     read bucket index log status
     bilog autotrim                   auto trim bucket index log
     datalog list                     list data log
     datalog trim                     trim data log
     datalog status                   read data log status
-    datalog type                     change datalog type to --log_type={fifo,omap}
+    datalog type                     change datalog type to --log_type=fifo
+    datalog semaphore list           List recovery semaphores
+    datalog semaphore reset          Reset recovery semaphore (use marker)
     orphans find                     deprecated -- init and run search for leaked rados objects (use job-id, pool)
     orphans finish                   deprecated -- clean up search for leaked rados objects
     orphans list-jobs                deprecated -- list the current job-ids for orphans search
@@ -175,6 +193,11 @@
     role policy detach               detach a managed policy
     role policy list attached        list attached managed policies
     role update                      update max_session_duration of a role
+    oidc-provider create             create an OIDC provider (global if no --account-id)
+    oidc-provider modify             update thumbprints and/or client-ids of an OIDC provider
+    oidc-provider get                get an OIDC provider
+    oidc-provider delete             delete an OIDC provider
+    oidc-provider list               list OIDC providers
     reshard add                      schedule a resharding of a bucket
     reshard list                     list all bucket resharding or scheduled to be resharded
     reshard status                   read bucket resharding status
@@ -182,6 +205,8 @@
     reshard cancel                   cancel resharding a bucket
     reshard stale-instances list     list stale-instances from bucket resharding
     reshard stale-instances delete   cleanup stale-instances from bucket resharding
+    reshardlog list                  list bucket resharding log
+    reshardlog purge                 trim bucket resharding log
     sync error list                  list sync error
     sync error trim                  trim sync error
     mfa create                       create a new MFA TOTP token
@@ -194,6 +219,7 @@
     topic get                        get a bucket notifications topic
     topic rm                         remove a bucket notifications topic
     topic stats                      get a bucket notifications persistent topic stats (i.e. reservations, entries & size)
+    topic dump                       dump (in JSON format) all pending bucket notifications of a persistent topic
     script put                       upload a Lua script to a context
     script get                       get the Lua script of a context
     script rm                        remove the Lua scripts of a context
@@ -204,6 +230,9 @@
     notification list                list bucket notifications configuration
     notification get                 get a bucket notifications configuration
     notification rm                  remove a bucket notifications configuration
+    restore status                   shows restoration status of object in a bucket
+    restore list                     list restore status of each object in the bucket
+                                     can be filtered with help of --restore-status which shows objects with specified status
   options:
      --tenant=<tenant>                 tenant name
      --user_ns=<namespace>             namespace of user (oidc in case of users authenticated with oidc provider)
@@ -221,6 +250,7 @@
      --secret/--secret-key=<key>       specify secret key
      --gen-access-key                  generate random access key (for S3)
      --gen-secret                      generate random secret key
+     --generate-key                    create user with or without credentials
      --key-type=<type>                 key type, options are: swift, s3
      --key-active=<bool>               activate or deactivate a key
      --temp-url-key[-2]=<key>          temp url key
@@ -241,9 +271,14 @@
      --end-date=<date>                 end date in the format yyyy-mm-dd
      --bucket-id=<bucket-id>           bucket id
      --bucket-new-name=<bucket>        for bucket link: optional new name
+     --count=<count>                   optional for:
+                                         datalog semaphore reset
      --shard-id=<shard-id>             optional for:
                                          mdlog list
                                          data sync status
+                                         sync error trim
+                                         gc list
+                                         gc process
                                        required for:
                                          mdlog trim
      --gen=<gen-id>                    optional for:
@@ -295,7 +330,8 @@
      --bucket-index-max-shards         override a zone/zonegroup's default bucket index shard count
      --fix                             besides checking bucket index, will also fix it
      --check-objects                   bucket check: rebuilds bucket index according to actual objects state
-     --format=<format>                 specify output format for certain operations: xml, json
+     --format=<format>                 specify output format for certain operations: xml, json (default: json)
+     --pretty-format                   enable pretty formatting for json/xml output
      --purge-data                      when specified, user removal will also purge all the
                                        user data
      --purge-keys                      when specified, subuser removal will also purge all the
@@ -333,16 +369,29 @@
   
   <date> := "YYYY-MM-DD[ hh:mm:ss]"
   
+  Dedup throttle options:
+     --max-bucket-index-ops        specify max bucket-index requests per second allowed for an RGW during dedup, 0 means unlimited
+     --max-metadata-ops            specify max metadata requests per second allowed for an RGW during dedup, 0 means unlimited
+     --stat                        display dedup throttle setting
+  
+  Dedup filter options:
+     --allow-bucket-list=<file>    file with bucket names to allow in dedup (mutually exclusive with --deny-bucket-list)
+     --deny-bucket-list=<file>     file with bucket names to deny in dedup (mutually exclusive with --allow-bucket-list)
+     --allow-storage-class-list=<file> file with storage class names to allow in dedup (mutually exclusive with --deny-storage-class-list)
+     --deny-storage-class-list=<file>  file with storage class names to deny in dedup (mutually exclusive with --allow-storage-class-list)
+  
   Quota options:
      --max-objects                 specify max objects (negative value to disable)
      --max-size                    specify max size (in B/K/M/G/T, negative value to disable)
      --quota-scope                 scope of quota (bucket, user, account)
   
   Rate limiting options:
-     --max-read-ops                specify max requests per minute for READ ops per RGW (GET and HEAD request methods), 0 means unlimited
-     --max-read-bytes              specify max bytes per minute for READ ops per RGW (GET and HEAD request methods), 0 means unlimited
-     --max-write-ops               specify max requests per minute for WRITE ops per RGW (Not GET or HEAD request methods), 0 means unlimited
-     --max-write-bytes             specify max bytes per minute for WRITE ops per RGW (Not GET or HEAD request methods), 0 means unlimited
+     --max-read-ops                specify max requests per accumulation interval for READ ops per RGW (GET and HEAD request methods), 0 means unlimited
+     --max-read-bytes              specify max bytes per accumulation interval for READ ops per RGW (GET and HEAD request methods), 0 means unlimited
+     --max-write-ops               specify max requests per accumulation interval for WRITE ops per RGW (Not GET or HEAD request methods), 0 means unlimited
+     --max-write-bytes             specify max bytes per accumulation interval for WRITE ops per RGW (Not GET or HEAD request methods), 0 means unlimited
+     --max-list-ops                specify max requests per accumulation interval for bucket listing requests per RGW, 0 means unlimited
+     --max-delete-ops              specify max requests per accumulation interval for DELETE ops per RGW (DELETE request methods), 0 means unlimited
      --ratelimit-scope             scope of rate limiting: bucket, user, anonymous
                                    anonymous can be configured only with global rate limit
   
@@ -365,6 +414,11 @@
      --description                 Role description
      --policy-arn                  ARN of a managed policy
   
+  OIDC Provider options:
+     --provider-url                URL of the OIDC provider
+     --client-ids                  comma-separated list of client IDs
+     --thumbprints                 comma-separated list of thumbprints
+  
   MFA options:
      --totp-serial                 a string that represents the ID of a TOTP token
      --totp-seed                   the secret seed that is used to calculate the TOTP
@@ -377,7 +431,7 @@
      --notification-id             bucket notifications id
   
   Script options:
-     --context                     context in which the script runs. one of: prerequest, postrequest, background, getdata, putdata
+     --context                     context in which the script runs. one of: prerequest, postauth, postrequest, background, getdata, putdata
      --package                     name of the Lua package that should be added/removed to/from the allowlist
      --allow-compilation           package is allowed to compile C code as part of its installation
   
@@ -387,12 +441,16 @@
      --hide-progress               when specified, per-shard progress details are not printed to stderr
   
   radoslist options:
-     --rgw-obj-fs                  the field separator that will separate the rados object name from the rgw object name;
-                                   additionally rados objects for incomplete multipart uploads will not be output
+     --rgw-obj-fs                  the field separator that will separate the rados object name from the rgw object name
   
   Bucket list objects options:
      --max-entries                 max number of entries listed (default 1000)
-     --marker                      the marker used to specify on which entry the listing begins, default none (i.e., very first entry)
+     --marker                      object name marker to specify where listing begins (default: start from beginning)
+                                   requires ordered listing (do not use with --allow-unordered)
+     --object-version              for versioned buckets: specify the version/instance ID to start from
+                                   use together with --marker to paginate through versioned buckets
+                                   example: --marker=obj1 --object-version=abc123def456
+     --show-restore-stats          if the flag is in present it will show restores stats in the bucket stats command
   
     --conf/-c FILE    read configuration from the given configuration file
     --id ID           set ID portion of my name
@@ -402,3 +460,4 @@
     --setgroup GROUP  set gid to group or gid
     --version         show version and quit
   
+

@@ -1,5 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*- 
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*- 
+// vim: ts=8 sw=2 sts=2 expandtab
+
 /*
  * Ceph - scalable distributed file system
  *
@@ -17,11 +18,15 @@
 
 #include "common/ceph_argparse.h"
 #include "common/errno.h"
+#include "common/JSONFormatter.h"
 #include "common/safe_io.h"
+#include "common/strtol.h" // for strict_strtoll()
+#include "crush/CrushWrapper.h"
 #include "include/random.h"
 #include "mon/health_check.h"
 #include <time.h>
 #include <algorithm>
+#include <unordered_map>
 
 #include "global/global_init.h"
 #include "osd/OSDMap.h"
@@ -105,6 +110,11 @@ void print_inc_upmaps(const OSDMap::Incremental& pending_inc, int fd, bool vstar
       ss << " " << p.first << " " << p.second;
     }
     ss << std::endl;
+  }
+  for (auto& i : pending_inc.old_pg_upmap_primary) {
+    if (vstart)
+      ss << prefix;
+    ss << cmd +  " osd rm-pg-upmap-primary " << i << std::endl;
   }
   for (auto& i : pending_inc.new_pg_upmap_primary) {
     if (vstart)
@@ -314,6 +324,10 @@ int main(int argc, const char **argv)
   }
   if (!read && osd_size_aware) {
     cerr << me << ": osd-size-aware is only applicable to read mode" << std::endl;
+    usage();
+  }
+  if (test_random && test_map_pgs_dump_all) {
+    cerr << me << ": --test-random cannot be combined with --test-map-pgs-dump-all" << std::endl;
     usage();
   }
   fn = args[0];
@@ -781,7 +795,9 @@ skip_upmap:
 	pg_t pgid = pg_t(i, p->first);
 
 	vector<int> osds, raw, up, acting;
-	int primary, calced_primary, up_primary, acting_primary;
+	int primary;
+	// set only for --test-map-pgs-dump-all, which excludes --test-random
+	int calced_primary = -1, up_primary = -1, acting_primary = -1;
 	if (test_random) {
 	  osds.resize(p->second.size);
 	  for (unsigned i=0; i<osds.size(); ++i) {
@@ -887,7 +903,7 @@ skip_upmap:
     while (1) {
       cout << "pass " << ++pass << std::endl;
 
-      ceph::unordered_map<pg_t,vector<int> > m;
+      std::unordered_map<pg_t, vector<int>> m;
       for (map<int64_t,pg_pool_t>::const_iterator p = osdmap.get_pools().begin();
 	   p != osdmap.get_pools().end();
 	   ++p) {
